@@ -37,6 +37,7 @@ public sealed unsafe class NameplateService : DisposableMediatorSubscriberBase
     private bool _hasStyledNames;
     private int _pairVersion = -1;
     private int _redrawRequested;
+    private int _pairRefreshRequested;
     private uint? _textColor;
     private uint? _outlineColor;
     private byte[] _colorOpen = [];
@@ -54,7 +55,7 @@ public sealed unsafe class NameplateService : DisposableMediatorSubscriberBase
         _actors        = actors;
 
         _framework.Update += OnFrameworkUpdate;
-        Mediator.Subscribe<VisibilityChange>(this, _ => RequestRedraw());
+        Mediator.Subscribe<VisibilityChange>(this, _ => Interlocked.Exchange(ref _pairRefreshRequested, 1));
         RequestRedraw();
     }
 
@@ -132,8 +133,10 @@ public sealed unsafe class NameplateService : DisposableMediatorSubscriberBase
         var changed = settings != _settings;
         _settings = settings;
         var redraw = Interlocked.Exchange(ref _redrawRequested, 0) != 0;
-        if (redraw || _pairVersion != _pairs.PairStateVersion)
-            changed |= RefreshVisibleHashes();
+        var pairRefresh = Interlocked.Exchange(ref _pairRefreshRequested, 0) != 0;
+        var pairsChanged = false;
+        if (redraw || pairRefresh || _pairVersion != _pairs.PairStateVersion)
+            pairsChanged = RefreshVisibleHashes();
         if (!_settings.Enabled && !_hasStyledNames)
             return;
         if (_renderHook == null)
@@ -146,6 +149,8 @@ public sealed unsafe class NameplateService : DisposableMediatorSubscriberBase
         }
         if (changed || redraw)
             RequestNativeUpdate();
+        else if (pairsChanged)
+            RequestPairUpdate();
     }
 
     private static void RequestNativeUpdate()
@@ -153,6 +158,16 @@ public sealed unsafe class NameplateService : DisposableMediatorSubscriberBase
         var stage = AtkStage.Instance();
         if (TryGetArrays(stage == null ? null : stage->AtkArrayDataHolder, out var numbers, out _))
             NameplateArrayUtility.RequestRedraw(numbers);
+    }
+
+    /// <summary>
+    /// Lets the next nameplate pass run without flagging every plate.
+    /// </summary>
+    private static void RequestPairUpdate()
+    {
+        var stage = AtkStage.Instance();
+        if (TryGetArrays(stage == null ? null : stage->AtkArrayDataHolder, out var numbers, out _))
+            NameplateArrayUtility.RequestUpdate(numbers);
     }
 
     internal static bool TryGetArrays(AtkArrayDataHolder* holder, out NumberArrayData* numbers, out StringArrayData* names)
