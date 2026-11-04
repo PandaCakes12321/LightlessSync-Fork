@@ -252,7 +252,7 @@ public sealed unsafe class NameplateService : DisposableMediatorSubscriberBase
             {
                 if (entry != null)
                 {
-                    data.UpdateFlags |= 1;
+                    data.UpdateFlags |= 2;
                     _entries[slot] = null;
                 }
                 continue;
@@ -263,7 +263,7 @@ public sealed unsafe class NameplateService : DisposableMediatorSubscriberBase
                 _entries[slot] = entry;
             }
             if (entry.Update(lifetime!, names->StringArray[i].AsSpan(), _textColor, _outlineColor, _colorOpen, _colorClose))
-                data.UpdateFlags |= 1;
+                data.UpdateFlags |= 2;
             fixed (byte* styled = entry.Bytes)
                 scope.Replace(i, styled);
             _hasStyledNames = true;

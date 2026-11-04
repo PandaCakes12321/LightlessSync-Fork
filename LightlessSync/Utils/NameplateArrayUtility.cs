@@ -27,6 +27,6 @@ internal static unsafe class NameplateArrayUtility
             return;
 
         if (numbers->UpdateState == 0)
-            numbers->UpdateState = 1;
+            numbers->UpdateState = 2;
     }
 }
