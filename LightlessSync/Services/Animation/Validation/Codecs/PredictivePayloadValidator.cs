@@ -4,24 +4,41 @@ namespace LightlessSync.Services.Animation;
 
 internal static class PredictivePayloadValidator
 {
-    internal static AnimationRejection? Validate(int frames, ReadOnlySpan<byte> data, ReadOnlySpan<long> integers,
+    internal readonly record struct Result(AnimationRejection? Rejection, int RequiredIntegerPadding = 0);
+
+    internal static Result Inspect(int frames, ReadOnlySpan<byte> data, ReadOnlySpan<long> integers,
         ReadOnlySpan<long> offsets, int bones, ReadOnlySpan<byte> floats, ReadOnlySpan<long> floatOffsets,
         int floatSlots, int firstFloatQuantization, ref long remainingValues)
     {
-        if (floats.Length % 4 != 0) return Bad("Predictive float element is truncated");
+        if (floats.Length % 4 != 0) return new(Bad("Predictive float element is truncated"));
 
         int floatCount = floats.Length / 4;
 
         if (bones < 0 || floatSlots < 0
             || ((48L * ((bones + 3L) & ~3L) + 127) & ~127L) > int.MaxValue
             || ((4L * ((floatSlots + 3L) & ~3L) + 127) & ~127L) > int.MaxValue)
-            return Bad("Predictive scratch allocation size overflows native arithmetic");
+            return new(Bad("Predictive scratch allocation size overflows native arithmetic"));
 
-        AnimationRejection? rejection = CheckEnvelope(frames, data.Length, integers, offsets, floatCount, floatOffsets, ref remainingValues);
+        AnimationRejection? rejection = CheckEnvelope(frames, data.Length, integers, offsets, floatCount, floatOffsets,
+            ref remainingValues, out int padding);
         rejection ??= CheckStatic(integers, offsets, bones, floats, floatOffsets, floatSlots, ref remainingValues);
-
-        return rejection ?? CheckReads(frames, data, integers, offsets, bones, floats, floatOffsets,
+        rejection ??= CheckReads(frames, data, integers, offsets, bones, floats, floatOffsets,
             floatSlots, firstFloatQuantization, ref remainingValues);
+
+        if (rejection != null) return new(rejection);
+        if (padding == 0) return new(null);
+        return new(Bad("Predictive float block offset table is truncated"),
+            CanExtendRotationTail(integers, offsets[8], bones) ? padding : 0);
+    }
+
+    private static bool CanExtendRotationTail(ReadOnlySpan<long> integers, long offset, int bones)
+    {
+        if (bones == 0) return true;
+        if (12L * bones > ushort.MaxValue || integers.Length - offset < 8) return false;
+
+        foreach (long value in integers[^8..])
+            if (unchecked((ushort)value) != ushort.MaxValue) return false;
+        return true;
     }
 
     private static AnimationRejection? CheckStatic(ReadOnlySpan<long> integers, ReadOnlySpan<long> offsets, int bones,
@@ -313,8 +330,9 @@ internal static class PredictivePayloadValidator
     }
 
     private static AnimationRejection? CheckEnvelope(long frames, int compressedBytes, ReadOnlySpan<long> integers, ReadOnlySpan<long> integerOffsets,
-        int floatCount, ReadOnlySpan<long> floatOffsets, ref long remainingValues)
+        int floatCount, ReadOnlySpan<long> floatOffsets, ref long remainingValues, out int padding)
     {
+        padding = 0;
         if (frames is < 2 or > int.MaxValue) return Bad("Predictive adjacent-frame count is invalid");
 
         if (integerOffsets.Length != 9 || floatOffsets.Length != 3)
@@ -331,18 +349,22 @@ internal static class PredictivePayloadValidator
         if (integerOffsets[0] + 2 * blocks > integers.Length)
             return Bad("Predictive block end table is truncated");
 
-        if (integerOffsets[1] + 2 * blocks > integers.Length)
-            return Bad("Predictive float block offset table is truncated");
-
         long start = 0;
         bool hasDynamicFloats = integerOffsets[6] != integerOffsets[5];
+        long missing = integerOffsets[1] + 2 * blocks - integers.Length;
+        if (missing > 0)
+        {
+            if (hasDynamicFloats)
+                return Bad("Predictive float block offset table is truncated");
+            padding = checked((int)missing);
+        }
 
         for (int block = 0; block < blocks; ++block)
         {
             if (!Charge(ref remainingValues, 1)) return Limit();
 
             uint end = Pair(integers, (int)integerOffsets[0] + 2 * block);
-            uint floatStart = Pair(integers, (int)integerOffsets[1] + 2 * block);
+            uint floatStart = hasDynamicFloats ? Pair(integers, (int)integerOffsets[1] + 2 * block) : 0;
 
             if (end < start || end > compressedBytes || (hasDynamicFloats && floatStart > end - start))
                 return Bad($"Predictive block {block}: start={start}, end={end}, floatOffset={floatStart}, dataLength={compressedBytes}");

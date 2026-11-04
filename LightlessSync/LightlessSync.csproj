@@ -3,7 +3,7 @@
   <PropertyGroup>
     <Authors></Authors>
     <Company></Company>
-    <Version>3.3.1.2</Version>
+    <Version>3.3.1.3</Version>
     <Description></Description>
     <Copyright></Copyright>
     <PackageProjectUrl>https://github.com/Light-Public-Syncshells/LightlessClient</PackageProjectUrl>
@@ -46,6 +46,7 @@
     <PackageReference Include="Blake3" Version="3.0.2" />
     <PackageReference Include="Brio.API" Version="3.0.1" />
     <PackageReference Include="Downloader" Version="5.10.1" />
+    <PackageReference Include="Iced" Version="1.17.0" />
     <PackageReference Include="K4os.Compression.LZ4.Legacy" Version="1.3.8" />
     <PackageReference Include="MessagePack" Version="3.1.12" />
     <PackageReference Include="Meziantou.Analyzer" Version="3.0.317">

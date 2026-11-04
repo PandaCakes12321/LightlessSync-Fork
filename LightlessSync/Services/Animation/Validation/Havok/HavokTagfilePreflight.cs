@@ -11,7 +11,8 @@ internal sealed partial class HavokTagfilePreflight(ReadOnlyMemory<byte> data)
     private sealed record Field(string Name, int Type, int Tuple = 0, string Class = "");
     private sealed record Schema(string Name, int Version, Field[] Fields, string Parent = "");
     private sealed record Reference(int Id);
-    private sealed record Sequence(int Count, object?[]? Values, long[]? Integers = null, int DataOffset = -1, int CountOffset = -1, int ElementBytes = 1);
+    private sealed record Sequence(int Count, object?[]? Values, long[]? Integers = null, int DataOffset = -1, int CountOffset = -1,
+        int ElementBytes = 1, int CountEndOffset = -1, int EndOffset = -1);
     private sealed record Node(string Class, Dictionary<string, object?> Fields);
     private enum SchemaShape { Unresearched, ParentMismatch, VersionMismatch, FieldMismatch, Current, LegacyBinding, LegacyIgnoredFields, LegacyDeclaration }
     private enum ReferenceShape { Compatible, Incompatible, Unresearched }
@@ -47,13 +48,13 @@ internal sealed partial class HavokTagfilePreflight(ReadOnlyMemory<byte> data)
         try
         {
             reader.Read();
-            AnimationRejection? rejection = reader.CheckConstruction();
+            List<HavokArrayTailRepair.Edit> edits = [];
+            AnimationRejection? rejection = reader.CheckConstruction(allowRepair, edits);
             rejection ??= reader.CheckBindingIndex(maximumBindingIndex);
 
             if (rejection != null)
                 return rejection;
 
-            List<HavokByteArrayRepair.Edit> edits = [];
             foreach (Node? node in reader._objects)
             {
                 if (node?.Class is not "hkaSplineCompressedAnimation")
@@ -71,14 +72,14 @@ internal sealed partial class HavokTagfilePreflight(ReadOnlyMemory<byte> data)
                     return new(AnimationRejectionKind.Malformed, "Spline rotation data needs readable tail padding");
 
                 Sequence payload = (Sequence)node.Fields["data"]!;
-                edits.Add(new(payload.CountOffset, payload.DataOffset, payload.Count, padding));
+                edits.Add(new(payload.CountOffset, payload.CountEndOffset, payload.EndOffset, payload.Count, padding));
             }
 
             if (edits.Count == 0)
                 return null;
 
             edits.Sort(static (left, right) => left.CountOffset.CompareTo(right.CountOffset));
-            rejection = HavokByteArrayRepair.Apply(bytes.Span, edits, out byte[]? candidate);
+            rejection = HavokArrayTailRepair.Apply(bytes.Span, edits, out byte[]? candidate);
 
             if (rejection != null)
                 return rejection;
@@ -171,7 +172,7 @@ internal sealed partial class HavokTagfilePreflight(ReadOnlyMemory<byte> data)
         Sequence Array(string name) => animation.Fields.GetValueOrDefault(name) as Sequence ?? new(0, null);
     }
 
-    private AnimationRejection? CheckConstruction()
+    private AnimationRejection? CheckConstruction(bool allowRepair, List<HavokArrayTailRepair.Edit> edits)
     {
         foreach (Schema schema in _schemas.Skip(1))
         {
@@ -256,7 +257,7 @@ internal sealed partial class HavokTagfilePreflight(ReadOnlyMemory<byte> data)
 
                 Sequence compressed = node.Fields.GetValueOrDefault("compressedData") as Sequence ?? new(0, null);
                 Sequence floats = node.Fields.GetValueOrDefault("floatData") as Sequence ?? new(0, null);
-                AnimationRejection? rejection = PredictivePayloadValidator.Validate(
+                PredictivePayloadValidator.Result result = PredictivePayloadValidator.Inspect(
                     Integer("numFrames"), compressed.Count == 0 ? [] : data.Span.Slice(compressed.DataOffset, compressed.Count),
                     (node.Fields.GetValueOrDefault("intData") as Sequence)?.Integers ?? [],
                     offsets.Length == 0 ? new long[9] : offsets,
@@ -264,7 +265,13 @@ internal sealed partial class HavokTagfilePreflight(ReadOnlyMemory<byte> data)
                     (node.Fields.GetValueOrDefault("floatArrayOffsets") as Sequence)?.Integers ?? new long[3],
                     Integer("numFloatSlots"), Integer("firstFloatBlockScaleAndOffsetIndex"), ref _remainingDecodedValues);
 
-                if (rejection != null) return rejection;
+                if (result.RequiredIntegerPadding > 0 && allowRepair)
+                {
+                    Sequence integers = (Sequence)node.Fields["intData"]!;
+                    edits.Add(new(integers.CountOffset, integers.CountEndOffset, integers.EndOffset,
+                        integers.Count, result.RequiredIntegerPadding));
+                }
+                else if (result.Rejection != null) return result.Rejection;
 
                 int Integer(string name) => node.Fields.GetValueOrDefault(name) is long number ? unchecked((int)number) : 0;
             }
@@ -557,9 +564,11 @@ internal sealed partial class HavokTagfilePreflight(ReadOnlyMemory<byte> data)
 
         int countOffset = _at;
         int count = (field.Type & 16) != 0 ? Count(data.Length) : field.Tuple;
+        int countEnd = _at;
         Sequence result = ReadArray(field, count);
 
-        return field.Type == 17 ? result with { CountOffset = countOffset } : result;
+        return field.Type is 17 or 18
+            ? result with { CountOffset = countOffset, CountEndOffset = countEnd, EndOffset = _at } : result;
     }
 
     private Sequence ReadArray(Field field, int count, bool retainValues = false)

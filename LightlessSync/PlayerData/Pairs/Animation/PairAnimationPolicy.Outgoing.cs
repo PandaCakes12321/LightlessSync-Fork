@@ -97,8 +97,7 @@ internal sealed partial class PairAnimationPolicy
         }
         else
         {
-            var localSkeletonSignature = AnimationSkeletonUtility.BuildSkeletonDefinitionSignature(playerSkeletons);
-            var targetSkeletons = AnimationSkeletonUtility.BuildTargetSkeletonDefinitionSet(playerSkeletons);
+            Dictionary<string, TargetSkeletonDefinitionSet> targetContexts = new(StringComparer.Ordinal);
 
             if (configService.Current.VerboseDiagnosticLogging)
             {
@@ -129,34 +128,44 @@ internal sealed partial class PairAnimationPolicy
                     continue;
                 }
 
-                var validationKey = BuildPapValidationCacheKey(
-                    hash,
-                    localSkeletonSignature,
-                    mode);
-
-                bool isCompatible;
-                string reason;
-                if (animationRuntimeCacheManager.TryGetPapValidationResult(validationKey, out isCompatible, out reason))
+                bool isCompatible = true;
+                string reason = string.Empty;
+                var targetKinds = g.SelectMany(static replacement => replacement.GamePaths)
+                    .Where(static path => path.EndsWith(".pap", StringComparison.OrdinalIgnoreCase))
+                    .Select(static path => AnimationTargetUtility.GetPapTargetSkeletonKind(path) ?? string.Empty)
+                    .Distinct(StringComparer.Ordinal);
+                foreach (string kind in targetKinds)
                 {
-                }
-                else
-                {
-                    try
+                    if (!targetContexts.TryGetValue(kind, out var targetSkeletons))
                     {
-                        isCompatible = PapAnimationService.IsPapCompatibleWithTargetSkeletons(
-                            papMetadata,
-                            targetSkeletons,
-                            mode,
-                            out reason);
-                    }
-                    catch (Exception ex)
-                    {
-                        logger.LogWarning(ex, "Error validating PAP bindings for hash={hash}, path={path}. Treating as incompatible.", hash, papPathSummary);
-                        reason = $"Exception during PAP validation: {ex.Message}";
-                        isCompatible = false;
+                        targetSkeletons = AnimationSkeletonUtility.BuildTargetSkeletonDefinitionSet(
+                            playerSkeletons, kind.Length == 0 ? null : kind);
+                        targetSkeletons = targetSkeletons with
+                        {
+                            Signature = AnimationSkeletonUtility.BuildSkeletonDefinitionSignature(targetSkeletons.Ordered),
+                        };
+                        targetContexts.Add(kind, targetSkeletons);
                     }
 
-                    animationRuntimeCacheManager.UpsertPapValidationResult(validationKey, isCompatible, reason);
+                    var validationKey = BuildPapValidationCacheKey(hash, targetSkeletons.Signature, mode);
+                    if (!animationRuntimeCacheManager.TryGetPapValidationResult(validationKey, out isCompatible, out reason))
+                    {
+                        try
+                        {
+                            isCompatible = PapAnimationService.IsPapCompatibleWithTargetSkeletons(
+                                papMetadata, targetSkeletons, mode, out reason);
+                        }
+                        catch (Exception ex)
+                        {
+                            logger.LogWarning(ex, "Error validating PAP bindings for hash={hash}, path={path}. Treating as incompatible.", hash, papPathSummary);
+                            reason = $"Exception during PAP validation: {ex.Message}";
+                            isCompatible = false;
+                        }
+
+                        animationRuntimeCacheManager.UpsertPapValidationResult(validationKey, isCompatible, reason);
+                    }
+                    if (!isCompatible)
+                        break;
                 }
 
                 if (isCompatible)

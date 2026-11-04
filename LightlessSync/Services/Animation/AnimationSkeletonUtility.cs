@@ -18,8 +18,6 @@ public static class AnimationSkeletonUtility
         if (handler is null || handler.Address == nint.Zero)
             return null;
 
-        Dictionary<string, SkeletonDefinition> definitions = new(StringComparer.OrdinalIgnoreCase);
-
         try
         {
             var drawObject = ((Character*)handler.Address)->GameObject.DrawObject;
@@ -36,6 +34,7 @@ public static class AnimationSkeletonUtility
             if (partialCount <= 0 || resourceHandles == null)
                 return null;
 
+            List<SkeletonDefinition> definitions = new(partialCount);
             for (var i = 0; i < partialCount; i++)
             {
                 var handle = *(resourceHandles + i);
@@ -51,7 +50,7 @@ public static class AnimationSkeletonUtility
 
                 var skeletonKey = PapValidationUtility.CanonicalizeSkeletonKey(rawName);
                 if (string.IsNullOrEmpty(skeletonKey))
-                    continue;
+                    skeletonKey = $"partial{i}";
 
                 var boneCount = handle->BoneCount;
                 if (boneCount == 0)
@@ -65,7 +64,20 @@ public static class AnimationSkeletonUtility
                 if (definition == null)
                     continue;
 
-                definitions[definition.NormalizedName] = definition;
+                definition = definition with
+                {
+                    SkeletonId = handle->SkeletonData.CharacterId,
+                    AnimationTargets = i switch
+                    {
+                        0 => AnimationSkeletonTarget.Body | (partialCount < 2 || resourceHandles[1] == null
+                            ? AnimationSkeletonTarget.Face : AnimationSkeletonTarget.None),
+                        1 => AnimationSkeletonTarget.Face,
+                        _ => AnimationSkeletonTarget.None,
+                    },
+                    NormalizedName = $"{definition.NormalizedName}|partial:{i}",
+                };
+                definition = definition with { RetargetSources = SkeletonRetargeting.ReadSources(definition, handle) };
+                definitions.Add(definition);
 
                 if (logDetails)
                 {
@@ -75,19 +87,15 @@ public static class AnimationSkeletonUtility
                         boneCount);
                 }
             }
+
+            definitions.Sort(static (left, right) => StringComparer.OrdinalIgnoreCase.Compare(left.NormalizedName, right.NormalizedName));
+            return definitions.Count == 0 ? null : definitions;
         }
         catch (Exception ex)
         {
             logger?.LogWarning(ex, "Could not process skeleton data");
             return null;
         }
-
-        if (definitions.Count == 0)
-            return null;
-
-        return definitions.Values
-            .OrderBy(static definition => definition.NormalizedName, StringComparer.OrdinalIgnoreCase)
-            .ToList();
     }
 
     public static void DumpLocalSkeletonIndices(
@@ -133,19 +141,19 @@ public static class AnimationSkeletonUtility
         string? gamePath = null,
         string? resolvedPath = null)
     {
-        if (skeleton == null || skeleton->Bones.Data == null || skeleton->Bones.Length <= 0
-            || skeleton->Bones.Length > skeleton->Bones.Capacity)
+        if (skeleton == null || skeleton->Bones.Length <= 0 || !SkeletonMappingValidator.HasValidArrayShape(skeleton->Bones))
             return null;
 
-        Dictionary<string, ushort> boneNameToIndex = new(StringComparer.OrdinalIgnoreCase);
-        Dictionary<ushort, string> indexToBoneName = new();
-        var skeletonBoneCount = skeleton->Bones.Length > 0 ? (uint)skeleton->Bones.Length : 0u;
+        var skeletonBoneCount = (uint)skeleton->Bones.Length;
         var maxExclusive = boneCountHint == 0
             ? skeletonBoneCount
             : Math.Min(skeletonBoneCount, boneCountHint);
         if (maxExclusive == 0)
             return null;
 
+        int capacity = (int)Math.Min(maxExclusive, ushort.MaxValue + 1u);
+        Dictionary<string, ushort> boneNameToIndex = new(capacity, StringComparer.OrdinalIgnoreCase);
+        Dictionary<ushort, string> indexToBoneName = new(capacity);
         for (uint boneIndex = 0; boneIndex < maxExclusive && boneIndex <= ushort.MaxValue; boneIndex++)
         {
             var name = skeleton->Bones[(int)boneIndex].Name.String;
@@ -200,10 +208,18 @@ public static class AnimationSkeletonUtility
     public static SkeletonDefinition NormalizeSkeletonDefinitionForCache(SkeletonDefinition definition)
     {
         var normalizedResolvedPath = NormalizeCacheResolvedPath(definition.Identity, definition.ResolvedPath);
-        if (string.Equals(normalizedResolvedPath, definition.ResolvedPath, StringComparison.Ordinal))
+        bool sourcesNeedNormalization = definition.RetargetSources.Any(static source =>
+            IsIncomingSkeletonIdentity(source.Identity) && source.ResolvedPath != null);
+        if (string.Equals(normalizedResolvedPath, definition.ResolvedPath, StringComparison.Ordinal) && !sourcesNeedNormalization)
             return definition;
 
-        return definition with { ResolvedPath = normalizedResolvedPath };
+        return definition with
+        {
+            ResolvedPath = normalizedResolvedPath,
+            RetargetSources = sourcesNeedNormalization
+                ? definition.RetargetSources.Select(NormalizeSkeletonDefinitionForCache).ToArray()
+                : definition.RetargetSources,
+        };
     }
 
     internal static bool HasSameBoneLayout(SkeletonDefinition expected, SkeletonDefinition actual)
@@ -241,20 +257,32 @@ public static class AnimationSkeletonUtility
                 .Append(definition.BoneCount)
                 .Append(':')
                 .Append(definition.Identity)
+                .Append(':')
+                .Append(definition.GamePath)
+                .Append(':')
+                .Append(definition.AnimationTargets)
+                .Append(':')
+                .Append(definition.SkeletonId)
                 .Append('|');
+            foreach (var source in definition.RetargetSources.OrderBy(static source => source.SkeletonId))
+                builder.Append(source.SkeletonId).Append(':').Append(source.BoneCount).Append(':').Append(source.Identity).Append('|');
         }
 
         return AnimationCacheUtility.HashSignature(builder);
     }
 
-    internal static TargetSkeletonDefinitionSet BuildTargetSkeletonDefinitionSet(IReadOnlyCollection<SkeletonDefinition> definitions)
+    internal static TargetSkeletonDefinitionSet BuildTargetSkeletonDefinitionSet(
+        IReadOnlyCollection<SkeletonDefinition> definitions, string? targetKind = null)
     {
         Dictionary<string, SkeletonDefinition> exact = new(StringComparer.OrdinalIgnoreCase);
         Dictionary<string, List<SkeletonDefinition>> byBucket = new(StringComparer.OrdinalIgnoreCase);
-        List<SkeletonDefinition> ordered = [];
+        List<SkeletonDefinition> ordered = new(definitions.Count);
 
         foreach (var definition in definitions)
         {
+            if (targetKind != null && !AnimationTargetUtility.IsSkeletonKind(definition, targetKind))
+                continue;
+
             if (exact.TryGetValue(definition.NormalizedName, out var existing))
                 ordered.Remove(existing);
 

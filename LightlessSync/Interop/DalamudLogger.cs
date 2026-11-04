@@ -27,7 +27,7 @@ internal sealed class DalamudLogger : ILogger
 
     public bool IsEnabled(LogLevel logLevel)
     {
-        return (int)_lightlessConfigService.Current.LogLevel <= (int)logLevel;
+        return logLevel != LogLevel.None && (int)_lightlessConfigService.Current.LogLevel <= (int)logLevel;
     }
 
     public void Log<TState>(LogLevel logLevel, EventId eventId, TState state, Exception? exception, Func<TState, Exception?, string> formatter)
@@ -35,13 +35,14 @@ internal sealed class DalamudLogger : ILogger
         if (!IsEnabled(logLevel)) return;
 
         string unsupported = _hasModifiedGameFiles ? "[UNSUPPORTED]" : string.Empty;
+        string message = formatter(state, exception);
 
         if ((int)logLevel <= (int)LogLevel.Information)
-            _pluginLog.Information($"{unsupported}[{_name}]{{{(int)logLevel}}} {state}{(_hasModifiedGameFiles ? "." : string.Empty)}");
+            _pluginLog.Information("{Message:l}", $"{unsupported}[{_name}]{{{(int)logLevel}}} {message}{(_hasModifiedGameFiles ? "." : string.Empty)}");
         else
         {
             StringBuilder sb = new();
-            sb.Append($"{unsupported}[{_name}]{{{(int)logLevel}}} {state}{(_hasModifiedGameFiles ? "." : string.Empty)} {exception?.Message}");
+            sb.Append($"{unsupported}[{_name}]{{{(int)logLevel}}} {message}{(_hasModifiedGameFiles ? "." : string.Empty)} {exception?.Message}");
             if (!string.IsNullOrWhiteSpace(exception?.StackTrace))
                 sb.AppendLine(exception?.StackTrace);
             var innerException = exception?.InnerException;
@@ -52,11 +53,11 @@ internal sealed class DalamudLogger : ILogger
                 innerException = innerException.InnerException;
             }
             if (logLevel == LogLevel.Warning)
-                _pluginLog.Warning(sb.ToString());
+                _pluginLog.Warning("{Message:l}", sb.ToString());
             else if (logLevel == LogLevel.Error)
-                _pluginLog.Error(sb.ToString());
+                _pluginLog.Error("{Message:l}", sb.ToString());
             else
-                _pluginLog.Fatal(sb.ToString());
+                _pluginLog.Fatal("{Message:l}", sb.ToString());
         }
     }
 }

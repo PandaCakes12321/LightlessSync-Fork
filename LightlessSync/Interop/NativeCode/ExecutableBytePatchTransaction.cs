@@ -1,4 +1,4 @@
-namespace LightlessSync.Services.Animation;
+namespace LightlessSync.Interop.NativeCode;
 
 internal readonly record struct ExecutableBytePatch(
     string Name,

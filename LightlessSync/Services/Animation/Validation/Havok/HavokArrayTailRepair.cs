@@ -1,8 +1,8 @@
 namespace LightlessSync.Services.Animation;
 
-internal static class HavokByteArrayRepair
+internal static class HavokArrayTailRepair
 {
-    internal readonly record struct Edit(int CountOffset, int DataOffset, int Count, int Padding);
+    internal readonly record struct Edit(int CountOffset, int CountEndOffset, int DataEndOffset, int Count, int Padding);
 
     internal static AnimationRejection? Apply(ReadOnlySpan<byte> source, IReadOnlyList<Edit> edits, out byte[]? result)
     {
@@ -12,13 +12,13 @@ internal static class HavokByteArrayRepair
         Span<byte> encoded = stackalloc byte[5];
         foreach (Edit edit in edits)
         {
-            if (edit.CountOffset < end || edit.DataOffset <= edit.CountOffset || edit.DataOffset > source.Length
-                || edit.DataOffset - edit.CountOffset > 5 || edit.Count < 0 || edit.Count > source.Length - edit.DataOffset
-                || edit.Padding is < 1 or > 3)
-                throw new InvalidDataException("Invalid serialized byte-array repair span");
+            if (edit.CountOffset < end || edit.CountEndOffset <= edit.CountOffset || edit.DataEndOffset > source.Length
+                || edit.CountEndOffset - edit.CountOffset > 5 || edit.DataEndOffset < edit.CountEndOffset
+                || edit.Count < 0 || edit.Count > edit.DataEndOffset - edit.CountEndOffset || edit.Padding < 1)
+                throw new InvalidDataException("Invalid serialized array repair span");
             int width = EncodeCount(checked(edit.Count + edit.Padding), encoded);
-            length += width - (edit.DataOffset - edit.CountOffset) + edit.Padding;
-            end = edit.DataOffset + edit.Count;
+            length += width - (edit.CountEndOffset - edit.CountOffset) + edit.Padding;
+            end = edit.DataEndOffset;
         }
         if (length is < 0 or > AnimationGuardPolicy.MaximumPapBytes)
             return new(AnimationRejectionKind.LimitExceeded, "Repaired tagfile exceeds the byte budget");
@@ -33,9 +33,10 @@ internal static class HavokByteArrayRepair
             int width = EncodeCount(edit.Count + edit.Padding, encoded);
             encoded[..width].CopyTo(result.AsSpan(write));
             write += width;
-            source.Slice(edit.DataOffset, edit.Count).CopyTo(result.AsSpan(write));
-            write += edit.Count + edit.Padding;
-            read = edit.DataOffset + edit.Count;
+            int body = edit.DataEndOffset - edit.CountEndOffset;
+            source.Slice(edit.CountEndOffset, body).CopyTo(result.AsSpan(write));
+            write += body + edit.Padding;
+            read = edit.DataEndOffset;
         }
         source[read..].CopyTo(result.AsSpan(write));
         return null;

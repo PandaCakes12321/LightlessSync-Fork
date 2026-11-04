@@ -66,43 +66,7 @@ public static partial class PapValidationUtility
             return false;
         }
 
-        if (targetSkeletons.Ordered.Count == 0)
-        {
-            reason = "No target skeletons were available";
-            return false;
-        }
-
-        if (metadata.Bindings.Count == 0)
-        {
-            // Empty animation container, trivially fits
-            return true;
-        }
-
-        foreach (var binding in metadata.Bindings)
-        {
-            if (!IsBindingCompatibleWithAnyTargetSkeleton(binding, targetSkeletons, out reason))
-                return false;
-        }
-
-        return true;
-    }
-
-    private static bool IsBindingCompatibleWithAnyTargetSkeleton(
-        PapBindingMetadata binding,
-        TargetSkeletonDefinitionSet targetSkeletons,
-        out string reason)
-    {
-        reason = string.Empty;
-        string lastReason = string.Empty;
-
-        foreach (var skeleton in targetSkeletons.Ordered)
-        {
-            if (IsBindingCompatibleWithSkeleton(binding, skeleton, out lastReason))
-                return true;
-        }
-
-        reason = $"Binding '{binding.RawSkeletonName}' was not compatible with any of {targetSkeletons.Ordered.Count} target skeleton(s): {lastReason}";
-        return false;
+        return DoesPapFitTargetSkeletonsAsIs(metadata, targetSkeletons, out reason);
     }
 
     public static bool DoesPapFitTargetSkeletonsAsIs(
@@ -135,22 +99,35 @@ public static partial class PapValidationUtility
 
         foreach (var binding in metadata.Bindings)
         {
-            if (!DoesBindingFitSelectedTargetSkeletonAsIs(binding, targetSkeletons, out reason))
+            if (!TryResolveTargetSkeleton(binding, targetSkeletons, out var target, out reason)
+             || !DoesBindingFitTargetSkeletonAsIs(binding, ResolveAnimationSource(target, metadata.SkeletonId),
+                    metadata.SkeletonId is { } id && target.SkeletonId == id, out reason))
                 return false;
         }
 
         return true;
     }
 
-    private static bool DoesBindingFitSelectedTargetSkeletonAsIs(
-        PapBindingMetadata binding,
-        TargetSkeletonDefinitionSet targetSkeletons,
-        out string reason)
+    internal static bool TryResolveAnimationSkeleton(PapBindingMetadata binding, uint? skeletonId,
+        TargetSkeletonDefinitionSet targetSkeletons, out SkeletonDefinition skeleton, out string reason)
     {
-        if (!TryResolveTargetSkeleton(binding, targetSkeletons, out var targetSkeleton, out reason))
+        if (!TryResolveTargetSkeleton(binding, targetSkeletons, out skeleton, out reason))
             return false;
+        skeleton = ResolveAnimationSource(skeleton, skeletonId);
+        return true;
+    }
 
-        return DoesBindingFitTargetSkeletonAsIs(binding, targetSkeleton, out reason);
+    private static SkeletonDefinition ResolveAnimationSource(SkeletonDefinition skeleton, uint? skeletonId)
+    {
+        if (skeletonId is { } sourceId && skeleton.SkeletonId != sourceId)
+        {
+            foreach (var source in skeleton.RetargetSources)
+            {
+                if (source.SkeletonId == sourceId)
+                    return source;
+            }
+        }
+        return skeleton;
     }
 
     internal static bool TryResolveTargetSkeleton(
@@ -240,7 +217,7 @@ public static partial class PapValidationUtility
         for (int i = 0; i < targetSkeletons.Ordered.Count; ++i)
         {
             SkeletonDefinition candidate = targetSkeletons.Ordered[i];
-            if (!IsTargetSkeletonKind(candidate, skeletonKind))
+            if (!AnimationTargetUtility.IsSkeletonKind(candidate, skeletonKind))
                 continue;
             if (match != null)
             {
@@ -278,62 +255,34 @@ public static partial class PapValidationUtility
         return null;
     }
 
-    private static bool IsTargetSkeletonKind(SkeletonDefinition definition, string skeletonKind)
-    {
-        var pathOrName = definition.GamePath ?? definition.RawName;
-        return string.Equals(skeletonKind, "face", StringComparison.Ordinal)
-            ? AnimationTargetUtility.IsFaceSkeletonName(pathOrName)
-            : AnimationTargetUtility.IsBaseSkeletonName(pathOrName);
-    }
-
-    private static bool IsBindingCompatibleWithSkeleton(
-        PapBindingMetadata binding,
-        SkeletonDefinition targetSkeleton,
-        out string reason)
-    {
-        reason = string.Empty;
-
-        if (binding.HasNegativeTransformBoneIndices)
-        {
-            reason = $"PAP binding '{binding.RawSkeletonName}' contained negative transform track indices";
-            return false;
-        }
-
-        if (binding.TransformBoneIndices.Count == 0)
-            return true;
-
-        foreach (var idx in binding.TransformBoneIndices)
-        {
-            if (idx >= targetSkeleton.BoneCount)
-            {
-                reason = $"PAP binding '{binding.RawSkeletonName}' used bone index {idx} (max={binding.MaxTransformBoneIndex}) that did not fit target skeleton '{targetSkeleton.RawName}' (boneCount={targetSkeleton.BoneCount})";
-                return false;
-            }
-        }
-
-        return true;
-    }
-
     private static bool DoesBindingFitTargetSkeletonAsIs(
         PapBindingMetadata binding,
         SkeletonDefinition targetSkeleton,
+        bool directSampling,
         out string reason)
     {
         reason = string.Empty;
 
-        if (binding.HasNegativeTransformBoneIndices)
-        {
-            reason = $"PAP binding '{binding.RawSkeletonName}' contained negative transform track indices";
-            return false;
-        }
-
-        if (binding.MaxTransformBoneIndex < 0)
+        int maximum = binding.MaxTransformBoneIndex;
+        foreach (short index in binding.TransformBoneIndices)
+            maximum = Math.Max(maximum, index);
+        if (!binding.HasNegativeTransformBoneIndices && maximum < targetSkeleton.BoneCount)
             return true;
 
-        if (binding.MaxTransformBoneIndex < targetSkeleton.BoneCount)
+        // Mapper setup reads every map entry, direct source sampling can ignore a suffix.
+        if ((!binding.HasNegativeTransformBoneIndices || directSampling) && !binding.HasPartitionIndices
+            && binding.AnimationType is "SplineCompressedAnimation" or "InterleavedAnimation"
+            && binding.TransformBoneIndices.Length <= binding.TransformTrackCount
+            && SkeletonMappingValidationUtility.TryGetMappedSourceSampleCount(
+                binding.TransformBoneIndices, [], targetSkeleton.BoneCount,
+                SkeletonMappingValidationUtility.GetTransformScratchWriteCapacity(targetSkeleton.BoneCount),
+                out int requested, out _)
+            && SkeletonMappingValidationUtility.IsSourceSampleCountSafe(requested, binding.TransformTrackCount))
             return true;
 
-        reason = $"PAP binding '{binding.RawSkeletonName}' used bone index {binding.MaxTransformBoneIndex} that did not fit target skeleton '{targetSkeleton.RawName}' (boneCount={targetSkeleton.BoneCount})";
+        reason = binding.HasNegativeTransformBoneIndices
+            ? $"PAP binding '{binding.RawSkeletonName}' contained negative transform track indices"
+            : $"PAP binding '{binding.RawSkeletonName}' used bone index {maximum} that did not fit target skeleton '{targetSkeleton.RawName}' (boneCount={targetSkeleton.BoneCount})";
         return false;
     }
 

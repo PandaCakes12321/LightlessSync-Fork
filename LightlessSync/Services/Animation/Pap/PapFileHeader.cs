@@ -4,6 +4,7 @@ namespace LightlessSync.Services.Animation;
 
 internal readonly record struct PapFileHeader(int AnimationCount, int HavokOffset, int FooterOffset)
 {
+    internal uint SkeletonId { get; init; }
     internal const int Size = 26;
     // each entry is 40 bytes: name[32], type[2], binding index[2], face[4]
     internal const int EntrySize = 40;
@@ -33,7 +34,7 @@ internal readonly record struct PapFileHeader(int AnimationCount, int HavokOffse
         if (count < 0 || havok < Size + (count * EntrySize) || footer <= havok || footer > fileLength)
             return new(AnimationRejectionKind.Malformed, "Invalid PAP animation table or payload boundaries");
 
-        header = new(count, havok, footer);
+        header = new(count, havok, footer) { SkeletonId = BinaryPrimitives.ReadUInt32LittleEndian(data[10..]) };
 
         return null;
     }

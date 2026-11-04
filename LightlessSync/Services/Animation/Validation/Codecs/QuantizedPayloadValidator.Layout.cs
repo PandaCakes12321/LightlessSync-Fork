@@ -4,6 +4,56 @@ namespace LightlessSync.Services.Animation;
 
 internal static partial class QuantizedPayloadValidator
 {
+    internal static bool CanTrimTransformPrefix(ReadOnlySpan<byte> data, int count)
+    {
+        if (data.Length < QuantizedAnimationHeader.Size)
+            return false;
+        QuantizedAnimationHeader header = MemoryMarshal.Read<QuantizedAnimationHeader>(data);
+        int bones = header.SerializedTransformMaskCount, floats = header.SerializedFloatMaskCount;
+        if (count <= 0 || count >= bones
+            || !TryValidateLayout(data, bones, floats, out _, out _)
+            || !TryValidateLayout(data, count, floats, out _, out _))
+            return false;
+        foreach (byte mask in data.Slice(QuantizedAnimationHeader.Size, bones))
+            if (mask == 0)
+                return false;
+
+        int end = QuantizedAnimationHeader.Size + bones + floats;
+        if (header.HeaderSize < end
+            || header.StaticTransformCount + header.StaticRotationCount + header.StaticFloatCount > 0 && header.StaticIndicesOffset < end
+            || header.StaticTransformCount > 0 && header.StaticValuesOffset < end
+            || header.StaticRotationCount > 0 && header.StaticRotationValuesOffset < end
+            || header.StaticFloatCount > 0 && header.StaticFloatValuesOffset < end
+            || header.DynamicTransformCount + header.DynamicRotationCount + header.DynamicFloatCount > 0 && header.DynamicIndicesOffset < end
+            || header.DynamicTransformCount > 0 && (header.DynamicOffsetsOffset < end || header.DynamicScalesOffset < end)
+            || header.DynamicFloatCount > 0 && (header.DynamicFloatOffsetsOffset < end || header.DynamicFloatScalesOffset < end))
+            return false;
+
+        return KeepsTablePrefix(data, header.StaticIndicesOffset, header.StaticTransformCount, bones * 12, count * 12, false)
+            && KeepsTablePrefix(data, header.StaticRotationIndicesOffset, header.StaticRotationCount, bones * 3, count * 3, true)
+            && KeepsTablePrefix(data, header.DynamicRotationIndicesOffset, header.DynamicRotationCount, bones * 3, count * 3, true);
+    }
+
+    private static bool KeepsTablePrefix(ReadOnlySpan<byte> data, int offset, int count, int oldLimit, int limit, bool rotations)
+    {
+        bool removed = false;
+        for (int i = 0; i < count; ++i)
+        {
+            int index = Word(data, offset + 2 * i);
+            if (index >= oldLimit)
+                break;
+            if (index >= limit)
+                removed = true;
+            else if (removed)
+                return false;
+
+            if (rotations && i % 4 == 0 && i < (count & ~3) - 4
+                && index < limit && Word(data, offset + 2 * (i + 3)) >= limit)
+                return false;
+        }
+        return true;
+    }
+
     internal static bool TryValidateLayout(ReadOnlySpan<byte> data, int transforms, int floats,
         out int dynamicRotationBytes, out SkeletonMappingValidationFailure failure)
     {

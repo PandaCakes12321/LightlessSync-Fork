@@ -366,7 +366,8 @@ internal sealed class PapAnimationService : IHostedService, IDisposable
         PapMetadata storedMetadata;
         using (OperationTimingProfile.MeasureCurrent("penumbra.pap_metadata_store"))
         {
-            storedMetadata = StoreOwnedPapMetadata(normalizedHash, parseResult.Metadata, saveToDisk: true);
+            storedMetadata = StoreOwnedPapMetadata(normalizedHash,
+                parseResult.Metadata with { SkeletonId = readSuccess.Layout.SkeletonId }, saveToDisk: true);
             StorePapParseArtifact(normalizedHash, storedMetadata, payload!, readSuccess.Layout);
         }
         return new(new(storedMetadata, payload!.Retain(), readSuccess.Layout));

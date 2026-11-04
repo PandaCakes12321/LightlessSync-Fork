@@ -5,6 +5,7 @@ using FFXIVClientStructs.Havok.Animation.Mapper;
 using FFXIVClientStructs.Havok.Animation.Playback;
 using FFXIVClientStructs.Havok.Animation.Playback.Control;
 using FFXIVClientStructs.Havok.Animation.Playback.Control.Default;
+using FFXIVClientStructs.Havok.Animation.Rig;
 using FFXIVClientStructs.Havok.Common.Base.Container.Array;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
@@ -12,10 +13,11 @@ using System.Runtime.InteropServices;
 
 namespace LightlessSync.Services.Animation;
 
-internal sealed unsafe class SkeletonMappingGuardService(
+internal sealed unsafe partial class SkeletonMappingGuardService(
     ILogger<SkeletonMappingGuardService> logger,
     IGameInteropProvider gameInteropProvider,
-    ISigScanner sigScanner) : IHostedService, IDisposable
+    ISigScanner sigScanner,
+    IFramework framework) : IHostedService, IDisposable
 {
     [StructLayout(LayoutKind.Explicit, Size = 0x90)]
     private struct NativeAnimationControlVTable
@@ -25,67 +27,63 @@ internal sealed unsafe class SkeletonMappingGuardService(
 
     private const string SetSkeletonMapperSignature = "48 89 5C 24 ?? 57 48 83 EC ?? 4C 8B 81 ?? ?? ?? ?? 48 8B FA 48 8B D9";
     private const string SetupSkeletonMappingSignature = "4C 89 4C 24 ?? 4C 89 44 24 ?? 55 53 56";
-    private const string AddAnimationControlSignature = "48 89 5C 24 ?? 48 89 74 24 ?? 57 48 83 EC ?? 8B 41 ?? 48 8B DA";
     private const string ReserveArraySignature = "48 89 5C 24 ?? 48 89 74 24 ?? 48 89 7C 24 ?? 41 56 48 83 EC ?? 8B 74 24";
     private const string HavokAllocatorSignature = "48 8D 15 ?? ?? ?? ?? 45 8B CF 48 8D 4D ?? 44 0F 4C C8 4D 8B C4";
     private static readonly TimeSpan WarningInterval = TimeSpan.FromSeconds(30);
 
-    private unsafe delegate nint SetSkeletonMapperDelegate(hkaDefaultAnimationControl* control, hkaSkeletonMapper* mapper);
-    private unsafe delegate void SetupSkeletonMappingDelegate(
+    private delegate nint SetSkeletonMapperDelegate(hkaDefaultAnimationControl* control, hkaSkeletonMapper* mapper);
+    private delegate void SetupSkeletonMappingDelegate(
         hkaSkeletonMapper* mapper,
         hkaAnimationBinding* binding,
         hkArray<short>* sourceBoneToTrackIndices,
         hkArray<short>* destinationBoneToTrackIndices,
         hkArray<short>* destinationTrackToBoneIndices);
-    private unsafe delegate void AddAnimationControlDelegate(hkaAnimatedSkeleton* skeleton, hkaAnimationControl* control);
 
     private readonly Lock _warningLock = new();
     private Hook<SetSkeletonMapperDelegate>? _setSkeletonMapperHook;
     private Hook<SetupSkeletonMappingDelegate>? _setupSkeletonMappingHook;
-    private Hook<AddAnimationControlDelegate>? _addAnimationControlHook;
+    private Hook<hkaAnimatedSkeleton.Delegates.addAnimationControl>? _addAnimationControlHook;
     private delegate* unmanaged<int*, void*, hkArray<short>*, int, int, void> _reserveArray;
     private nint _havokAllocator;
     private DateTime _nextWarningUtc;
     private int _suppressedWarnings;
 
-    public Task StartAsync(CancellationToken cancellationToken)
+    private void ResolveHooks()
     {
-        cancellationToken.ThrowIfCancellationRequested();
+        var setMapperAddress = sigScanner.ScanText(SetSkeletonMapperSignature);
+        var setupMappingAddress = sigScanner.ScanText(SetupSkeletonMappingSignature);
+        var addAnimationControlAddress = hkaAnimatedSkeleton.Addresses.addAnimationControl.Value;
+        if (addAnimationControlAddress == 0)
+            throw new InvalidOperationException("Could not resolve the address of hkaAnimatedSkeleton.addAnimationControl.");
+        _reserveArray = (delegate* unmanaged<int*, void*, hkArray<short>*, int, int, void>)sigScanner.ScanText(ReserveArraySignature);
+        _havokAllocator = sigScanner.GetStaticAddressFromSig(HavokAllocatorSignature);
 
-        try
-        {
-            var setMapperAddress = sigScanner.ScanText(SetSkeletonMapperSignature);
-            var setupMappingAddress = sigScanner.ScanText(SetupSkeletonMappingSignature);
-            var addAnimationControlAddress = sigScanner.ScanText(AddAnimationControlSignature);
-            _reserveArray = (delegate* unmanaged<int*, void*, hkArray<short>*, int, int, void>)sigScanner.ScanText(ReserveArraySignature);
-            _havokAllocator = sigScanner.GetStaticAddressFromSig(HavokAllocatorSignature);
-
-            _setSkeletonMapperHook = gameInteropProvider.HookFromAddress<SetSkeletonMapperDelegate>(setMapperAddress, SetSkeletonMapperDetour);
-            _setupSkeletonMappingHook = gameInteropProvider.HookFromAddress<SetupSkeletonMappingDelegate>(setupMappingAddress, SetupSkeletonMappingDetour);
-            _addAnimationControlHook = gameInteropProvider.HookFromAddress<AddAnimationControlDelegate>(addAnimationControlAddress, AddAnimationControlDetour);
-            _addAnimationControlHook.Enable();
-            _setupSkeletonMappingHook.Enable();
-            // setup may run as soon as the mapper is attached, so hook it first
-            _setSkeletonMapperHook.Enable();
-            logger.LogInformation("Enabled animation and skeleton compatibility checks");
-        }
-        catch (Exception ex)
-        {
-            DisposeHooks();
-            logger.LogWarning(ex, "Could not enable animation and skeleton compatibility checks");
-        }
-
-        return Task.CompletedTask;
+        _setSkeletonMapperHook = gameInteropProvider.HookFromAddress<SetSkeletonMapperDelegate>(setMapperAddress, SetSkeletonMapperDetour);
+        _setupSkeletonMappingHook = gameInteropProvider.HookFromAddress<SetupSkeletonMappingDelegate>(setupMappingAddress, SetupSkeletonMappingDetour);
+        _addAnimationControlHook = gameInteropProvider.HookFromAddress<hkaAnimatedSkeleton.Delegates.addAnimationControl>(addAnimationControlAddress, AddAnimationControlDetour);
     }
 
-    public Task StopAsync(CancellationToken cancellationToken)
+    internal static void ValidateSamplingLayouts()
     {
-        DisableHooks();
-        return Task.CompletedTask;
-    }
+        Check<hkaSkeletonMapper>(nameof(hkaSkeletonMapper.Mapping), 0x10);
+        Check<hkaSkeletonMapperData>(nameof(hkaSkeletonMapperData.SkeletonA), 0);
+        Check<hkaSkeleton>(nameof(hkaSkeleton.ReferencePose), 0x38);
+        Check<hkaAnimationControl>(nameof(hkaAnimationControl.Binding), 0x38);
+        Check<hkaDefaultAnimationControl>(nameof(hkaDefaultAnimationControl.Mapper), 0xB8);
+        Check<hkaAnimationBinding>(nameof(hkaAnimationBinding.TransformTrackToBoneIndices), 0x20);
+        Check<hkaAnimationBinding>(nameof(hkaAnimationBinding.FloatTrackToFloatSlotIndices), 0x30);
+        Check<hkaDefaultAnimationControl.hkaDefaultAnimationControlMapperData>(
+            nameof(hkaDefaultAnimationControl.hkaDefaultAnimationControlMapperData.DstTrackToBoneIndices), 0x38);
+        Check<hkArray<short>>(nameof(hkArray<short>.Data), 0);
+        Check<hkArray<short>>(nameof(hkArray<short>.Length), 8);
 
-    public void Dispose()
-        => DisposeHooks();
+        static void Check<T>(string field, int expected) where T : unmanaged
+        {
+            nint actual = Marshal.OffsetOf<T>(field);
+            if (actual != expected)
+                throw new InvalidOperationException($"Animation correction layout mismatch for {typeof(T).Name}.{field}: expected offset 0x{expected:X}, loaded layout reports 0x{actual:X}");
+        }
+    }
 
     private nint SetSkeletonMapperDetour(hkaDefaultAnimationControl* control, hkaSkeletonMapper* mapper)
     {
@@ -251,7 +249,7 @@ internal sealed unsafe class SkeletonMappingGuardService(
         try
         {
             mapper = GetSkeletonMapper(control);
-            if (SkeletonMappingValidator.TryValidateControl(skeleton, control, mapper, out var failure))
+            if (SkeletonMappingValidator.TryValidateControl(skeleton, control, mapper, out var failure, _samplingCorrectionsEnabled))
             {
                 _addAnimationControlHook!.Original(skeleton, control);
                 return;
@@ -307,9 +305,10 @@ internal sealed unsafe class SkeletonMappingGuardService(
 
     private void DisableHooks()
     {
+        _addAnimationControlHook?.Disable();
         _setSkeletonMapperHook?.Disable();
         _setupSkeletonMappingHook?.Disable();
-        _addAnimationControlHook?.Disable();
+        DisposeSamplingCorrections();
     }
 
     private void DisposeHooks()
@@ -331,6 +330,9 @@ internal sealed unsafe class SkeletonMappingGuardService(
         hkaAnimationBinding* binding = null,
         hkaSkeletonMapper* mapper = null)
     {
+        if (!logger.IsEnabled(LogLevel.Warning))
+            return;
+
         var now = DateTime.UtcNow;
         var suppressed = 0;
         lock (_warningLock)
@@ -372,5 +374,13 @@ internal sealed unsafe class SkeletonMappingGuardService(
             transformTracks,
             (nuint)mapper,
             suppressed);
+
+        if (string.Equals(failure.Reason, "predictive rotation destination", StringComparison.Ordinal))
+        {
+            var context = CapturePredictiveRejection(animatedSkeleton, control, mapper);
+            if (context != null)
+                logger.LogWarning("Predictive animation rejection context (samplingCorrectionsEnabled={samplingCorrectionsEnabled}): {context}",
+                    _samplingCorrectionsEnabled, context);
+        }
     }
 }

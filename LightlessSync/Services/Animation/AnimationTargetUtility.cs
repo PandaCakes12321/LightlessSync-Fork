@@ -63,7 +63,7 @@ internal static class AnimationTargetUtility
             || !TryResolveHumanFaceSkeletonSetId(familyCode, faceValue, out var faceSkeletonSetId))
             return false;
 
-        gamePath = faceSkeletonSetId == 0
+        gamePath = faceSkeletonSetId <= 1
             ? BuildVanillaSkeletonGamePath(familyCode)
             : BuildHumanFaceSkeletonGamePath(familyCode, faceSkeletonSetId);
         return !string.IsNullOrWhiteSpace(gamePath);
@@ -118,6 +118,50 @@ internal static class AnimationTargetUtility
         return normalized.Contains("/skeleton/face/", StringComparison.OrdinalIgnoreCase)
             && normalized.EndsWith(".sklb", StringComparison.OrdinalIgnoreCase);
     }
+
+    internal static string? GetPapTargetSkeletonKind(string? gamePath)
+    {
+        if (string.IsNullOrWhiteSpace(gamePath))
+            return null;
+
+        var normalized = gamePath.Replace('\\', '/').Trim().TrimStart('/');
+        int animationIndex = normalized.IndexOf("/animation/", StringComparison.OrdinalIgnoreCase);
+        if (animationIndex < 0)
+            return null;
+
+        var segment = normalized.AsSpan(animationIndex + "/animation/".Length);
+        if (segment.Length < 6 || segment[5] != '/'
+            || !char.IsAsciiDigit(segment[1]) || !char.IsAsciiDigit(segment[2])
+            || !char.IsAsciiDigit(segment[3]) || !char.IsAsciiDigit(segment[4]))
+            return null;
+
+        return char.ToLowerInvariant(segment[0]) switch
+        {
+            'a' => "base",
+            'f' => "face",
+            _ => null,
+        };
+    }
+
+    internal static bool IsSkeletonGamePathKind(string? gamePath, string kind)
+        => kind switch
+        {
+            "base" => IsBaseSkeletonGamePath(gamePath),
+            "face" => IsFaceSkeletonGamePath(gamePath),
+            _ => false,
+        };
+
+    internal static bool IsSkeletonKind(SkeletonDefinition definition, string kind)
+        => kind switch
+        {
+            "base" => definition.AnimationTargets is { } targets
+                ? (targets & AnimationSkeletonTarget.Body) != 0
+                : IsBaseSkeletonName(definition.GamePath ?? definition.RawName),
+            "face" => definition.AnimationTargets is { } targets
+                ? (targets & AnimationSkeletonTarget.Face) != 0
+                : IsFaceSkeletonName(definition.GamePath ?? definition.RawName),
+            _ => false,
+        };
 
     public static bool IsBaseSkeletonName(string? rawName)
     {

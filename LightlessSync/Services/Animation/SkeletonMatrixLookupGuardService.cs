@@ -1,10 +1,8 @@
 using Dalamud.Plugin.Services;
+using LightlessSync.Interop.NativeCode;
 using LightlessSync.Utils;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
-using System.ComponentModel;
-using System.Runtime.ExceptionServices;
-using System.Runtime.InteropServices;
 
 namespace LightlessSync.Services.Animation;
 
@@ -92,10 +90,8 @@ internal sealed class SkeletonMatrixLookupGuardService(
     {
         ValidateBranchTarget(match, definition.Name, "missing handle", definition.MissingHandleBranchOffset,
             0x74, definition.IdentityBlockOffset, readByte);
-        ValidateInstruction(match, definition.Name, "null result", definition.NullBlockOffset,
-            readByte, 0x33, 0xC0);
-        ValidateInstruction(match, definition.Name, "identity result", definition.IdentityBlockOffset,
-            readByte, 0x48, 0x8D, 0x05);
+        NativeExecutableCodeMemory.ValidateInstructions(match + definition.NullBlockOffset, [0x33, 0xC0], readByte);
+        NativeExecutableCodeMemory.ValidateInstructions(match + definition.IdentityBlockOffset, [0x48, 0x8D, 0x05], readByte);
         ValidateBranchTarget(match, definition.Name, "out of range", definition.RangeBranchOffset,
             0x76, definition.NullBlockOffset, readByte);
 
@@ -203,26 +199,6 @@ internal sealed class SkeletonMatrixLookupGuardService(
         }
     }
 
-    private static void ValidateInstruction(
-        nint match,
-        string name,
-        string instructionName,
-        int offset,
-        Func<nint, byte> readByte,
-        params byte[] expected)
-    {
-        for (var index = 0; index < expected.Length; index++)
-        {
-            var actual = readByte(match + offset + index);
-            if (actual != expected[index])
-            {
-                throw new InvalidOperationException(
-                    $"{name} {instructionName} instruction differed at byte {index}: "
-                    + $"found 0x{actual:X2}, expected 0x{expected[index]:X2}");
-            }
-        }
-    }
-
     internal readonly record struct LookupPatchDefinition(
         string Name,
         string Signature,
@@ -230,67 +206,4 @@ internal sealed class SkeletonMatrixLookupGuardService(
         int RangeBranchOffset,
         int NullBlockOffset,
         int IdentityBlockOffset);
-}
-
-internal static partial class NativeExecutableCodeMemory
-{
-    private const uint PageExecuteReadWrite = 0x40;
-    private const int PermissionRestoreAttempts = 3;
-    private static readonly nint CurrentProcessPseudoHandle = new(-1);
-
-    public static byte ReadByte(nint address)
-        => Marshal.ReadByte(address);
-
-    public static void WriteByte(nint address, byte value)
-    {
-        if (VirtualProtect(address, 1, PageExecuteReadWrite, out var originalProtection) == 0)
-            throw Win32Failure("change executable memory protection");
-
-        Exception? writeFailure = null;
-        try
-        {
-            Marshal.WriteByte(address, value);
-            if (FlushInstructionCache(CurrentProcessPseudoHandle, address, 1) == 0)
-                throw Win32Failure("flush the instruction cache");
-        }
-        catch (Exception ex)
-        {
-            writeFailure = ex;
-        }
-
-        Exception? restoreFailure = null;
-        for (var attempt = 0; attempt < PermissionRestoreAttempts; attempt++)
-        {
-            if (VirtualProtect(address, 1, originalProtection, out _) != 0)
-            {
-                restoreFailure = null;
-                break;
-            }
-
-            restoreFailure = Win32Failure("restore executable memory protection");
-        }
-
-        if (writeFailure is not null && restoreFailure is not null)
-            throw new AggregateException(writeFailure, restoreFailure);
-        if (restoreFailure is not null)
-            throw restoreFailure;
-        if (writeFailure is not null)
-            ExceptionDispatchInfo.Capture(writeFailure).Throw();
-    }
-
-    private static Win32Exception Win32Failure(string operation)
-        => new(Marshal.GetLastWin32Error(), $"Could not {operation}");
-
-    [LibraryImport("kernel32.dll", SetLastError = true)]
-    private static partial int VirtualProtect(
-        nint address,
-        nuint size,
-        uint newProtection,
-        out uint oldProtection);
-
-    [LibraryImport("kernel32.dll", SetLastError = true)]
-    private static partial int FlushInstructionCache(
-        nint process,
-        nint address,
-        nuint size);
 }

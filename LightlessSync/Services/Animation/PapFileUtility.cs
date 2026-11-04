@@ -114,7 +114,10 @@ public static class PapFileUtility
             remainingEntries -= entryCount;
         }
 
-        papLayout = new PapFileLayout(papPath, header.HavokOffset, header.FooterOffset, maxHavokBindingIndex);
+        papLayout = new PapFileLayout(papPath, header.HavokOffset, header.FooterOffset, maxHavokBindingIndex)
+        {
+            SkeletonId = header.SkeletonId,
+        };
         return true;
     }
 

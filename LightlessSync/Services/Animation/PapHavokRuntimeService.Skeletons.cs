@@ -11,7 +11,7 @@ internal sealed partial class PapHavokRuntimeService
     {
         public SkeletonDefinitionSource Source { get; } = source;
         public SkeletonDefinition? Definition;
-        public byte[]? Bytes;
+        public SkeletonFileData? File;
         public string FailureReason = string.Empty;
     }
 
@@ -19,11 +19,11 @@ internal sealed partial class PapHavokRuntimeService
     {
         public SkeletonDefinition Definition { get; } = definition;
         public AnimationSkeletonSourceFile? Source { get; } = source;
-        public byte[]? Bytes;
+        public SkeletonFileData? File;
         public string FailureReason = string.Empty;
     }
 
-    /// <summary> Prepares only the missing reference poses needed by predictive or quantized track stripping. </summary>
+    /// <summary> Prepares missing packed animation references and direct partition owners. </summary>
     internal async Task<PreparedSkeletonReferencePose[]> ReadRequiredReferencePosesAsync(
         PapMetadata metadata, TargetSkeletonDefinitionSet targets,
         IReadOnlyCollection<AnimationSkeletonSourceFile> incomingFiles, CancellationToken token)
@@ -33,11 +33,12 @@ internal sealed partial class PapHavokRuntimeService
         foreach (var binding in metadata.Bindings)
         {
             token.ThrowIfCancellationRequested();
-            if (binding.AnimationType is not ("PredictiveCompressedAnimation" or "QuantizedCompressedAnimation")
-                || !TrySelectTargetSkeleton(binding, targets, out var target, out _)
+            if (!(binding.AnimationType is "PredictiveCompressedAnimation" or "QuantizedCompressedAnimation"
+                    || binding.HasPartitionIndices && binding.AnimationType is "InterleavedAnimation")
+                || !PapValidationUtility.TryResolveAnimationSkeleton(binding, metadata.SkeletonId, targets, out var target, out _)
                 || (binding.MaxTransformBoneIndex < target.BoneCount && !binding.HasNegativeTransformBoneIndices)
-                || !binding.TransformBoneIndices.Any(index => index < target.BoneCount)
-                || TryGetCachedReferencePoses(target.Identity, out _))
+                || !binding.TransformBoneIndices.Any(index => index >= 0 && index < target.BoneCount)
+                || TryGetCachedReferencePoses(SkeletonRetargeting.ReferencePoseIdentity(target), out _))
                 continue;
 
             identities ??= new(StringComparer.OrdinalIgnoreCase);
@@ -65,11 +66,11 @@ internal sealed partial class PapHavokRuntimeService
                 {
                     token.ThrowIfCancellationRequested();
                     if (!string.IsNullOrEmpty(load.FailureReason) || load.Source is not { } source
-                        || TryGetCachedReferencePoses(load.Definition.Identity, out _))
+                        || TryGetCachedReferencePoses(SkeletonRetargeting.ReferencePoseIdentity(load.Definition), out _))
                         continue;
                     _ = AnimationSkeletonUtility.IsVanillaSkeletonIdentity(load.Definition.Identity)
-                        ? TryReadHavokBytesFromGameSklb(source.GamePath, out load.Bytes, out load.FailureReason)
-                        : TryReadHavokBytesFromSklb(source.ResolvedPath, out load.Bytes, out load.FailureReason);
+                        ? TryReadSkeletonFileFromGame(source.GamePath, out load.File, out load.FailureReason)
+                        : SkeletonFileData.TryRead(source.ResolvedPath, out load.File, out load.FailureReason);
                 }
                 token.ThrowIfCancellationRequested();
             }, token).ConfigureAwait(false);
@@ -77,7 +78,7 @@ internal sealed partial class PapHavokRuntimeService
         catch
         {
             foreach (var load in missing)
-                load.Bytes = null;
+                load.File = null;
             throw;
         }
         return [.. missing];
@@ -123,9 +124,9 @@ internal sealed partial class PapHavokRuntimeService
                         }
 
                         _ = load.Source.LocalPath is { } path
-                            ? TryReadHavokBytesFromSklb(path, out load.Bytes, out load.FailureReason)
-                            : TryReadHavokBytesFromGameSklb(load.Source.GamePath, out load.Bytes, out load.FailureReason);
-                        preparedBytes += load.Bytes?.LongLength ?? 0;
+                            ? SkeletonFileData.TryRead(path, out load.File, out load.FailureReason)
+                            : TryReadSkeletonFileFromGame(load.Source.GamePath, out load.File, out load.FailureReason);
+                        preparedBytes += load.File?.HavokBytes.LongLength ?? 0;
                         // Finish this batch before reading another bounded payload.
                         if (preparedBytes >= MaxHavokPayloadBytes)
                             break;
@@ -136,7 +137,7 @@ internal sealed partial class PapHavokRuntimeService
                 int end = next;
                 bool needsParse = false;
                 for (int i = first; i < end; ++i)
-                    needsParse |= loads[i].Bytes is { Length: > 8 };
+                    needsParse |= loads[i].File?.HavokBytes is { Length: > 8 };
                 if (needsParse)
                 {
                     await RunOnHavokWorkerAsync(() =>
@@ -145,12 +146,12 @@ internal sealed partial class PapHavokRuntimeService
                         {
                             token.ThrowIfCancellationRequested();
                             var load = loads[i];
-                            if (load.Bytes is not { Length: > 8 })
+                            if (load.File?.HavokBytes is not { Length: > 8 })
                                 continue;
 
-                            _ = TryGetOrParseSkeletonDefinition(load.Source, load.Bytes,
+                            _ = TryGetOrParseSkeletonDefinition(load.Source, load.File,
                                 out load.Definition, out load.FailureReason);
-                            load.Bytes = null;
+                            load.File = null;
                         }
                         return true;
                     }, token, "load target skeleton definitions", "penumbra.havok.sklb_parse").ConfigureAwait(false);
@@ -162,7 +163,7 @@ internal sealed partial class PapHavokRuntimeService
         finally
         {
             foreach (var load in loads)
-                load.Bytes = null;
+                load.File = null;
         }
     }
 

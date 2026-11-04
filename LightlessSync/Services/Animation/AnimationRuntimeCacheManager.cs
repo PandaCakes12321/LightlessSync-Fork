@@ -114,10 +114,10 @@ internal sealed class AnimationRuntimeCacheManager : IHostedService, IDisposable
     public bool TryGetSkeletonCapability(string identity, out SkeletonDefinition definition)
     {
         var normalizedIdentity = AnimationCacheUtility.NormalizeCacheKey(identity);
-        if (_skeletonCapabilities.TryGetValue(normalizedIdentity, out var cachedEntry))
+        if (_skeletonCapabilities.TryGetValue(normalizedIdentity, out var cachedEntry) && cachedEntry.Revision == CachedSkeletonCapabilityCacheEntry.CurrentRevision)
         {
             TouchSkeletonCapabilityOnRead(normalizedIdentity, cachedEntry);
-            definition = ToSkeletonDefinition(cachedEntry);
+            definition = cachedEntry.ToDefinition();
             return true;
         }
 
@@ -158,19 +158,19 @@ internal sealed class AnimationRuntimeCacheManager : IHostedService, IDisposable
         PruneValidationResults();
     }
 
-    public void UpsertSkeletonCapability(string identity, CachedSkeletonCapabilityCacheEntry entry, bool persistMutation = true)
+    public void UpsertSkeletonCapability(SkeletonDefinition definition, bool persistMutation = true)
     {
-        var normalizedIdentity = AnimationCacheUtility.NormalizeCacheKey(identity);
+        var normalizedIdentity = AnimationCacheUtility.NormalizeCacheKey(definition.Identity);
         if (string.IsNullOrWhiteSpace(normalizedIdentity))
             return;
 
-        var clonedEntry = CloneSkeletonCapabilityEntry(entry);
-        clonedEntry.LastSeenUtc = DateTime.UtcNow;
+        var ownedEntry = CachedSkeletonCapabilityCacheEntry.FromDefinition(definition);
+        ownedEntry.LastSeenUtc = DateTime.UtcNow;
         lock (_mutationLock)
         {
-            _skeletonCapabilities[normalizedIdentity] = clonedEntry;
+            _skeletonCapabilities[normalizedIdentity] = ownedEntry;
             if (persistMutation)
-                _mutationService.AppendUpsertSkeletonCapability(normalizedIdentity, clonedEntry, _currentGameDataVersion);
+                _mutationService.AppendUpsertSkeletonCapability(normalizedIdentity, ownedEntry, _currentGameDataVersion);
 
             MarkMutationPersisted();
         }
@@ -250,7 +250,7 @@ internal sealed class AnimationRuntimeCacheManager : IHostedService, IDisposable
             foreach (var (identity, entry) in loadedSnapshot.SkeletonCapabilities)
             {
                 var normalizedIdentity = AnimationCacheUtility.NormalizeCacheKey(identity);
-                if (string.IsNullOrWhiteSpace(normalizedIdentity) || entry is null)
+                if (string.IsNullOrWhiteSpace(normalizedIdentity) || entry is null || entry.Revision != CachedSkeletonCapabilityCacheEntry.CurrentRevision)
                     continue;
 
                 if (ignorePersistedVanillaSkeletons && AnimationSkeletonUtility.IsVanillaSkeletonIdentity(normalizedIdentity))
@@ -350,7 +350,10 @@ internal sealed class AnimationRuntimeCacheManager : IHostedService, IDisposable
                 _papMetadata.TryRemove(normalizedKey, out _);
                 break;
             case AnimationCacheMutationType.UpsertSkeletonCapability when mutation.SkeletonCapability != null:
-                _skeletonCapabilities[normalizedKey] = NormalizeSkeletonCapabilityEntry(mutation.SkeletonCapability);
+                if (mutation.SkeletonCapability.Revision == CachedSkeletonCapabilityCacheEntry.CurrentRevision)
+                    _skeletonCapabilities[normalizedKey] = NormalizeSkeletonCapabilityEntry(mutation.SkeletonCapability);
+                else
+                    _skeletonCapabilities.TryRemove(normalizedKey, out _);
                 break;
             case AnimationCacheMutationType.DeleteSkeletonCapability:
                 _skeletonCapabilities.TryRemove(normalizedKey, out _);
@@ -468,7 +471,7 @@ internal sealed class AnimationRuntimeCacheManager : IHostedService, IDisposable
                     StringComparer.OrdinalIgnoreCase),
                 SkeletonCapabilities = _skeletonCapabilities.ToDictionary(
                     static kvp => kvp.Key,
-                    static kvp => CloneSkeletonCapabilityEntry(kvp.Value),
+                    static kvp => kvp.Value.Copy(),
                     StringComparer.OrdinalIgnoreCase),
             }, _mutationVersion);
         }
@@ -595,34 +598,6 @@ internal sealed class AnimationRuntimeCacheManager : IHostedService, IDisposable
 
     private static FileStream OpenSnapshotReadStream(string path)
         => new(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete, 64 * 1024, FileOptions.SequentialScan);
-
-
-    private static CachedSkeletonCapabilityCacheEntry CloneSkeletonCapabilityEntry(CachedSkeletonCapabilityCacheEntry entry)
-        => new()
-        {
-            RawName = entry.RawName,
-            NormalizedName = entry.NormalizedName,
-            BucketKey = entry.BucketKey,
-            BoneCount = entry.BoneCount,
-            Identity = entry.Identity,
-            GamePath = entry.GamePath,
-            ResolvedPath = AnimationSkeletonUtility.NormalizeCacheResolvedPath(entry.Identity, entry.ResolvedPath),
-            BoneNameToIndex = new Dictionary<string, ushort>(entry.BoneNameToIndex, StringComparer.OrdinalIgnoreCase),
-            IndexToBoneName = new Dictionary<ushort, string>(entry.IndexToBoneName),
-            LastSeenUtc = entry.LastSeenUtc,
-        };
-
-    private static SkeletonDefinition ToSkeletonDefinition(CachedSkeletonCapabilityCacheEntry entry)
-        => new(
-            entry.RawName,
-            entry.NormalizedName,
-            entry.BucketKey,
-            entry.BoneCount,
-            entry.Identity,
-            entry.GamePath,
-            AnimationSkeletonUtility.NormalizeCacheResolvedPath(entry.Identity, entry.ResolvedPath),
-            new Dictionary<string, ushort>(entry.BoneNameToIndex, StringComparer.OrdinalIgnoreCase),
-            new Dictionary<ushort, string>(entry.IndexToBoneName));
 
     private bool ShouldIgnorePersistedVanillaSkeletons(string normalizedCachedGameDataVersion)
         => !string.IsNullOrWhiteSpace(_currentGameDataVersion)

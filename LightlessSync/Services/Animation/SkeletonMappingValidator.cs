@@ -7,6 +7,7 @@ using FFXIVClientStructs.Havok.Animation.Rig;
 using FFXIVClientStructs.Havok.Common.Base.Container.Array;
 using System.Buffers;
 using System.Runtime.InteropServices;
+using HkaQuantizedCompressedAnimation = LightlessSync.Services.Animation.PapHavokRuntimeService.HkaQuantizedCompressedAnimation;
 
 namespace LightlessSync.Services.Animation;
 
@@ -42,13 +43,6 @@ internal static unsafe partial class SkeletonMappingValidator
         [FieldOffset(0x38)] public hkaAnimation* Child;
     }
 
-    [StructLayout(LayoutKind.Explicit, Size = 0x58)]
-    private struct NativeQuantizedAnimation
-    {
-        [FieldOffset(0x00)] public hkaAnimation Animation;
-        [FieldOffset(0x38)] public hkArray<byte> Data;
-    }
-
     private readonly record struct SamplingContract(
         AnimationSamplingPath Path,
         int TransformCapacity,
@@ -80,7 +74,8 @@ internal static unsafe partial class SkeletonMappingValidator
         hkaAnimatedSkeleton* animatedSkeleton,
         hkaAnimationControl* control,
         hkaSkeletonMapper* mapper,
-        out SkeletonMappingValidationFailure failure)
+        out SkeletonMappingValidationFailure failure,
+        bool samplingCorrectionsEnabled = false)
     {
         failure = default;
         if (animatedSkeleton == null)
@@ -100,7 +95,7 @@ internal static unsafe partial class SkeletonMappingValidator
         if (skeleton == null)
             return Fail("missing animation skeleton", out failure);
 
-        if (mapper != null && !TryValidateMapping(binding, mapper, out _, out failure))
+        if (mapper != null && !TryValidateMapping(binding, mapper, out _, out failure, skeleton))
             return false;
 
         // havok samples direct controls into the active skeleton and mapped controls into mapper SkeletonA before retargeting
@@ -113,58 +108,45 @@ internal static unsafe partial class SkeletonMappingValidator
             return false;
         }
 
-        var referenceBoneCount = boneCount;
-        if (mapper != null && !TryValidateTransformSkeleton(skeleton, out referenceBoneCount, out failure))
+        var activeBoneCount = boneCount;
+        if (mapper != null && !TryValidateTransformSkeleton(skeleton, out activeBoneCount, out failure))
             return false;
+        var referenceBoneCount = mapper != null && samplingCorrectionsEnabled ? boneCount : activeBoneCount;
 
-        var transformSampleCapacity = boneCount;
-        if (!TryValidatePartitions(
-                binding,
+        PartitionSampling partitions = default;
+        if (binding->PartitionIndices.Length != 0 && !TryValidatePartitions(
+                control,
                 skeleton,
-                referenceBoneCount,
-                transformSampleCapacity,
-                out var partitions,
+                activeBoneCount,
+                boneCount,
+                out partitions,
                 out failure))
         {
             return false;
         }
 
-        var transformSampleCount = mapper != null || !partitions.IsPresent
-            ? transformSampleCapacity
-            : partitions.TrackCount;
         if (!TryValidateTrackSampling(
-                sampling: sampling,
-                trackMap: binding->TransformTrackToBoneIndices,
-                trackWeights: control->TransformTrackWeights,
-                bindingTrackCount: animation->NumberOfTransformTracks,
-                sampleCapacity: sampling.TransformCapacity,
-                outputCapacity: transformSampleCapacity,
-                mappedWriteCapacity: SkeletonMappingValidationUtility.GetTransformScratchWriteCapacity(transformSampleCapacity),
-                unmappedSampleCount: transformSampleCount,
+                control, sampling, TrackKind.Transform,
+                outputCapacity: boneCount,
                 referenceCount: referenceBoneCount,
-                useTrackMap: !partitions.IsPresent,
+                mapped: mapper != null,
                 partitions: partitions,
-                trackKind: "transform",
                 out var transformRequest,
                 out failure)
          || !TryValidateTrackSampling(
-                sampling: sampling,
-                trackMap: binding->FloatTrackToFloatSlotIndices,
-                trackWeights: control->FloatTrackWeights,
-                bindingTrackCount: animation->NumberOfFloatTracks,
-                sampleCapacity: sampling.FloatCapacity,
+                control, sampling, TrackKind.Float,
                 outputCapacity: floatSlotCount,
-                mappedWriteCapacity: SkeletonMappingValidationUtility.GetFloatScratchWriteCapacity(floatSlotCount),
-                unmappedSampleCount: floatSlotCount,
                 referenceCount: floatSlotCount,
-                useTrackMap: true,
+                mapped: mapper != null,
                 partitions: default,
-                trackKind: "float",
                 out var floatRequest,
                 out failure))
         {
             return false;
         }
+
+        if (!samplingCorrectionsEnabled && !TryValidateUncorrectedTrackMaps(binding, mapper != null, out failure))
+            return false;
 
         if (!sampling.IsMirrored
          && sampling.Path is AnimationSamplingPath.PredictiveReferencePose or AnimationSamplingPath.QuantizedPacked
@@ -198,7 +180,7 @@ internal static unsafe partial class SkeletonMappingValidator
 
         return sampling.Path != AnimationSamplingPath.QuantizedPacked
             || TryValidateQuantizedData(
-                (NativeQuantizedAnimation*)sampledAnimation,
+                (HkaQuantizedCompressedAnimation*)sampledAnimation,
                 transformRequest,
                 floatRequest,
                 sampling.IsMirrored,
@@ -309,7 +291,7 @@ internal static unsafe partial class SkeletonMappingValidator
     }
 
     private static bool TryValidateQuantizedData(
-        NativeQuantizedAnimation* animation,
+        HkaQuantizedCompressedAnimation* animation,
         int transformRequest,
         int floatRequest,
         bool partialSampling,
@@ -357,23 +339,53 @@ internal static unsafe partial class SkeletonMappingValidator
         out SkeletonMappingValidationFailure failure)
         => QuantizedPayloadValidator.TryValidateLayout(data, transformRequest, floatRequest, out _, out failure);
 
-    internal static bool TryValidateMapping(
-        hkaAnimationBinding* binding,
-        hkaSkeletonMapper* mapper,
-        out SkeletonMappingOutputShape outputShape,
-        out SkeletonMappingValidationFailure failure)
+    private readonly ref struct MappingView(ReadOnlySpan<short> parentsA, ReadOnlySpan<short> parentsB,
+        ReadOnlySpan<NativeSimpleMapping> simple, ReadOnlySpan<NativeChainMapping> chains)
+    {
+        public readonly ReadOnlySpan<short> ParentsA = parentsA;
+        public readonly ReadOnlySpan<short> ParentsB = parentsB;
+        public readonly ReadOnlySpan<NativeSimpleMapping> Simple = simple;
+        public readonly ReadOnlySpan<NativeChainMapping> Chains = chains;
+    }
+
+    internal static bool TryValidateRetargetSource(hkaSkeletonMapper* mapper, hkaSkeleton* destination)
+        => mapper != null && mapper->Mapping.SkeletonB.ptr == destination
+        && TryReadMapping(mapper, true, out var view, out _)
+        && TryValidateMappings(view.Simple, view.Chains, view.ParentsA, view.ParentsB, [], out _, out _);
+
+    internal static bool TryValidateMapping(hkaAnimationBinding* binding, hkaSkeletonMapper* mapper,
+        out SkeletonMappingOutputShape outputShape, out SkeletonMappingValidationFailure failure,
+        hkaSkeleton* samplingDestination = null)
     {
         outputShape = default;
         failure = default;
         if (binding == null)
             return Fail("missing animation binding", out failure);
-        if (mapper == null)
-            return Fail("missing skeleton mapper", out failure);
-
         var animation = binding->Animation.ptr;
         if (animation == null)
             return Fail("missing animation", out failure);
+        if (!TryReadMapping(mapper, binding->BlendHint.Storage is 1 or 2, out var view, out failure)
+         || !TryValidateBinding(binding, animation, view.ParentsA.Length, out var tracks, out var capacity, out failure)
+         || !TryValidateMappings(view.Simple, view.Chains, view.ParentsA, view.ParentsB, tracks, out var destinations, out failure))
+            return false;
 
+        // The sampling worker rebuilds SkeletonB from the owner, retaining the original mapping indices.
+        if (samplingDestination != null && samplingDestination != mapper->Mapping.SkeletonB.ptr
+         && (!TryValidateSkeleton(samplingDestination, "sampling destination", true, out var parents, out failure)
+          || !TryValidateMappings(view.Simple, view.Chains, view.ParentsA, parents, tracks, out _, out failure)))
+            return false;
+
+        outputShape = new(view.ParentsA.Length, capacity, view.ParentsB.Length, destinations);
+        return true;
+    }
+
+    private static bool TryReadMapping(hkaSkeletonMapper* mapper, bool requireSourcePose,
+        out MappingView view, out SkeletonMappingValidationFailure failure)
+    {
+        view = default;
+        failure = default;
+        if (mapper == null)
+            return Fail("missing skeleton mapper", out failure);
         var mapping = &mapper->Mapping;
         var skeletonA = mapping->SkeletonA.ptr;
         var skeletonB = mapping->SkeletonB.ptr;
@@ -381,65 +393,20 @@ internal static unsafe partial class SkeletonMappingValidator
             return Fail("missing source skeleton", out failure);
         if (skeletonB == null)
             return Fail("missing destination skeleton", out failure);
-
-        var additive = binding->BlendHint.Storage is 1 or 2;
-        if (!TryValidateSkeleton(skeletonA, "source", requireReferencePose: additive, out var parentsA, out failure)
-         || !TryValidateSkeleton(skeletonB, "destination", requireReferencePose: true, out var parentsB, out failure)
-         || !TryValidateBinding(
-                binding,
-                animation,
-                parentsA.Length,
-                out var transformTracks,
-                out var sourceCapacity,
-                out failure))
-        {
+        if (!TryValidateSkeleton(skeletonA, "source", requireSourcePose, out var parentsA, out failure)
+         || !TryValidateSkeleton(skeletonB, "destination", true, out var parentsB, out failure))
             return false;
-        }
-
-        if (!TryGetPaddedNativeSpan<hkaSkeletonMapperData.SimpleMapping, NativeSimpleMapping>(
-                mapping->SimpleMappings,
-                out var simpleMappings)
-         || !TryGetPaddedNativeSpan<hkaSkeletonMapperData.ChainMapping, NativeChainMapping>(
-                mapping->ChainMappings,
-                out var chainMappings))
-        {
+        if (!TryGetPaddedNativeSpan<hkaSkeletonMapperData.SimpleMapping, NativeSimpleMapping>(mapping->SimpleMappings, out var simple)
+         || !TryGetPaddedNativeSpan<hkaSkeletonMapperData.ChainMapping, NativeChainMapping>(mapping->ChainMappings, out var chains))
             return Fail("invalid mapper array", out failure);
-        }
-
-        if (simpleMappings.Length > MaxNativeShortCount)
-            return Fail("simple mapping count", -1, simpleMappings.Length, MaxNativeShortCount, out failure);
-        if (chainMappings.Length > MaxNativeShortCount)
-            return Fail("chain mapping count", -1, chainMappings.Length, MaxNativeShortCount, out failure);
-
-        if (!TryValidateMappings(
-                simpleMappings,
-                chainMappings,
-                parentsA,
-                parentsB,
-                transformTracks,
-                out var destinationTrackCount,
-                out failure))
-        {
-            return false;
-        }
-
-        if (mapping->KeepUnmappedLocal != 0)
-        {
-            if (!TryGetSpan(mapping->UnmappedBones, out var unmappedBones))
-                return Fail("invalid unmapped bone array", out failure);
-
-            for (var i = 0; i < unmappedBones.Length; i++)
-            {
-                if (!SkeletonMappingValidationUtility.IsValidBoneIndex(unmappedBones[i], parentsB.Length))
-                    return Fail("unmapped destination bone", i, unmappedBones[i], parentsB.Length, out failure);
-            }
-        }
-
-        outputShape = new SkeletonMappingOutputShape(
-            parentsA.Length,
-            sourceCapacity,
-            parentsB.Length,
-            destinationTrackCount);
+        if (simple.Length > MaxNativeShortCount)
+            return Fail("simple mapping count", -1, simple.Length, MaxNativeShortCount, out failure);
+        if (chains.Length > MaxNativeShortCount)
+            return Fail("chain mapping count", -1, chains.Length, MaxNativeShortCount, out failure);
+        // Animation mapping carries this array but does not use its bone indices.
+        if (mapping->KeepUnmappedLocal != 0 && !HasValidArrayShape(mapping->UnmappedBones))
+            return Fail("invalid unmapped bone array", out failure);
+        view = new(parentsA, parentsB, simple, chains);
         return true;
     }
 

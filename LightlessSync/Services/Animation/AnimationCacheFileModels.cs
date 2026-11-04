@@ -13,9 +13,10 @@ internal sealed class AnimationRuntimeCacheSnapshot
 
 internal sealed class CachedPapMetadataCacheEntry
 {
-    internal const int CurrentRevision = 4;
+    internal const int CurrentRevision = 5;
     public int Revision { get; set; }
     public bool RequiresPayloadRepair { get; set; }
+    public uint? SkeletonId { get; set; }
     public List<CachedPapBindingMetadataCacheEntry> Bindings { get; set; } = [];
     public int MaxTransformBoneIndex { get; set; } = -1;
     public bool HasCompressedBindings { get; set; }
@@ -35,6 +36,7 @@ internal sealed class CachedPapMetadataCacheEntry
         {
             Revision = CurrentRevision,
             RequiresPayloadRepair = metadata.RequiresPayloadRepair,
+            SkeletonId = metadata.SkeletonId,
             Bindings = metadata.Bindings.Select(CachedPapBindingMetadataCacheEntry.FromMetadata).ToList(),
             MaxTransformBoneIndex = metadata.MaxTransformBoneIndex,
             HasCompressedBindings = metadata.HasCompressedBindings,
@@ -47,6 +49,7 @@ internal sealed class CachedPapMetadataCacheEntry
             HasCompressedBindings, HasAnnotationTracks, HasPartitionIndices)
         {
             RequiresPayloadRepair = RequiresPayloadRepair,
+            SkeletonId = SkeletonId,
         };
 }
 
@@ -56,7 +59,7 @@ internal sealed class CachedPapBindingMetadataCacheEntry
     public string NormalizedSkeletonName { get; set; } = string.Empty;
     public int TransformTrackCount { get; set; }
     public int MaxTransformBoneIndex { get; set; } = -1;
-    public List<ushort> TransformBoneIndices { get; set; } = [];
+    public List<short> TransformBoneIndices { get; set; } = [];
     public bool HasNegativeTransformBoneIndices { get; set; }
     public bool HasPartitionIndices { get; set; }
     public bool HasAnnotationTracks { get; set; }
@@ -93,6 +96,10 @@ internal sealed class CachedPapBindingMetadataCacheEntry
 
 internal sealed class CachedSkeletonCapabilityCacheEntry
 {
+    internal const int CurrentRevision = 1;
+    public int Revision { get; set; }
+    public uint? SkeletonId { get; set; }
+    public List<CachedSkeletonCapabilityCacheEntry> RetargetSources { get; set; } = [];
     public string RawName { get; set; } = string.Empty;
     public string NormalizedName { get; set; } = string.Empty;
     public string BucketKey { get; set; } = string.Empty;
@@ -103,6 +110,42 @@ internal sealed class CachedSkeletonCapabilityCacheEntry
     public Dictionary<string, ushort> BoneNameToIndex { get; set; } = new(StringComparer.OrdinalIgnoreCase);
     public Dictionary<ushort, string> IndexToBoneName { get; set; } = [];
     public DateTime LastSeenUtc { get; set; }
+
+    internal static CachedSkeletonCapabilityCacheEntry FromDefinition(SkeletonDefinition definition)
+        => new()
+        {
+            Revision = CurrentRevision,
+            SkeletonId = definition.SkeletonId,
+            RetargetSources = definition.RetargetSources.Select(FromDefinition).ToList(),
+            RawName = definition.RawName,
+            NormalizedName = definition.NormalizedName,
+            BucketKey = definition.BucketKey,
+            BoneCount = definition.BoneCount,
+            Identity = definition.Identity,
+            GamePath = definition.GamePath,
+            ResolvedPath = AnimationSkeletonUtility.NormalizeCacheResolvedPath(definition.Identity, definition.ResolvedPath),
+            BoneNameToIndex = new(definition.BoneNameToIndex, StringComparer.OrdinalIgnoreCase),
+            IndexToBoneName = new(definition.IndexToBoneName),
+        };
+
+    internal SkeletonDefinition ToDefinition()
+        => new(RawName, NormalizedName, BucketKey, BoneCount, Identity, GamePath,
+            AnimationSkeletonUtility.NormalizeCacheResolvedPath(Identity, ResolvedPath),
+            new(BoneNameToIndex, StringComparer.OrdinalIgnoreCase), new(IndexToBoneName))
+        {
+            SkeletonId = SkeletonId,
+            RetargetSources = RetargetSources.Select(static source => source.ToDefinition()).ToArray(),
+        };
+
+    internal CachedSkeletonCapabilityCacheEntry Copy()
+    {
+        var copy = (CachedSkeletonCapabilityCacheEntry)MemberwiseClone();
+        copy.ResolvedPath = AnimationSkeletonUtility.NormalizeCacheResolvedPath(Identity, ResolvedPath);
+        copy.BoneNameToIndex = new(BoneNameToIndex, StringComparer.OrdinalIgnoreCase);
+        copy.IndexToBoneName = new(IndexToBoneName);
+        copy.RetargetSources = RetargetSources.Select(static source => source.Copy()).ToList();
+        return copy;
+    }
 }
 
 internal sealed class CachedPapAnimationTypeJsonConverter : JsonConverter<string>

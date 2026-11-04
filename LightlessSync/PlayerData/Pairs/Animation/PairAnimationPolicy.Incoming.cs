@@ -111,13 +111,6 @@ internal sealed partial class PairAnimationPolicy
         }
     }
 
-    private int RemovePapGroupFromApply(
-        IEnumerable<KeyValuePair<(string GamePath, string? Hash), string>> group,
-        Dictionary<(string GamePath, string? Hash), string> animationMappings)
-    {
-        return RemoveMappingsFromApply(group, animationMappings);
-    }
-
     private static int RemoveMappingsFromApply(
         IEnumerable<KeyValuePair<(string GamePath, string? Hash), string>> mappings,
         Dictionary<(string GamePath, string? Hash), string> animationMappings)
@@ -137,80 +130,6 @@ internal sealed partial class PairAnimationPolicy
             ? $"{objectKind}:{hash}"
             : $"{objectKind}:{hash}:{targetSkeletonKind}");
 
-    private static bool IsBaseBodySklb(string gamePath)
-    {
-        var s = gamePath.Replace('\\', '/');
-        return s.Contains("/base/b", StringComparison.OrdinalIgnoreCase);
-    }
-
-    private static string? GetPapAnimationTargetSkeletonKind(string? gamePath)
-    {
-        if (string.IsNullOrWhiteSpace(gamePath))
-            return null;
-
-        var normalized = gamePath.Replace('\\', '/').Trim().TrimStart('/');
-        var animationIndex = normalized.IndexOf("/animation/", StringComparison.OrdinalIgnoreCase);
-        if (animationIndex < 0)
-            return null;
-
-        var animationSegment = normalized[(animationIndex + "/animation/".Length)..];
-        if (animationSegment.Length < 5)
-            return null;
-
-        if (!char.IsDigit(animationSegment[1])
-            || !char.IsDigit(animationSegment[2])
-            || !char.IsDigit(animationSegment[3])
-            || !char.IsDigit(animationSegment[4]))
-        {
-            return null;
-        }
-
-        return char.ToLowerInvariant(animationSegment[0]) switch
-        {
-            'a' => "base",
-            'f' => "face",
-            _ => null,
-        };
-    }
-
-    private static List<AnimationSkeletonSourceFile> FilterSkeletonSourcesByKind(
-        IReadOnlyCollection<AnimationSkeletonSourceFile> sources,
-        string targetSkeletonKind)
-    {
-        if (sources.Count == 0)
-            return [];
-
-        return targetSkeletonKind switch
-        {
-            "base" => sources
-                .Where(static source => AnimationTargetUtility.IsBaseSkeletonGamePath(source.GamePath))
-                .ToList(),
-            "face" => sources
-                .Where(static source => AnimationTargetUtility.IsFaceSkeletonGamePath(source.GamePath))
-                .ToList(),
-            _ => sources.ToList(),
-        };
-    }
-
-    private static List<string> FilterFallbackSkeletonGamePathsByKind(
-        IReadOnlyCollection<string> gamePaths,
-        string targetSkeletonKind)
-    {
-        if (gamePaths.Count == 0)
-            return [];
-
-        return targetSkeletonKind switch
-        {
-            "base" => gamePaths
-                .Where(AnimationTargetUtility.IsBaseSkeletonGamePath)
-                .ToList(),
-            "face" => gamePaths
-                .Where(AnimationTargetUtility.IsFaceSkeletonGamePath)
-                .ToList(),
-            _ => gamePaths.ToList(),
-        };
-    }
-
     internal static PapRebuildObjectContext BuildPapGroupRebuildContext(
         ObjectKind objectKind,
         PapRebuildObjectContext objectContext,
@@ -219,7 +138,7 @@ internal sealed partial class PairAnimationPolicy
         string? targetSkeletonKind)
     {
         var entryTargetSkeletonKinds = entries
-            .Select(static entry => GetPapAnimationTargetSkeletonKind(entry.Key.GamePath))
+            .Select(static entry => AnimationTargetUtility.GetPapTargetSkeletonKind(entry.Key.GamePath))
             .Where(static kind => !string.IsNullOrWhiteSpace(kind))
             .Distinct(StringComparer.Ordinal)
             .ToList();
@@ -227,7 +146,7 @@ internal sealed partial class PairAnimationPolicy
         if (string.IsNullOrWhiteSpace(targetSkeletonKind) && entryTargetSkeletonKinds.Count == 1)
             targetSkeletonKind = entryTargetSkeletonKinds[0];
 
-        targetSkeletonKind ??= GetPapAnimationTargetSkeletonKind(papPath);
+        targetSkeletonKind ??= AnimationTargetUtility.GetPapTargetSkeletonKind(papPath);
         if (string.IsNullOrWhiteSpace(targetSkeletonKind))
             return objectContext;
 
@@ -235,10 +154,10 @@ internal sealed partial class PairAnimationPolicy
             && AnimationTargetUtility.IsBaseSkeletonGamePath(objectContext.FaceTargetSkeletonGamePath))
             targetSkeletonKind = "base";
 
-        var filteredIncomingSklbFiles = FilterSkeletonSourcesByKind(objectContext.IncomingSklbFiles, targetSkeletonKind);
-        var filteredFallbackVanillaSkeletonGamePaths = FilterFallbackSkeletonGamePathsByKind(
-            objectContext.FallbackVanillaSkeletonGamePaths,
-            targetSkeletonKind);
+        var filteredIncomingSklbFiles = objectContext.IncomingSklbFiles
+            .Where(source => AnimationTargetUtility.IsSkeletonGamePathKind(source.GamePath, targetSkeletonKind)).ToList();
+        var filteredFallbackVanillaSkeletonGamePaths = objectContext.FallbackVanillaSkeletonGamePaths
+            .Where(path => AnimationTargetUtility.IsSkeletonGamePathKind(path, targetSkeletonKind)).ToList();
 
         if (!string.Equals(targetSkeletonKind, "face", StringComparison.Ordinal)
             && filteredIncomingSklbFiles.Count == 0 && filteredFallbackVanillaSkeletonGamePaths.Count == 0)
@@ -748,7 +667,7 @@ internal sealed partial class PairAnimationPolicy
                     if (!animationMappings.TryGetValue((gamePath, replacement.Hash), out var resolvedPath))
                         continue;
 
-                    var groupTargetSkeletonKind = GetPapAnimationTargetSkeletonKind(gamePath) ?? string.Empty;
+                    var groupTargetSkeletonKind = AnimationTargetUtility.GetPapTargetSkeletonKind(gamePath) ?? string.Empty;
                     var groupKey = (objectKind, replacement.Hash, groupTargetSkeletonKind);
                     if (!groupedEntries.TryGetValue(groupKey, out var entries))
                     {
@@ -795,7 +714,7 @@ internal sealed partial class PairAnimationPolicy
             ?? string.Empty;
 
     private static string GetPapGroupTargetKindForLog(PapGroupInfo group)
-        => GetPapAnimationTargetSkeletonKind(GetPapGroupGamePathForLog(group)) ?? "unknown";
+        => AnimationTargetUtility.GetPapTargetSkeletonKind(GetPapGroupGamePathForLog(group)) ?? "unknown";
 
     private void LogPapRebuildDecision(
         ILogger logger,
@@ -855,7 +774,7 @@ internal sealed partial class PairAnimationPolicy
         string? papPathForLog = null,
         bool detailedRebuildLog = false)
     {
-        var removedCount = RemovePapGroupFromApply(group.Entries, animationMappings);
+        var removedCount = RemoveMappingsFromApply(group.Entries, animationMappings);
         LogBlockedPap(logger, group, reason, papPathForLog, detailedRebuildLog);
         return removedCount;
     }
@@ -923,7 +842,7 @@ internal sealed partial class PairAnimationPolicy
         }
 
         foreach (var blockedGroup in blockedGroups)
-            removedCount += RemovePapGroupFromApply(blockedGroup.Entries, animationMappings);
+            removedCount += RemoveMappingsFromApply(blockedGroup.Entries, animationMappings);
 
         foreach (var (group, rebuiltPapPath) in rebuiltGroups)
             ReplacePapGroupPath(group.Entries, animationMappings, rebuiltPapPath);
@@ -991,7 +910,7 @@ internal sealed partial class PairAnimationPolicy
                 {
                     var matchingSklb = ctx.IncomingSklbFiles.FirstOrDefault(
                         f => string.Equals(PapValidationUtility.CanonicalizeSkeletonKey(f.GamePath), bucket, StringComparison.OrdinalIgnoreCase));
-                    if (matchingSklb != null && IsBaseBodySklb(matchingSklb.GamePath))
+                    if (matchingSklb != null && AnimationTargetUtility.IsBaseSkeletonGamePath(matchingSklb.GamePath))
                     {
                         snapshotBuilder.SetBodySkeleton(bucket, indices.Count);
                         break;
@@ -1641,7 +1560,7 @@ internal sealed partial class PairAnimationPolicy
 
                 var gamePaths = GetPapGroupGamePaths(group);
                 snapshotBuilder.AddBlockedPap(group.Hash, gamePaths, validationResult.Reason);
-                removed += RemovePapGroupFromApply(group.Entries, animationMappings);
+                removed += RemoveMappingsFromApply(group.Entries, animationMappings);
 
                 if (_blockedPapHashes.TryAdd(group.Hash, 0))
                 {

@@ -283,7 +283,7 @@ internal sealed partial class PapHavokRuntimeService : IDisposable
 
                 PapBindingMetadata metadata = BuildBindingMetadata(binding, rawSkeletonName ?? string.Empty,
                     out int rejectedForBinding);
-                if (metadata.TransformBoneIndices.Count > 0)
+                if (metadata.MaxTransformBoneIndex >= 0)
                     usableBindings++;
                 else
                     unusableTransformTracks++;

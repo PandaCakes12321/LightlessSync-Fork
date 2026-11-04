@@ -80,16 +80,16 @@ internal static class SkeletonMappingValidationUtility
     {
         requestedSampleCount = 0;
         invalidIndex = -1;
-        if (!trackWeights.IsEmpty && trackWeights.Length < trackMap.Length)
-        {
-            invalidIndex = trackWeights.Length;
-            return false;
-        }
-
         for (var i = trackMap.Length - 1; i >= 0; i--)
         {
-            if (IsValidBoneIndex(trackMap[i], destinationCount)
-             && (trackWeights.IsEmpty || trackWeights[i] != 0))
+            if (!IsValidBoneIndex(trackMap[i], destinationCount))
+                continue;
+            if (!trackWeights.IsEmpty && i >= trackWeights.Length)
+            {
+                invalidIndex = i;
+                return false;
+            }
+            if (trackWeights.IsEmpty || trackWeights[i] != 0)
             {
                 requestedSampleCount = i + 1;
                 break;
@@ -111,10 +111,10 @@ internal static class SkeletonMappingValidationUtility
     private static int GetScratchWriteCapacity(int logicalCount, int elementSize)
     {
         if (logicalCount <= 0)
-            return logicalCount;
+            return 0;
 
-        var byteCount = logicalCount * elementSize;
-        return ((byteCount + NativeScratchAlignment - 1) & -NativeScratchAlignment) / elementSize;
+        long byteCount = ((long)logicalCount * elementSize + NativeScratchAlignment - 1) & -NativeScratchAlignment;
+        return byteCount <= int.MaxValue ? (int)(byteCount / elementSize) : 0;
     }
 
     public static bool IsValidBoneIndex(int boneIndex, int boneCount)
