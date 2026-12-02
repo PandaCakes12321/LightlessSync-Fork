@@ -8,8 +8,13 @@ namespace LightlessSync.PlayerData.Pairs
         bool ForceReplay,
         // The full snapshot of the character data -- all of it
         CharacterSyncSnapshot DesiredSnapshot,
+        PairOriginalAssetOverrides OriginalAssets,
         // Which pieces of the character data need to be applied
         PairApplyChangeSet ChangeSet,
         // What kind of redraw is necessary given the ChangeSet
-        PairRedrawPlan RedrawPlan);
+        PairRedrawPlan RedrawPlan)
+    {
+        public bool UsesCurrentOriginalAssets(PairOriginalAssetOverrides current)
+            => !ChangeSet.RequiresModdedPathUpdate || ReferenceEquals(OriginalAssets, current);
+    }
 }

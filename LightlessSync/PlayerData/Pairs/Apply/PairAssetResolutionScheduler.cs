@@ -1,5 +1,6 @@
 using LightlessSync.Services.Diagnostics;
 using System.Diagnostics;
+using System.Runtime.InteropServices;
 using System.Threading.Channels;
 
 namespace LightlessSync.PlayerData.Pairs;
@@ -8,11 +9,11 @@ namespace LightlessSync.PlayerData.Pairs;
 internal sealed class PairAssetResolutionScheduler : IAsyncDisposable
 {
     private const int MaximumWorkers = 8;
-    private const int HashLockCount = 64;
+    private const int HashStripeCount = 64;
     private const int WorkQuantum = 8;
 
     private readonly Channel<WorkSlice> _queue;
-    private readonly Lock[] _hashLocks = Enumerable.Range(0, HashLockCount).Select(static _ => new Lock()).ToArray();
+    private readonly HashStripe[] _stripes = Enumerable.Range(0, HashStripeCount).Select(static _ => new HashStripe()).ToArray();
     private readonly Task[] _workers;
 
     public PairAssetResolutionScheduler()
@@ -51,16 +52,8 @@ internal sealed class PairAssetResolutionScheduler : IAsyncDisposable
         var laneCount = Math.Min(items.Count, _workers.Length);
         var batch = new WorkBatch<T>(items, getKey, action, token, laneCount);
         for (var lane = 0; lane < laneCount; lane++)
-        {
-            if (_queue.Writer.TryWrite(new WorkSlice(batch, lane)))
-            {
-                continue;
-            }
-
-            batch.Fail(new ObjectDisposedException(nameof(PairAssetResolutionScheduler)));
-            batch.CompleteLanes(laneCount - lane);
-            break;
-        }
+            if (!TryEnqueue(new WorkSlice(batch, lane), laneCount - lane))
+                break;
 
         return batch.Completion;
     }
@@ -76,31 +69,184 @@ internal sealed class PairAssetResolutionScheduler : IAsyncDisposable
         await foreach (var slice in _queue.Reader.ReadAllAsync().ConfigureAwait(false))
         {
             var work = slice.Batch;
-            var next = work.Process(slice.FirstIndex, _hashLocks);
-            if (next < 0)
-            {
+            var next = work.Process(slice, this);
+            if (next.Index < 0)
                 work.CompleteLanes(1);
-                continue;
-            }
-
-            if (!_queue.Writer.TryWrite(new WorkSlice(work, next)))
-            {
-                work.Fail(new ObjectDisposedException(nameof(PairAssetResolutionScheduler)));
-                work.CompleteLanes(1);
-            }
+            else if (next.WaitingOn.Stripe is { } stripe)
+                stripe.Park(new WorkSlice(work, next.Index, next.WaitingOn), this);
+            else
+                TryEnqueue(new WorkSlice(work, next.Index));
         }
     }
 
-    private readonly record struct WorkSlice(IWorkBatch Batch, int FirstIndex);
+    private bool TryEnqueue(WorkSlice slice, int lanesOnFailure = 1)
+    {
+        if (_queue.Writer.TryWrite(slice))
+            return true;
+
+        slice.Batch.Fail(new ObjectDisposedException(nameof(PairAssetResolutionScheduler)));
+        slice.Batch.CompleteLanes(lanesOnFailure);
+        return false;
+    }
+
+    private HashStripe GetStripe(string key)
+        => _stripes[(int)((uint)StringComparer.OrdinalIgnoreCase.GetHashCode(key) % HashStripeCount)];
+
+    private readonly record struct HashReservation(string Key, HashStripe? Stripe);
+    private readonly record struct WorkSlice(IWorkBatch Batch, int FirstIndex, HashReservation Reservation = default);
+    private readonly record struct WorkContinuation(int Index, HashReservation WaitingOn = default)
+    {
+        public static readonly WorkContinuation Finished = new(-1);
+    }
+
+    private struct ParkedLane(WorkSlice slice)
+    {
+        public readonly WorkSlice Slice = slice;
+        public CancellationTokenRegistration Registration;
+    }
+
+    private sealed class HashStripe
+    {
+        private readonly Lock _sync = new();
+        private readonly List<ActiveHash> _active = [];
+        private LinkedList<ParkedLane>? _idleWaiters;
+
+        private struct ActiveHash(string key)
+        {
+            public readonly string Key = key;
+            public LinkedList<ParkedLane>? Waiting;
+        }
+
+        public bool TryEnter(string key)
+        {
+            lock (_sync)
+            {
+                if (FindActiveHash(key) >= 0)
+                    return false;
+                _active.Add(new ActiveHash(key));
+                return true;
+            }
+        }
+
+        public void Park(WorkSlice slice, PairAssetResolutionScheduler scheduler)
+        {
+            var token = slice.Batch.CancellationToken;
+            if (token.IsCancellationRequested)
+            {
+                slice.Batch.CompleteStoppedLane();
+                return;
+            }
+
+            lock (_sync)
+            {
+                var key = slice.Reservation.Key;
+                var index = FindActiveHash(key);
+                if (index >= 0)
+                {
+                    var node = new LinkedListNode<ParkedLane>(new(slice));
+                    if (!slice.Batch.TryTrackParkedLane(node))
+                    {
+                        slice.Batch.CompleteStoppedLane();
+                        return;
+                    }
+
+                    ref var active = ref CollectionsMarshal.AsSpan(_active)[index];
+                    if (active.Waiting is null)
+                    {
+                        active.Waiting = _idleWaiters ?? new LinkedList<ParkedLane>();
+                        _idleWaiters = null;
+                    }
+                    active.Waiting.AddLast(node);
+                    node.ValueRef.Registration = token.UnsafeRegister(static state =>
+                    {
+                        var waiter = (LinkedListNode<ParkedLane>)state!;
+                        waiter.ValueRef.Slice.Reservation.Stripe!.Retire(waiter);
+                    }, node);
+                    return;
+                }
+
+                _active.Add(new ActiveHash(key));
+            }
+
+            if (!scheduler.TryEnqueue(slice))
+                Release(slice.Reservation.Key, scheduler);
+        }
+
+        public void Release(string key, PairAssetResolutionScheduler scheduler)
+        {
+            while (true)
+            {
+                LinkedListNode<ParkedLane> next;
+                lock (_sync)
+                {
+                    var index = FindActiveHash(key);
+                    var waiting = _active[index].Waiting;
+                    if (waiting?.First is not { } node)
+                    {
+                        if (waiting is not null)
+                            _idleWaiters ??= waiting;
+                        _active.RemoveAt(index);
+                        return;
+                    }
+                    next = node;
+                    waiting.RemoveFirst();
+                }
+
+                if (scheduler.TryEnqueue(Untrack(next)))
+                    return;
+            }
+        }
+
+        public void Retire(LinkedListNode<ParkedLane> waiter)
+        {
+            lock (_sync)
+            {
+                if (waiter.List is not { } waiting)
+                    return;
+                waiting.Remove(waiter);
+            }
+
+            Untrack(waiter).Batch.CompleteStoppedLane();
+        }
+
+        private static WorkSlice Untrack(LinkedListNode<ParkedLane> waiter)
+        {
+            var lane = waiter.Value;
+            lane.Slice.Batch.UntrackParkedLane(waiter);
+            lane.Registration.Unregister();
+            return lane.Slice;
+        }
+
+        private int FindActiveHash(string key)
+        {
+            var active = CollectionsMarshal.AsSpan(_active);
+            for (var index = 0; index < active.Length; index++)
+                if (string.Equals(active[index].Key, key, StringComparison.OrdinalIgnoreCase))
+                    return index;
+            return -1;
+        }
+    }
 
     /// <summary> non-generic work batch consumed by the shared worker queue </summary>
     private interface IWorkBatch
     {
-        /// <summary> Processes one slice and returns its next reserved index, or -1 when finished. </summary>
-        int Process(int firstIndex, Lock[] hashLocks);
+        /// <summary> Cancellation shared by all lanes in this batch. </summary>
+        CancellationToken CancellationToken { get; }
+
+        /// <summary> Processes a slice and returns its next index or whether the lane finished or is waiting for a hash. </summary>
+        WorkContinuation Process(WorkSlice slice, PairAssetResolutionScheduler scheduler);
 
         /// <summary> records the first batch failure </summary>
         void Fail(Exception exception);
+
+        /// <summary> Tracks a lane while it waits for another batch to release a hash. </summary>
+        bool TryTrackParkedLane(LinkedListNode<ParkedLane> waiter);
+
+        /// <summary> Stops tracking a lane after the stripe takes it or removes it. </summary>
+        void UntrackParkedLane(LinkedListNode<ParkedLane> waiter);
+
+        /// <summary> Completes a lane dropped after cancellation or batch failure. </summary>
+        void CompleteStoppedLane();
 
         /// <summary> releases scheduled lanes that will perform no more work </summary>
         void CompleteLanes(int count);
@@ -116,21 +262,23 @@ internal sealed class PairAssetResolutionScheduler : IAsyncDisposable
         private readonly TaskCompletionSource _completion = new(TaskCreationOptions.RunContinuationsAsynchronously);
         private readonly BatchTiming? _timing = OperationTimingProfile.Current is { } profile ? new(profile) : null;
         private Exception? _failure;
+        private List<LinkedListNode<ParkedLane>>? _parkedLanes;
         private int _lastReservedIndex = laneCount - 1;
         private int _remainingLanes = laneCount;
 
         public Task Completion => _completion.Task;
+        public CancellationToken CancellationToken => token;
 
-        public int Process(int firstIndex, Lock[] hashLocks)
+        public WorkContinuation Process(WorkSlice slice, PairAssetResolutionScheduler scheduler)
         {
             if (_timing is null)
-                return ProcessSlice(firstIndex, hashLocks);
+                return ProcessSlice(slice, scheduler);
 
             _timing.Transition(1, 0);
             try
             {
                 using var scope = _timing.Activate();
-                return ProcessSlice(firstIndex, hashLocks);
+                return ProcessSlice(slice, scheduler);
             }
             finally
             {
@@ -138,49 +286,99 @@ internal sealed class PairAssetResolutionScheduler : IAsyncDisposable
             }
         }
 
-        private int ProcessSlice(int index, Lock[] hashLocks)
+        private WorkContinuation ProcessSlice(WorkSlice slice, PairAssetResolutionScheduler scheduler)
         {
+            int index = slice.FirstIndex;
+            HashReservation reservation = slice.Reservation;
             for (var count = 0; count < WorkQuantum; count++)
             {
-                if (Volatile.Read(ref _failure) is not null)
-                {
-                    return -1;
-                }
-
                 try
                 {
+                    if (Volatile.Read(ref _failure) is not null)
+                        return WorkContinuation.Finished;
                     token.ThrowIfCancellationRequested();
                     var item = items[index];
-                    var hash = StringComparer.OrdinalIgnoreCase.GetHashCode(getKey(item) ?? string.Empty);
-                    lock (hashLocks[(int)((uint)hash % HashLockCount)])
+                    if (reservation.Stripe is null)
                     {
-                        token.ThrowIfCancellationRequested();
-                        if (_timing is null)
-                        {
-                            action(item);
-                        }
-                        else
-                        {
-                            _timing.RunLookup(action, item);
-                        }
+                        var key = getKey(item) ?? string.Empty;
+                        var stripe = scheduler.GetStripe(key);
+                        var candidate = new HashReservation(key, stripe);
+                        if (!stripe.TryEnter(key))
+                            return new WorkContinuation(index, candidate);
+                        reservation = candidate;
                     }
+
+                    token.ThrowIfCancellationRequested();
+                    if (_timing is null)
+                        action(item);
+                    else
+                        _timing.RunLookup(action, item);
                 }
                 catch (Exception ex)
                 {
                     Fail(ex);
-                    return -1;
+                    return WorkContinuation.Finished;
+                }
+                finally
+                {
+                    reservation.Stripe?.Release(reservation.Key, scheduler);
+                    reservation = default;
                 }
 
                 index = Interlocked.Increment(ref _lastReservedIndex);
                 if (index >= items.Count)
-                    return -1;
+                    return WorkContinuation.Finished;
             }
 
-            return index;
+            return new WorkContinuation(index);
         }
 
         public void Fail(Exception exception)
-            => Interlocked.CompareExchange(ref _failure, exception, null);
+        {
+            if (Interlocked.CompareExchange(ref _failure, exception, null) is not null
+                || Volatile.Read(ref _parkedLanes) is not { } lanes)
+                return;
+
+            while (true)
+            {
+                LinkedListNode<ParkedLane> waiter;
+                lock (lanes)
+                {
+                    if (lanes.Count == 0)
+                        return;
+                    waiter = lanes[^1];
+                    lanes.RemoveAt(lanes.Count - 1);
+                }
+
+                waiter.ValueRef.Slice.Reservation.Stripe!.Retire(waiter);
+            }
+        }
+
+        public bool TryTrackParkedLane(LinkedListNode<ParkedLane> waiter)
+        {
+            var lanes = LazyInitializer.EnsureInitialized(ref _parkedLanes);
+            lock (lanes)
+            {
+                if (Volatile.Read(ref _failure) is not null)
+                    return false;
+                lanes.Add(waiter);
+                return true;
+            }
+        }
+
+        public void UntrackParkedLane(LinkedListNode<ParkedLane> waiter)
+        {
+            var lanes = _parkedLanes!;
+            lock (lanes)
+                lanes.Remove(waiter);
+        }
+
+        public void CompleteStoppedLane()
+        {
+            if (token.IsCancellationRequested)
+                Interlocked.CompareExchange(ref _failure, new OperationCanceledException(token), null);
+            CompleteLanes(1);
+        }
 
         public void CompleteLanes(int count)
         {

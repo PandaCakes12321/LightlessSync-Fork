@@ -37,9 +37,8 @@ public sealed partial class FileCacheManager
                 continue;
             try
             {
-                var snapshot = await FileCacheHashService.ReadRecoveryHashAsync(path, requestedHash, batch: false, token).ConfigureAwait(false);
-                if (snapshot is { } verified && string.Equals(verified.Hash, requestedHash, StringComparison.OrdinalIgnoreCase))
-                    return (path, verified.File);
+                if (await FileCacheHashService.VerifyDownloadAliasAsync(entry, path, requestedHash, token).ConfigureAwait(false) is { } verified)
+                    return (path, verified);
             }
             catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
             {

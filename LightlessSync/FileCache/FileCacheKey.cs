@@ -1,10 +1,13 @@
 using LightlessSync.Utils;
+using System.Buffers;
 using System.Text;
 
 namespace LightlessSync.FileCache;
 
 internal static class FileCacheKey
 {
+    private static readonly SearchValues<char> HexDigits = SearchValues.Create("0123456789ABCDEFabcdef");
+
     internal static IEqualityComparer<string> LookupPathComparer { get; } = OperatingSystem.IsWindows()
         ? StringComparer.OrdinalIgnoreCase
         : EqualityComparer<string>.Create(
@@ -74,75 +77,39 @@ internal static class FileCacheKey
         return normalized;
     }
 
-    public static string NormalizeHash(ReadOnlySpan<char> hash)
-    {
-        hash = hash.Trim();
-        if (hash.IsEmpty)
-        {
-            return string.Empty;
-        }
-
-        for (var index = 0; index < hash.Length; index++)
-        {
-            if (!char.IsLower(hash[index]))
-            {
-                continue;
-            }
-
-            Span<char> buffer = hash.Length <= 128 ? stackalloc char[hash.Length] : new char[hash.Length];
-            for (var characterIndex = 0; characterIndex < hash.Length; characterIndex++)
-            {
-                buffer[characterIndex] = char.ToUpperInvariant(hash[characterIndex]);
-            }
-
-            return new string(buffer);
-        }
-
-        return hash.ToString();
-    }
-
     public static bool TryNormalizeHash(string? hash, out string normalized)
-    {
-        if (!IsValidHash(hash.AsSpan().Trim()))
-        {
-            normalized = string.Empty;
-            return false;
-        }
-
-        normalized = NormalizeHash(hash);
-        return true;
-    }
+        => TryNormalizeExactHash(hash.AsSpan().Trim(), hash, out normalized);
 
     public static bool TryNormalizeHash(ReadOnlySpan<char> hash, out string normalized)
+        => TryNormalizeExactHash(hash.Trim(), null, out normalized);
+
+    internal static bool TryNormalizeExactHash(string? hash, out string normalized)
+        => TryNormalizeExactHash(hash.AsSpan(), hash, out normalized);
+
+    private static bool TryNormalizeExactHash(ReadOnlySpan<char> hash, string? original, out string normalized)
     {
-        hash = hash.Trim();
         if (!IsValidHash(hash))
         {
             normalized = string.Empty;
             return false;
         }
 
-        normalized = NormalizeHash(hash);
+        normalized = NormalizeValidHash(hash, original);
         return true;
     }
 
-    private static bool IsValidHash(ReadOnlySpan<char> hash)
+    private static string NormalizeValidHash(ReadOnlySpan<char> hash, string? original)
     {
-        if (hash.Length is not (40 or 64))
-        {
-            return false;
-        }
+        if (!hash.ContainsAnyInRange('a', 'f'))
+            return original is not null && original.Length == hash.Length ? original : hash.ToString();
 
-        for (var index = 0; index < hash.Length; index++)
-        {
-            if (!IsHexCharacter(hash[index]))
-            {
-                return false;
-            }
-        }
-
-        return true;
+        Span<char> uppercase = stackalloc char[64];
+        hash.ToUpperInvariant(uppercase);
+        return new string(uppercase[..hash.Length]);
     }
+
+    internal static bool IsValidHash(ReadOnlySpan<char> hash)
+        => hash.Length is 40 or 64 && char.IsAsciiHexDigit(hash[0]) && !hash.ContainsAnyExcept(HexDigits);
 
     public static string NormalizePath(string? path)
         => NormalizePath(path, '\\');
@@ -215,9 +182,4 @@ internal static class FileCacheKey
 
     private static bool IsSeparator(char character)
         => character is '/' or '\\';
-
-    private static bool IsHexCharacter(char character)
-        => character is >= '0' and <= '9'
-            or >= 'a' and <= 'f'
-            or >= 'A' and <= 'F';
 }

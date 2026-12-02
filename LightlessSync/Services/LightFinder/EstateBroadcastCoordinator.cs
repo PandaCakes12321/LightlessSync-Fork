@@ -1,4 +1,3 @@
-using LightlessSync.API.Data.Extensions;
 using LightlessSync.LightlessConfiguration;
 using LightlessSync.LightlessConfiguration.Models;
 using LightlessSync.PlayerData.Pairs;
@@ -318,9 +317,7 @@ public sealed class EstateBroadcastCoordinator(
     private bool CanBroadcast(string gid, string userUid)
         => apiController.ConnectionSession is not null
             && !string.IsNullOrWhiteSpace(userUid)
-            && pairManager.TryGetGroupByGid(gid, out var syncshell)
-            && (string.Equals(syncshell.OwnerUID, userUid, StringComparison.Ordinal)
-                || syncshell.GroupUserInfo.IsModerator());
+            && pairManager.CanManageGroup(gid, userUid);
 
     private void OnConnectionSessionChanged(ApiConnectionSession? _)
         => Interlocked.Exchange(ref _observationResetRequested, 1);

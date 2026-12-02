@@ -136,12 +136,6 @@ public class TagHandler
     public HashSet<string> GetOtherSyncshellsForTag(string tag) => _serverConfigurationManager.GetNamesForSyncshellTag(tag);
 
     /// <summary>
-    /// Checking if the UID is connected to any tag
-    /// </summary>
-    /// <param name="uid">Syncshell that needs to be checked</param>
-    public bool HasAnyPairTag(string uid) => _serverConfigurationManager.HasPairTags(uid);
-
-    /// <summary>
     /// Checking if the syncshell is connected to the tag
     /// </summary>
     /// <param name="name">Syncshell that needs to be checked</param>

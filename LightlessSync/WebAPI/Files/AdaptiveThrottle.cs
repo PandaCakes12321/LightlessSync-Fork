@@ -48,7 +48,7 @@ public sealed class AdaptiveThrottle
                 0.0,
                 (_k * _rateLimitedResponses - (_k - 1.0) * _responses) / (_responses + 1.0));
         }
-        return Random.Shared.NextDouble() < p;
+        return p > 0 && Random.Shared.NextDouble() < p;
     }
 
     private void Decay()

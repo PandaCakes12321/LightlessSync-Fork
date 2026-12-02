@@ -1,78 +1,72 @@
 using LightlessSync.API.Data.Enum;
-using System.Collections;
+using System.Numerics;
 
 namespace LightlessSync.PlayerData.Pairs;
 
-/// <summary>Stores changed fields by object kind and enumerates them in tracked-object order.</summary>
-internal sealed class PairApplyChangeSet : IEnumerable<KeyValuePair<ObjectKind, PairChangeType>>
+/// <summary> Stores the changed fields for each tracked actor in a player apply. </summary>
+internal readonly record struct PairApplyChangeSet(PairChangeType Player)
 {
-    private readonly IReadOnlyDictionary<ObjectKind, PairChangeType> _changes;
+    private PairChangeType MinionOrMount { get; init; }
+    private PairChangeType Pet { get; init; }
+    private PairChangeType Companion { get; init; }
+    private PairChangeType FashionAccessory { get; init; }
 
-    public PairApplyChangeSet(IReadOnlyDictionary<ObjectKind, PairChangeType> changes)
+    private PairChangeType AllChanges => Player | MinionOrMount | Pet | Companion | FashionAccessory;
+
+    public bool HasChanges => AllChanges != PairChangeType.None;
+    public bool RequiresModdedPathUpdate => AllChanges.Has(PairChangeType.ModdedPaths);
+
+    public PairChangeType Get(ObjectKind objectKind) => objectKind switch
     {
-        var normalized = changes
-            .Where(static entry => entry.Value != PairChangeType.None && PairTrackedObjectKinds.All.Contains(entry.Key))
-            .ToDictionary(static entry => entry.Key, static entry => entry.Value);
-        _changes = normalized;
-        RequiresModdedPathUpdate = normalized.Values.Any(static changes => changes.Has(PairChangeType.ModdedPaths));
-    }
+        ObjectKind.Player => Player,
+        ObjectKind.MinionOrMount => MinionOrMount,
+        ObjectKind.Pet => Pet,
+        ObjectKind.Companion => Companion,
+        ObjectKind.FashionAccessory => FashionAccessory,
+        _ => PairChangeType.None,
+    };
 
-    public bool HasChanges => _changes.Count > 0;
-    public bool RequiresModdedPathUpdate { get; }
-
-    public PairChangeType Get(ObjectKind objectKind)
+    public PairApplyChangeSet Add(ObjectKind objectKind, PairChangeType changes) => objectKind switch
     {
-        return _changes.GetValueOrDefault(objectKind);
-    }
-
-    public bool TryGetValue(ObjectKind objectKind, out PairChangeType changes)
-    {
-        return _changes.TryGetValue(objectKind, out changes);
-    }
-
-    public IEnumerator<KeyValuePair<ObjectKind, PairChangeType>> GetEnumerator()
-    {
-        foreach (var objectKind in PairTrackedObjectKinds.All)
-        {
-            if (_changes.TryGetValue(objectKind, out var changes))
-            {
-                yield return new KeyValuePair<ObjectKind, PairChangeType>(objectKind, changes);
-            }
-        }
-    }
-
-    IEnumerator IEnumerable.GetEnumerator()
-    {
-        return GetEnumerator();
-    }
-
-    public override string ToString()
-    {
-        return HasChanges
-            ? string.Join(';', this.Select(entry => $"{entry.Key}={string.Join("|", entry.Value.EnumerateInOrder())}"))
-            : "none";
-    }
+        ObjectKind.Player => this with { Player = Player | changes },
+        ObjectKind.MinionOrMount => this with { MinionOrMount = MinionOrMount | changes },
+        ObjectKind.Pet => this with { Pet = Pet | changes },
+        ObjectKind.Companion => this with { Companion = Companion | changes },
+        ObjectKind.FashionAccessory => this with { FashionAccessory = FashionAccessory | changes },
+        _ => this,
+    };
 }
 
 internal static class PairApplyChangeTypeExtensions
 {
-    private static readonly PairChangeType[] OrderedChangeTypes = Enum.GetValues<PairChangeType>()
-        .Where(static type => type != PairChangeType.None && ((ulong)type & ((ulong)type - 1)) == 0)
-        .OrderBy(static type => (ulong)type)
-        .ToArray();
+    private static readonly ulong KnownChangeBits = Enum.GetValues<PairChangeType>()
+        .Select(static type => (ulong)type)
+        .Where(BitOperations.IsPow2)
+        .Aggregate(0UL, static (bits, type) => bits | type);
 
     public static bool Has(this PairChangeType changes, PairChangeType change)
     {
         return change != PairChangeType.None && (changes & change) != PairChangeType.None;
     }
 
-    public static bool RequiresCustomizationStage(this PairChangeType changes)
-    {
-        return (changes & ~PairChangeType.ModdedPaths) != PairChangeType.None;
-    }
+    public static ChangeEnumerator EnumerateInOrder(this PairChangeType changes)
+        => new((ulong)changes & KnownChangeBits);
 
-    public static IEnumerable<PairChangeType> EnumerateInOrder(this PairChangeType changes)
+    internal struct ChangeEnumerator(ulong remaining)
     {
-        return OrderedChangeTypes.Where(change => changes.Has(change));
+        private ulong _remaining = remaining;
+
+        public readonly ChangeEnumerator GetEnumerator() => this;
+        public PairChangeType Current { get; private set; }
+
+        public bool MoveNext()
+        {
+            if (_remaining == 0)
+                return false;
+
+            Current = (PairChangeType)(1UL << BitOperations.TrailingZeroCount(_remaining));
+            _remaining &= _remaining - 1;
+            return true;
+        }
     }
 }

@@ -38,6 +38,8 @@ namespace LightlessSync.UI;
 
 public partial class UiSharedService : DisposableMediatorSubscriberBase
 {
+    internal const string SyncGuidelinesUrl = "https://docs.lightless-sync.org/sync-guidelines/";
+    internal const string CitySyncLabel = "City Sync";
     public const string TooltipSeparator = "--SEP--";
     public static readonly ImGuiWindowFlags PopupWindowFlags = ImGuiWindowFlags.NoResize |
                                                ImGuiWindowFlags.NoScrollbar |

@@ -3,25 +3,37 @@ using Dalamud.Interface;
 using Dalamud.Interface.Colors;
 using Dalamud.Interface.Utility;
 using Dalamud.Interface.Utility.Raii;
+using Dalamud.Plugin.Services;
+using Dalamud.Utility;
+using LightlessSync.API.Data.Enum;
+using LightlessSync.API.Dto.User;
 using LightlessSync.LightlessConfiguration;
 using LightlessSync.Services.LightFinder;
 using LightlessSync.Services.Mediator;
 using LightlessSync.UI.CommunityBoard;
+using LightlessSync.UI.Components;
+using LightlessSync.UI.FreyjaUI;
 using LightlessSync.UI.Optimization;
 using LightlessSync.UI.Optimization.Rows;
 using LightlessSync.UI.PairList;
 using LightlessSync.UI.Services;
 using LightlessSync.UI.Style;
 using LightlessSync.Utils;
+using LightlessSync.WebAPI.SignalR;
 using System.Numerics;
 
 namespace LightlessSync.UI;
 
 public sealed class LightFinderPanel
 {
+    private const string CitySyncConfirmationId = "##city_sync_confirmation";
+    private const string CitySyncEnableLabel = "Enable " + UiSharedService.CitySyncLabel;
+    private const string CitySyncUnavailable = UiSharedService.CitySyncLabel + " is unavailable on the current connection.";
     private const string SettingsPopupId = "Lightfinder Settings##lightfinder_settings";
     private const string InformationTooltipId = "lightfinder_information";
-    private const int FeatureButtonCount = 2;
+
+    private static readonly string[] CitySyncWarning =
+        ["Severe, repeated, or intentional violations will lead to a permanent ban from the service."];
 
     private const ImGuiHoveredFlags RowInputHoverFlags =
         ImGuiHoveredFlags.AllowWhenBlockedByActiveItem | ImGuiHoveredFlags.AllowWhenDisabled;
@@ -38,6 +50,8 @@ public sealed class LightFinderPanel
     private readonly UiSharedService _uiSharedService;
     private readonly LightlessMediator _mediator;
     private readonly CommunityBoardPromotionUi _communityBoardPromotion;
+    private readonly ApiConnectionSessionSource _sessions;
+    private readonly IClientState _clientState;
 
     private readonly UiFlatRowClickState _nearbyRowClickState = new();
     private bool _playersExpanded = true;
@@ -62,7 +76,9 @@ public sealed class LightFinderPanel
         PairUiEntryRowRenderer pairRowRenderer,
         PairUiService pairUiService,
         UiSharedService uiSharedService,
-        CommunityBoardPromotionUi communityBoardPromotion)
+        CommunityBoardPromotionUi communityBoardPromotion,
+        ApiConnectionSessionSource sessions,
+        IClientState clientState)
     {
         _lightFinderService = lightFinderService;
         _syncshellService = syncshellService;
@@ -76,10 +92,12 @@ public sealed class LightFinderPanel
         _uiSharedService = uiSharedService;
         _mediator = mediator;
         _communityBoardPromotion = communityBoardPromotion;
+        _sessions = sessions;
+        _clientState = clientState;
     }
 
     public void Open()
-        => _syncshellService.Open();
+        => _syncshellService.RequestNearbyRefresh();
 
     public void Draw()
     {
@@ -105,12 +123,12 @@ public sealed class LightFinderPanel
     private void DrawFeatureControls()
     {
         float scale = ImGuiHelpers.GlobalScale;
-        float spacing = ImGui.GetStyle().ItemSpacing.X;
-        float buttonWidth = (ImGui.GetContentRegionAvail().X - (spacing * (FeatureButtonCount - 1))) / FeatureButtonCount;
-        var buttonSize = new Vector2(buttonWidth, 36f * scale);
-        var cooldown = _lightFinderService.RemainingCooldown;
-        bool lightFinderDisabled = !_lightFinderService.IsLightFinderAvailable
-            || (!_lightFinderService.IsBroadcasting && cooldown is { } remaining && remaining > TimeSpan.Zero);
+        float availableWidth = ImGui.GetContentRegionAvail().X;
+        float buttonHeight = 36f * scale;
+        var cooldown = _lightFinderService.RemainingCooldown.GetValueOrDefault();
+        bool lightFinderAvailable = _lightFinderService.IsLightFinderAvailable;
+        bool lightFinderEnabled = _lightFinderService.IsBroadcasting;
+        bool coolingDown = !lightFinderEnabled && cooldown > TimeSpan.Zero;
 
         int unseen = _communityBoardPromotion.UnseenCount;
         if (DrawFeatureButton(
@@ -119,7 +137,7 @@ public sealed class LightFinderPanel
             "Community Board",
             unseen > 0,
             false,
-            new Vector2(ImGui.GetContentRegionAvail().X, 32f * scale),
+            new Vector2(availableWidth, 32f * scale),
             unseen > 0 ? $"{unseen} NEW" : "OPEN",
             UIColors.Get("LightlessPurpleActive")))
         {
@@ -135,38 +153,98 @@ public sealed class LightFinderPanel
             "lightfinder",
             FontAwesomeIcon.Compass,
             "Lightfinder",
-            _lightFinderService.IsBroadcasting,
-            lightFinderDisabled,
-            buttonSize))
+            lightFinderEnabled,
+            !lightFinderAvailable || coolingDown,
+            new Vector2(availableWidth, buttonHeight)))
         {
             _lightFinderService.ToggleBroadcast();
         }
 
-        if (lightFinderDisabled)
-        {
-            string tooltip = !_lightFinderService.IsLightFinderAvailable
-                ? "Lightfinder is not available on this server."
-                : $"Lightfinder can be enabled again in {Math.Ceiling(cooldown!.Value.TotalSeconds)} seconds.";
-            UiSharedService.AttachToolTip(tooltip);
-        }
-        else
-        {
-            UiSharedService.AttachToolTip("Enable or disable Lightfinder.");
-        }
+        UiSharedService.AttachToolTip(!lightFinderAvailable
+            ? "Lightfinder is not available on this server."
+            : coolingDown ? $"Lightfinder can be enabled again in {Math.Ceiling(cooldown.TotalSeconds)} seconds."
+            : "Enable or disable Lightfinder.");
 
-        ImGui.SameLine(0f, spacing);
-        if (DrawFeatureButton(
-            "party_sync",
-            FontAwesomeIcon.Users,
-            "Party Sync",
-            _configService.Current.PartySyncEnabled,
-            false,
-            buttonSize))
-        {
-            _configService.Current.PartySyncEnabled = !_configService.Current.PartySyncEnabled;
-            _configService.Save();
-        }
+        DrawTemporarySyncControls(new Vector2((availableWidth - ImGui.GetStyle().ItemSpacing.X) * 0.5f, buttonHeight));
+    }
+
+    private void DrawTemporarySyncControls(Vector2 buttonSize)
+    {
+        var config = _configService.Current;
+        bool partyClicked = DrawFeatureButton("party_sync", FontAwesomeIcon.Users, "Party Sync", config.PartySyncEnabled, false, buttonSize);
         UiSharedService.AttachToolTip("Enable or disable Party Sync.");
+
+        bool serverSupportsCitySync = _sessions.Current?.GetTemporarySyncCapability(TemporarySyncSource.Nearby) is not null;
+        bool cityEnabled = config.NearbySyncEnabled;
+        ImGui.SameLine();
+        bool cityClicked = DrawFeatureButton("nearby_sync", FontAwesomeIcon.MapMarkerAlt, UiSharedService.CitySyncLabel,
+            cityEnabled && serverSupportsCitySync, !serverSupportsCitySync && !cityEnabled, buttonSize,
+            serverSupportsCitySync ? null : "--");
+        if (ImGui.IsItemHovered(ImGuiHoveredFlags.AllowWhenDisabled))
+            UiSharedService.DrawLightlessTooltipText(GetCitySyncTooltip(serverSupportsCitySync, cityEnabled));
+
+        if (cityClicked && !cityEnabled)
+            ImGui.OpenPopup(CitySyncConfirmationId);
+
+        bool enableConfirmed = DrawCitySyncConfirmation(serverSupportsCitySync);
+        if (enableConfirmed || (cityClicked && cityEnabled))
+            config.NearbySyncEnabled = enableConfirmed;
+        if (partyClicked)
+            config.PartySyncEnabled = !config.PartySyncEnabled;
+        if (partyClicked || config.NearbySyncEnabled != cityEnabled)
+            _configService.Save();
+    }
+
+    private string GetCitySyncTooltip(bool serverSupportsCitySync, bool cityEnabled)
+    {
+        if (!serverSupportsCitySync)
+            return cityEnabled ? CitySyncUnavailable + " Click to turn it off." : CitySyncUnavailable;
+
+        if (!cityEnabled)
+            return "Click to enable City Sync. It works in supported cities when both players have it on and can see each other.";
+
+        uint territory = _clientState.TerritoryType;
+        return territory <= ushort.MaxValue && NearbySyncLocation.IsPublicCity((ushort)territory)
+            ? "City Sync is on. You can sync with other players who have it on when you can see each other."
+            : "City Sync is on. Pairing is paused outside supported cities.";
+    }
+
+    private static bool DrawCitySyncConfirmation(bool available)
+    {
+        if (!ImGui.IsPopupOpen(CitySyncConfirmationId))
+            return false;
+
+        float scale = ImGuiHelpers.GlobalScale;
+        ImGui.SetNextWindowPos(ImGui.GetMainViewport().GetCenter(), ImGuiCond.Appearing, new Vector2(0.5f));
+        ImGui.SetNextWindowSize(new Vector2(380f * scale, 0f));
+        using var style = new PopupStyle(PopupLayout.Form);
+        using var popup = ImRaii.PopupModal(CitySyncConfirmationId,
+            UiSharedService.PopupWindowFlags | ImGuiWindowFlags.AlwaysAutoResize | ImGuiWindowFlags.NoTitleBar);
+        if (!popup)
+            return false;
+
+        PopupRenderer.DrawHeader(FontAwesomeIcon.MapMarkerAlt, CitySyncEnableLabel + "?");
+        UiSharedService.TextWrapped("Follow the Lightless Guidelines when using City Sync.");
+        var warning = UIColors.Get("LightlessYellow");
+        InfoCallout.Draw(CitySyncWarning, warning,
+            styleOverride: new InfoCalloutStyle { TextColor = warning, BorderAlpha = 0.24f });
+        if (PopupRenderer.ActionButton(FontAwesomeIcon.BookOpen, "Read the Guidelines here", ImGui.GetContentRegionAvail().X))
+            Util.OpenLink(UiSharedService.SyncGuidelinesUrl);
+
+        ImGui.Separator();
+        float actionWidth = (ImGui.GetContentRegionAvail().X - ImGui.GetStyle().ItemSpacing.X) * 0.5f;
+        bool cancelled = PopupRenderer.ActionButton(FontAwesomeIcon.Times, "Cancel", actionWidth);
+        ImGui.SetItemDefaultFocus();
+        ImGui.SameLine();
+        bool confirmed;
+        using (ImRaii.Disabled(!available))
+            confirmed = PopupRenderer.ActionButton(FontAwesomeIcon.Check, CitySyncEnableLabel, actionWidth, primary: true);
+        if (!available)
+            UiSharedService.AttachToolTip(CitySyncUnavailable);
+        if (cancelled || confirmed)
+            ImGui.CloseCurrentPopup();
+
+        return confirmed;
     }
 
     private void DrawSyncshellBroadcastButton()
@@ -487,7 +565,13 @@ public sealed class LightFinderPanel
 
         DrawInformationSection(
             "Party Sync",
-            "Party Sync is separate from Lightfinder. It temporarily syncs party or alliance members who also opt in, uses the normal individual permission controls, and ends when the shared party no longer applies.",
+            "Party Sync is separate from Lightfinder. It temporarily syncs party or alliance members who also opt in, uses the normal individual permission controls, and ends when the shared party no longer applies.");
+
+        DrawInformationSection(
+            UiSharedService.CitySyncLabel,
+            "Turn this on to temporarily sync with nearby players who have it on as well. "
+            + "It works in supported cities and hubs across expansions. You'll pair when you can see each other's characters in the same city area, World, and instance. "
+            + "The pairing expires if either of you drops out of view, leaves the area, or turns this off.",
             bottomSpacing: false);
     }
 

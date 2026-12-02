@@ -1,8 +1,8 @@
 using Dalamud.Game.Addon.Lifecycle;
 using Dalamud.Game.Addon.Lifecycle.AddonArgTypes;
+using Dalamud.Game.NativeWrapper;
 using Dalamud.Plugin.Services;
 using LightlessSync.LightlessConfiguration;
-using LightlessSync.LightlessConfiguration.Configurations;
 using LightlessSync.Utils;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
@@ -24,32 +24,26 @@ internal sealed class ServerInfoBarService(IAddonLifecycle lifecycle, IFramework
 
     private void Start()
     {
-        lock (_lock)
+        using (_lock.EnterScope())
         {
             if (_running || _stop is not null || framework.IsFrameworkUnloading)
                 return;
 
             lifecycle.RegisterListener(AddonEvent.PostDraw, AddonName, OnDraw);
-            RefreshEntries();
+            framework.Update += OnFrameworkUpdate;
             _running = true;
         }
+        OnFrameworkUpdate(framework);
     }
 
-    private void OnDraw(AddonEvent type, AddonArgs args)
+    private void OnFrameworkUpdate(IFramework _)
     {
-        lock (_lock)
-        {
-            if (!_running || !framework.IsInFrameworkUpdateThread || FrameworkUnloadUtility.IsUnloadActive(framework))
-                return;
+        using var scope = _lock.EnterScope();
+        if (!_running || FrameworkUnloadUtility.IsUnloadActive(framework))
+            return;
 
-            RefreshEntries(args);
-        }
-    }
-
-    private void RefreshEntries(AddonArgs? draw = null)
-    {
         long now = Environment.TickCount64;
-        LightlessConfig? current = null;
+        var current = config.Current;
         bool? ready = null;
         foreach (ref var slot in _entries.AsSpan())
         {
@@ -59,16 +53,11 @@ internal sealed class ServerInfoBarService(IAddonLifecycle lifecycle, IFramework
             var entry = slot.Entry;
             try
             {
-                if (draw is null || slot.RetryAfter != 0)
-                    entry.Register(bar);
-                if (draw is not null)
-                {
-                    current ??= config.Current;
-                    if (entry.IsEnabled(current) && (ready ??= config.IsSetupReadyForDisplay(current)))
-                        entry.Update(draw.Addon, current);
-                    else
-                        entry.Hide(draw.Addon);
-                }
+                entry.Register(bar);
+                if (entry.IsEnabled(current) && (ready ??= config.IsSetupReadyForDisplay(current)))
+                    entry.Update(current);
+                else if (entry.IsShown)
+                    entry.Hide(gameGui.GetAddonByName(AddonName));
                 slot.RetryAfter = 0;
             }
             catch (Exception ex)
@@ -80,16 +69,35 @@ internal sealed class ServerInfoBarService(IAddonLifecycle lifecycle, IFramework
         }
     }
 
+    private void OnDraw(AddonEvent type, AddonArgs args)
+    {
+        using var scope = _lock.EnterScope();
+        if (!_running || !framework.IsInFrameworkUpdateThread || FrameworkUnloadUtility.IsUnloadActive(framework))
+            return;
+
+        var addon = args.Addon;
+        foreach (var (entry, _) in _entries)
+        {
+            try
+            {
+                entry.RefreshNativeTooltip(addon);
+            }
+            catch (Exception ex)
+            {
+                logger.LogWarning(ex, "Could not refresh the server info bar tooltip for {Title}", entry.Title);
+            }
+        }
+    }
+
     public Task StopAsync(CancellationToken cancellationToken)
     {
         lock (_lock)
         {
-            if (_stop is not null)
-                return _stop;
-            if (!_running)
-                return _stop = Task.CompletedTask;
+            if (_stop is not null || !_running)
+                return _stop ??= Task.CompletedTask;
 
             _running = false;
+            framework.Update -= OnFrameworkUpdate;
             lifecycle.UnregisterListener(AddonEvent.PostDraw, AddonName, OnDraw);
             return _stop = ReleaseEntriesAsync(cancellationToken);
         }
@@ -97,32 +105,30 @@ internal sealed class ServerInfoBarService(IAddonLifecycle lifecycle, IFramework
 
     private async Task ReleaseEntriesAsync(CancellationToken cancellationToken)
     {
+        bool released = false;
         try
         {
-            if (_entries.Any(static slot => slot.Entry.IsShown) && !framework.IsFrameworkUnloading)
+            if (!framework.IsFrameworkUnloading && _entries.Any(static slot => slot.Entry.IsShown))
             {
-                await FrameworkThreadUtility.TryRunAsync(framework, () =>
-                {
-                    if (framework.IsFrameworkUnloading)
-                        return;
-                    var addon = gameGui.GetAddonByName(AddonName);
-                    CleanUpEntries(entry => entry.Hide(addon));
-                }, cancellationToken).ConfigureAwait(false);
+                released = await FrameworkThreadUtility.TryRunAsync(framework,
+                    () => RemoveEntries(framework.IsFrameworkUnloading ? default : gameGui.GetAddonByName(AddonName)),
+                    cancellationToken).ConfigureAwait(false);
             }
         }
         finally
         {
-            CleanUpEntries(static entry => entry.Remove());
+            if (!released)
+                RemoveEntries(default);
         }
     }
 
-    private void CleanUpEntries(Action<IServerInfoBarEntry> action)
+    private void RemoveEntries(AtkUnitBasePtr addon)
     {
         foreach (var (entry, _) in _entries)
         {
             try
             {
-                action(entry);
+                entry.Remove(addon);
             }
             catch (Exception ex)
             {

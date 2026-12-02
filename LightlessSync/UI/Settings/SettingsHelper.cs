@@ -8,6 +8,7 @@ using LightlessSync.Interop.Ipc;
 using LightlessSync.PlayerData.Pairs;
 using LightlessSync.Services.Events;
 using LightlessSync.UI.FreyjaUI;
+using LightlessSync.UI.Optimization;
 using LightlessSync.WebAPI.Files;
 using Microsoft.Extensions.Logging;
 using System.Globalization;
@@ -246,9 +247,12 @@ public static class SettingsHelper
 
     private static readonly JsonSerializerOptions DiagnosticsJsonOptions = new() { WriteIndented = true };
 
-    public static string BuildPairDiagnosticsText(Pair pair, PairCollectionView snapshot, EventAggregator eventAggregator, string? penumbraDump = null)
+    internal static async Task<string> BuildPairDiagnosticsTextAsync(SettingsContext context, Pair pair, PairCollectionView snapshot)
     {
         var debugInfo = pair.GetDebugInfo();
+        var appliedDataBytes = await pair.GetLastAppliedDataBytesAsync().ConfigureAwait(false);
+        var penumbraDump = await BuildPenumbraCollectionDumpAsync(pair, debugInfo, context.IpcManager, context.Logger)
+            .ConfigureAwait(false);
         StringBuilder sb = new();
         sb.AppendLine("Lightless Pair Diagnostics");
         sb.AppendLine($"Generated: {DateTime.Now.ToString("G", CultureInfo.CurrentCulture)}");
@@ -278,9 +282,10 @@ public static class SettingsHelper
 
         sb.AppendLine();
         sb.AppendLine("Applied Data");
-        sb.AppendLine($"Last Data Size: {FormatBytes(pair.LastAppliedDataBytes)}");
-        sb.AppendLine($"Approx. VRAM: {FormatBytes(pair.LastAppliedApproximateVRAMBytes)}");
-        sb.AppendLine($"Effective VRAM: {FormatBytes(pair.LastAppliedApproximateEffectiveVRAMBytes)}");
+        sb.AppendLine($"Last Data Size: {FormatBytes(appliedDataBytes)}");
+        var vram = pair.LastAppliedVram;
+        sb.AppendLine($"Approx. VRAM: {UiPerformanceText.FormatVramBytes(vram.ApproximateVramBytes, vram.IsOriginalVramPartial)}");
+        sb.AppendLine($"Effective VRAM: {FormatBytes(vram.ApproximateEffectiveVramBytes)}");
         PairTriangleMetrics? triangles = pair.Triangles;
         sb.AppendLine($"Active Triangles: {triangles?.Active.ToString(CultureInfo.InvariantCulture) ?? "n/a"}");
         sb.AppendLine($"Before Decimation: {triangles?.BeforeDecimation?.ToString(CultureInfo.InvariantCulture) ?? "n/a"}");
@@ -428,7 +433,7 @@ public static class SettingsHelper
             sb.AppendLine(JsonSerializer.Serialize(pair.UserPair, DiagnosticsJsonOptions));
         }
 
-        var relevantEvents = GetRelevantPairEvents(eventAggregator, pair, 40);
+        var relevantEvents = GetRelevantPairEvents(context.EventAggregator, pair, 40);
         sb.AppendLine();
         sb.AppendLine("Recent Events");
         if (relevantEvents.Count == 0)

@@ -79,6 +79,7 @@ public class LightlessConfig : ILightlessConfiguration
     public bool ShowGroupedSyncshellsInAll { get; set; } = true;
     public bool GroupUpSyncshells { get; set; } = true;
     public bool PartySyncEnabled { get; set; } = false;
+    public bool NearbySyncEnabled { get; set; } = false;
     public bool ShowLightfinderPlayersInPairList { get; set; } = true;
     public bool ShowLightfinderSyncshellsInPairList { get; set; } = true;
     public DateTime CommunityBoardLastSeenUtc { get; set; } = DateTime.MinValue;

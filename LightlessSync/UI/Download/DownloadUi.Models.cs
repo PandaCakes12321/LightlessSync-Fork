@@ -32,14 +32,13 @@ internal sealed record DownloadUiTransferSnapshot(
 }
 
 internal sealed record DownloadUiTransferEntry(
-    string DownloadKey,
-    string? OwnerKey,
-    GameObjectHandler? Handler,
-    string Name,
+    DownloadUiTrackedEntry Transfer,
     DownloadProgressMetrics Metrics,
     double SpeedBytesPerSecond,
     int? ServerRetrySeconds = null)
 {
+    public string DownloadKey => Transfer.DownloadKey;
+    public string Name => Transfer.Name;
     public bool HasValidSize => Metrics.TotalBytes > 0;
     public bool IsAllComplete => Metrics.IsAllComplete;
     public float Progress => Metrics.Progress;
@@ -77,12 +76,30 @@ internal sealed record DownloadUiTransferEntry(
     };
 }
 
-internal sealed record DownloadUiTrackedEntry(
-    GameObjectHandler? Handler,
-    string? OwnerKey,
-    string Name,
-    IReadOnlyDictionary<string, FileDownloadStatus> Statuses,
-    DownloadProgressTotals Progress);
+internal sealed class DownloadUiTrackedEntry(string downloadKey, GameObjectHandler? handler, string? ownerKey,
+    string name, IReadOnlyDictionary<string, FileDownloadStatus> statuses, DownloadProgressTotals progress)
+{
+    private DownloadSpeedTracker? _speed;
+    private Vector2 _screenPosition;
+
+    public string DownloadKey { get; } = downloadKey;
+    public GameObjectHandler? Handler { get; } = handler;
+    public string? OwnerKey { get; } = ownerKey;
+    public string Name { get; } = name;
+    public IReadOnlyDictionary<string, FileDownloadStatus> Statuses { get; } = statuses;
+    public DownloadProgressTotals Progress { get; } = progress;
+
+    public double UpdateSpeed(double now, DownloadProgressMetrics metrics)
+        => metrics.TotalBytes <= 0 ? 0 : (_speed ??= new()).Update(now, metrics.NetworkBytes);
+
+    public Vector2 UpdateScreenPosition(Vector2 position)
+    {
+        if (position != Vector2.Zero && _screenPosition != Vector2.Zero && (position - _screenPosition).Length() < 4f)
+            return _screenPosition;
+
+        return _screenPosition = position;
+    }
+}
 
 internal sealed record UploadUiTrackedEntry(
     string UploadKey,

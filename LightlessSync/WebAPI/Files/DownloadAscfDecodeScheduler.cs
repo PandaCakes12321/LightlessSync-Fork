@@ -1,5 +1,7 @@
 using ASCF;
+using LightlessSync.FileFormats.Ascf;
 using LightlessSync.Services;
+using System.Buffers;
 
 namespace LightlessSync.WebAPI.Files;
 
@@ -9,6 +11,11 @@ internal sealed class DownloadAscfDecodeScheduler(
     long payloadStart,
     DownloadDecodeLimiter limiter) : IAscfStreamDecodeScheduler
 {
+    public bool AllowsChunkReadAhead => true;
+
+    public ArrayPool<byte> GetScratchPool(int minimumLength)
+        => AscfDownloadBufferPool.ForSize(minimumLength);
+
     public ValueTask WaitForBytesAsync(long encodedLength, CancellationToken token)
         => source.WaitForAvailableLengthAsync(checked(payloadStart + encodedLength), token);
 

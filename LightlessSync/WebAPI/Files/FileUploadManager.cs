@@ -704,9 +704,8 @@ public sealed class FileUploadManager : DisposableMediatorSubscriberBase
                 {
                     Logger.LogInformation("[{hash}] Uploading {size} as .ascf", fileHash,
                         UiSharedService.ByteToString(ascfFile.Length));
-                    await UploadAscfWithTransportFallback(connection, ascfFile, fileHash, trackedUpload, uploadToken)
+                    await UploadPreparedFileAsync(connection, ascfFile, fileHash, trackedUpload, uploadToken)
                         .ConfigureAwait(false);
-                    RecordUploadedHash(connection, fileHash);
                     return FileTransferStatus.Ready;
                 }
             }
@@ -735,7 +734,7 @@ public sealed class FileUploadManager : DisposableMediatorSubscriberBase
             UiSharedService.ByteToString(compressedFile.Length));
         try
         {
-            await UploadWrappedFile(connection, compressedFile, fileHash, trackedUpload, uploadToken).ConfigureAwait(false);
+            await UploadPreparedFileAsync(connection, compressedFile, fileHash, trackedUpload, uploadToken).ConfigureAwait(false);
             return FileTransferStatus.Ready;
         }
         catch (Exception ex) when (IsOversizedUploadRejection(ex))
@@ -746,20 +745,52 @@ public sealed class FileUploadManager : DisposableMediatorSubscriberBase
         }
     }
 
-    private async Task UploadAscfWithTransportFallback(
+    private async Task UploadPreparedFileAsync(
         FileTransferConnection connection,
-        FileCacheManager.PreparedUpload ascfFile,
+        PreparedUpload file,
         string fileHash,
         UploadFileTransfer? trackedUpload,
         CancellationToken uploadToken)
     {
-        var chunkSize = GetAscfUploadChunkSize(connection);
-        var chunked = connection.Capabilities.SupportsAscfChunkUpload && ascfFile.Length > chunkSize;
-        await UploadWithAlternativeTransportAsync(fileHash, ascf: true,
-            munged => chunked
-                ? UploadAscfFileChunked(connection, ascfFile, fileHash, chunkSize, munged, trackedUpload, uploadToken)
-                : UploadAscfFileStream(connection, ascfFile, fileHash, munged, trackedUpload, uploadToken))
-            .ConfigureAwait(false);
+        var ascf = file.Format == UploadWireFormat.Ascf;
+        var formatName = ascf ? "ASCF" : "wrapped LZ4";
+        var chunkSize = ascf && connection.Capabilities.SupportsAscfChunkUpload ? GetAscfUploadChunkSize(connection) : 0;
+        var munged = _lightlessConfigService.Current.UseAlternativeFileUpload;
+        try
+        {
+            await SendAsync(munged).ConfigureAwait(false);
+        }
+        catch (Exception ex) when (!munged && ex is not OperationCanceledException
+            && !(ascf ? ShouldFallbackToWrappedUpload(ex) : IsOversizedUploadRejection(ex))
+            && ex is not HttpRequestException { StatusCode: HttpStatusCode.BadRequest or HttpStatusCode.Unauthorized
+                or HttpStatusCode.Conflict or HttpStatusCode.TooManyRequests })
+        {
+            Logger.LogWarning("[{hash}] {format} upload failed with {type}: {message}. Trying alternative file upload",
+                fileHash, formatName, ex.GetType().Name, ex.Message);
+            await SendAsync(true).ConfigureAwait(false);
+        }
+        RecordUploadedHash(connection, fileHash);
+
+        async Task SendAsync(bool useAlternativeTransport)
+        {
+            if (chunkSize > 0 && file.Length > chunkSize)
+            {
+                await UploadAscfFileChunked(connection, file, fileHash, chunkSize, useAlternativeTransport, trackedUpload, uploadToken)
+                    .ConfigureAwait(false);
+                return;
+            }
+
+            var origin = connection.FilesServiceUri;
+            var uri = (ascf, useAlternativeTransport) switch
+            {
+                (true, true) => LightlessFiles.ServerFilesUploadAscfMunged(origin, file.Hash),
+                (true, false) => LightlessFiles.ServerFilesUploadAscfFullPath(origin, file.Hash),
+                (false, true) => LightlessFiles.ServerFilesUploadMunged(origin, fileHash),
+                _ => LightlessFiles.ServerFilesUploadFullPath(origin, fileHash),
+            };
+            using var content = CreateUploadContent(file, useAlternativeTransport, trackedUpload);
+            await SendUploadContentAsync(connection, uri, content, fileHash, formatName, uploadToken).ConfigureAwait(false);
+        }
     }
 
     private static int GetAscfUploadChunkSize(FileTransferConnection connection)
@@ -769,27 +800,9 @@ public sealed class FileUploadManager : DisposableMediatorSubscriberBase
             _defaultAscfUploadChunkSize);
     }
 
-    private async Task UploadAscfFileStream(
-        FileTransferConnection connection,
-        FileCacheManager.PreparedUpload ascfFile,
-        string fileHash,
-        bool munged,
-        UploadFileTransfer? trackedUpload,
-        CancellationToken uploadToken)
-    {
-        using var streamContent = CreateUploadContent(ascfFile.OpenRead(), munged, trackedUpload);
-
-        var uploadUri = munged
-            ? LightlessFiles.ServerFilesUploadAscfMunged(connection.FilesServiceUri, ascfFile.Hash)
-            : LightlessFiles.ServerFilesUploadAscfFullPath(connection.FilesServiceUri, ascfFile.Hash);
-
-        await SendUploadContentAsync(connection, uploadUri, streamContent, fileHash, "ASCF", uploadToken)
-            .ConfigureAwait(false);
-    }
-
     private async Task UploadAscfFileChunked(
         FileTransferConnection connection,
-        FileCacheManager.PreparedUpload ascfFile,
+        PreparedUpload ascfFile,
         string fileHash,
         int chunkSize,
         bool munged, UploadFileTransfer? trackedUpload, CancellationToken uploadToken)
@@ -805,12 +818,16 @@ public sealed class FileUploadManager : DisposableMediatorSubscriberBase
                 for (long offset = 0; offset < ascfFile.Length; offset += chunkSize)
                 {
                     var chunkLength = (int)Math.Min(chunkSize, ascfFile.Length - offset);
+                    var origin = connection.FilesServiceUri;
+                    var uri = munged
+                        ? LightlessFiles.ServerFilesUploadAscfChunkMunged(origin, ascfFile.Hash, uploadId, offset, ascfFile.Length)
+                        : LightlessFiles.ServerFilesUploadAscfChunkFullPath(origin, ascfFile.Hash, uploadId, offset, ascfFile.Length);
                     for (var attempt = 1; attempt <= _maxChunkUploadChunkAttempts; attempt++)
                     {
                         try
                         {
-                            await UploadAscfChunk(connection, ascfFile, fileHash, uploadId, offset, chunkLength, munged,
-                                    trackedUpload, uploadToken)
+                            using var content = CreateUploadContent(ascfFile, munged, trackedUpload, offset, chunkLength);
+                            await SendUploadContentAsync(connection, uri, content, fileHash, "ASCF chunk", uploadToken)
                                 .ConfigureAwait(false);
                             break;
                         }
@@ -836,29 +853,6 @@ public sealed class FileUploadManager : DisposableMediatorSubscriberBase
         }
     }
 
-    private async Task UploadAscfChunk(
-        FileTransferConnection connection,
-        FileCacheManager.PreparedUpload ascfFile,
-        string fileHash,
-        Guid uploadId,
-        long offset,
-        int chunkLength,
-        bool munged, UploadFileTransfer? trackedUpload, CancellationToken uploadToken)
-    {
-        using var streamContent = CreateUploadContent(ascfFile.OpenRead(offset),
-            munged,
-            trackedUpload, offset, ascfFile.Length, chunkLength);
-
-        var uploadUri = munged
-            ? LightlessFiles.ServerFilesUploadAscfChunkMunged(connection.FilesServiceUri, ascfFile.Hash, uploadId, offset,
-                ascfFile.Length)
-            : LightlessFiles.ServerFilesUploadAscfChunkFullPath(connection.FilesServiceUri, ascfFile.Hash, uploadId, offset,
-                ascfFile.Length);
-
-        await SendUploadContentAsync(connection, uploadUri, streamContent, fileHash, "ASCF chunk", uploadToken)
-            .ConfigureAwait(false);
-    }
-
     private void UpdateTrackedUploadTotal(UploadFileTransfer? trackedUpload, long total)
     {
         if (trackedUpload is null)
@@ -868,63 +862,23 @@ public sealed class FileUploadManager : DisposableMediatorSubscriberBase
             trackedUpload.Total = total;
     }
 
-    private async Task UploadWrappedFile(
-        FileTransferConnection connection,
-        FileCacheManager.PreparedUpload compressedFile,
-        string fileHash,
-        UploadFileTransfer? trackedUpload,
-        CancellationToken uploadToken)
-    {
-        await UploadWithAlternativeTransportAsync(fileHash, ascf: false,
-            munged => UploadWrappedFileStream(connection, compressedFile, fileHash, munged, trackedUpload, uploadToken))
-            .ConfigureAwait(false);
-        RecordUploadedHash(connection, fileHash);
-    }
-
-    private async Task UploadWithAlternativeTransportAsync(string fileHash, bool ascf, Func<bool, Task> upload)
-    {
-        var munged = _lightlessConfigService.Current.UseAlternativeFileUpload;
-        try
-        {
-            await upload(munged).ConfigureAwait(false);
-        }
-        catch (Exception ex) when (!munged && ex is not OperationCanceledException
-            && !(ascf ? ShouldFallbackToWrappedUpload(ex) : IsOversizedUploadRejection(ex))
-            && ex is not HttpRequestException { StatusCode: HttpStatusCode.BadRequest or HttpStatusCode.Unauthorized
-                or HttpStatusCode.Conflict or HttpStatusCode.TooManyRequests })
-        {
-            Logger.LogWarning("[{hash}] {format} upload failed with {type}: {message}. Trying alternative file upload",
-                fileHash, ascf ? "ASCF" : "wrapped LZ4", ex.GetType().Name, ex.Message);
-            await upload(true).ConfigureAwait(false);
-        }
-    }
-
-    private async Task UploadWrappedFileStream(
-        FileTransferConnection connection,
-        FileCacheManager.PreparedUpload compressedFile,
-        string fileHash,
-        bool munged,
-        UploadFileTransfer? trackedUpload,
-        CancellationToken uploadToken)
-    {
-        using var streamContent = CreateUploadContent(compressedFile.OpenRead(), munged, trackedUpload);
-
-        var uploadUri = munged
-            ? LightlessFiles.ServerFilesUploadMunged(connection.FilesServiceUri, fileHash)
-            : LightlessFiles.ServerFilesUploadFullPath(connection.FilesServiceUri, fileHash);
-
-        await SendUploadContentAsync(connection, uploadUri, streamContent, fileHash, "wrapped LZ4", uploadToken)
-            .ConfigureAwait(false);
-    }
-
-    private UploadContent CreateUploadContent(Stream uploadStream, bool munged, UploadFileTransfer? trackedUpload,
-        long uploadedBase = 0, long? totalOverride = null, long? contentLength = null)
+    private UploadContent CreateUploadContent(PreparedUpload upload, bool munged, UploadFileTransfer? trackedUpload,
+        long offset = 0, int? chunkLength = null)
     {
         var throttle = GetOrCreateUploadThrottle(out var maxChunkBytes);
-        var streamContent = new UploadContent(uploadStream, contentLength ?? uploadStream.Length - uploadStream.Position,
-            munged, throttle, maxChunkBytes, CreateUploadProgress(trackedUpload, uploadedBase, totalOverride));
-        streamContent.Headers.ContentType = new MediaTypeHeaderValue(_binaryContentType);
-        return streamContent;
+        var progress = CreateUploadProgress(trackedUpload, offset, chunkLength.HasValue ? upload.Length : null);
+        var stream = upload.OpenRead(offset);
+        try
+        {
+            var content = new UploadContent(stream, chunkLength ?? stream.Length - offset, munged, throttle, maxChunkBytes, progress);
+            content.Headers.ContentType = new MediaTypeHeaderValue(_binaryContentType);
+            return content;
+        }
+        catch
+        {
+            stream.Dispose();
+            throw;
+        }
     }
 
     private async Task SendUploadContentAsync(
@@ -1131,6 +1085,7 @@ public sealed class FileUploadManager : DisposableMediatorSubscriberBase
     {
         private const int _bufferSize = 81920;
         private readonly int _readSize = throttle is null ? _bufferSize : Math.Max(1, maxChunkBytes);
+        private readonly Lock _sourceLock = new();
 
         protected override Task SerializeToStreamAsync(Stream stream, TransportContext? context)
         {
@@ -1147,7 +1102,12 @@ public sealed class FileUploadManager : DisposableMediatorSubscriberBase
                 while (uploaded < length)
                 {
                     var count = (int)Math.Min(_readSize, length - uploaded);
-                    var read = await source.ReadAsync(buffer.AsMemory(0, count), cancellationToken).ConfigureAwait(false);
+                    ValueTask<int> pendingRead;
+                    lock (_sourceLock)
+                    {
+                        pendingRead = source.ReadAsync(buffer.AsMemory(0, count), cancellationToken);
+                    }
+                    var read = await pendingRead.ConfigureAwait(false);
                     if (read == 0)
                     {
                         throw new EndOfStreamException($"Upload source ended after {uploaded} of {length} bytes.");
@@ -1184,7 +1144,10 @@ public sealed class FileUploadManager : DisposableMediatorSubscriberBase
         {
             if (disposing)
             {
-                source.Dispose();
+                lock (_sourceLock)
+                {
+                    source.Dispose();
+                }
             }
 
             base.Dispose(disposing);

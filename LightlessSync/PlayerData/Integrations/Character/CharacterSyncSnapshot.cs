@@ -1,5 +1,6 @@
 using LightlessSync.API.Data.Enum;
 using LightlessSync.PlayerData.Pairs;
+using LightlessSync.Utils;
 using System.Collections.Frozen;
 using System.Collections.Immutable;
 
@@ -66,15 +67,24 @@ internal readonly record struct CharacterFieldValue(string? Text, ImmutableArray
 /// This is in contrast to the CharacterSyncPatch, where a missing field just means "This patch doesn't change that."
 /// Partial state is therefore always a patch; a snapshot is always total state.
 /// </summary>
-internal sealed class CharacterSyncSnapshot(IEnumerable<KeyValuePair<CharacterFieldKey, CharacterFieldValue>> values)
-    : IPlayerPerformanceDataView
+internal sealed class CharacterSyncSnapshot : IPlayerPerformanceDataView
 {
-    private readonly FrozenDictionary<CharacterFieldKey, CharacterFieldValue> _values =
-        values.Where(static pair => !pair.Value.IsEmpty).ToFrozenDictionary();
+    private readonly FrozenDictionary<CharacterFieldKey, CharacterFieldValue> _values;
     private IReadOnlyList<string>? _playerTextureHashes;
 
-    public static CharacterSyncSnapshot Empty { get; } = new([]);
+    private CharacterSyncSnapshot(FrozenDictionary<CharacterFieldKey, CharacterFieldValue> values)
+    {
+        _values = values;
+    }
+
+    public static CharacterSyncSnapshot Empty { get; } = new(FrozenDictionary<CharacterFieldKey, CharacterFieldValue>.Empty);
     internal IEnumerable<KeyValuePair<CharacterFieldKey, CharacterFieldValue>> Values => _values;
+
+    internal static CharacterSyncSnapshot FromValues(IEnumerable<KeyValuePair<CharacterFieldKey, CharacterFieldValue>> values)
+    {
+        var nonEmpty = values.Where(static pair => !pair.Value.IsEmpty).ToFrozenDictionary();
+        return nonEmpty.Count == 0 ? Empty : new CharacterSyncSnapshot(nonEmpty);
+    }
 
     IReadOnlyList<string> IPlayerPerformanceDataView.PlayerTextureHashes
     {
@@ -91,7 +101,7 @@ internal sealed class CharacterSyncSnapshot(IEnumerable<KeyValuePair<CharacterFi
             foreach (NormalizedFileReplacement replacement in GetFiles(PairChangeType.ModdedPaths, ObjectKind.Player))
             {
                 if (replacement.FileSwapPath.Length == 0 && !string.IsNullOrWhiteSpace(replacement.Hash)
-                    && replacement.GamePaths.Any(static path => path.EndsWith(".tex", StringComparison.OrdinalIgnoreCase))
+                    && replacement.GamePaths.Any(AssetPathClassifier.IsTexturePath)
                     && seen.Add(replacement.Hash))
                 {
                     hashes.Add(replacement.Hash);

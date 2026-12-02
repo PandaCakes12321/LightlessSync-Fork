@@ -193,6 +193,7 @@ internal static class PluginHostFactory
         services.AddSingleton<PairAssetResolutionScheduler>();
         services.AddSingleton<PairAssetResolver>();
         services.AddSingleton<PairAssetOptimizationScheduler>();
+        services.AddSingleton<PairModAssetPreparerFactory>();
         services.AddSingleton<PairOptimizationService>();
         services.AddSingleton<PairOutboundDispatchRules>();
         services.AddSingleton<LocalCharacterDataSnapshotStore>();
@@ -232,6 +233,7 @@ internal static class PluginHostFactory
         services.AddSingleton<LocationShareService>();
         services.AddSingleton<IPartyRosterReader, PartyRosterReader>();
         services.AddSingleton<ITemporarySyncSource, PartyTemporarySyncSource>();
+        services.AddSingleton<ITemporarySyncSource, NearbyTemporarySyncSource>();
         services.AddSingleton<TemporarySyncCoordinator>();
 
         services.AddSingleton<TextureMaterialLookupService>();
@@ -293,7 +295,6 @@ internal static class PluginHostFactory
             sp.GetRequiredService<CharacterSyncAlgebra>(), sp.GetRequiredService<PairRuntimeDisposalService>(),
             sp.GetRequiredService<BlacklistService>()));
         services.AddSingleton<PairPauseService>();
-        services.AddSingleton<PairRedrawEventTracker>();
         services.AddSingleton<PairInboundFilterPolicy>();
         services.AddSingleton<PairUiService>();
         services.AddSingleton<TextureIconService>();
@@ -516,6 +517,7 @@ internal static class PluginHostFactory
         services.AddHostedService(sp => sp.GetRequiredService<DrawObjectTrackingService>());
         services.AddHostedService(sp => sp.GetRequiredService<ActorObjectService>());
         services.AddHostedService(sp => sp.GetRequiredService<ActorDrawReadinessService>());
+        services.AddHostedService<NativeActorDrawProgressService>();
         services.AddHostedService(sp => sp.GetRequiredService<LightlessMediator>());
         services.AddHostedService(sp => sp.GetRequiredService<TemporarySyncCoordinator>());
         services.AddHostedService(sp => sp.GetRequiredService<IntonerLayoutCoordinator>());

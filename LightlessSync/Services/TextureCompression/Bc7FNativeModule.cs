@@ -118,7 +118,9 @@ internal static class Bc7FNativeModule
             bindings = new Bc7FNativeBindings(encodeImage2D,
                 Marshal.GetDelegateForFunctionPointer<CreateBgraEncoderDelegate>(NativeLibrary.GetExport(libraryHandle, "LightlessBc7f_CreateBgraEncoder")),
                 Marshal.GetDelegateForFunctionPointer<EncodeBgraPrefixDelegate>(NativeLibrary.GetExport(libraryHandle, "LightlessBc7f_EncodeBgraPrefix")),
-                Marshal.GetDelegateForFunctionPointer<FreeBgraEncoderDelegate>(NativeLibrary.GetExport(libraryHandle, "LightlessBc7f_FreeBgraEncoder")));
+                Marshal.GetDelegateForFunctionPointer<FreeBgraEncoderDelegate>(NativeLibrary.GetExport(libraryHandle, "LightlessBc7f_FreeBgraEncoder")),
+                NativeLibrary.TryGetExport(libraryHandle, "LightlessBc7f_EncodeAssistedBgraPrefix", out nint assisted)
+                    ? Marshal.GetDelegateForFunctionPointer<EncodeBgraPrefixDelegate>(assisted) : null);
             _libraryHandle = libraryHandle;
             failureReason = null;
             return true;
@@ -157,17 +159,20 @@ internal static class Bc7FNativeModule
             LightlessBc7fEncodeImage2DDelegate encodeImage2D,
             CreateBgraEncoderDelegate createBgra,
             EncodeBgraPrefixDelegate encodePrefix,
-            FreeBgraEncoderDelegate freeBgra)
+            FreeBgraEncoderDelegate freeBgra,
+            EncodeBgraPrefixDelegate? encodeAssisted)
         {
             EncodeImage2D = encodeImage2D;
             CreateBgra = createBgra;
             EncodePrefix = encodePrefix;
             FreeBgra = freeBgra;
+            EncodeAssisted = encodeAssisted;
         }
 
         internal LightlessBc7fEncodeImage2DDelegate EncodeImage2D { get; }
         internal CreateBgraEncoderDelegate CreateBgra { get; }
         internal EncodeBgraPrefixDelegate EncodePrefix { get; }
+        internal EncodeBgraPrefixDelegate? EncodeAssisted { get; }
         internal FreeBgraEncoderDelegate FreeBgra { get; }
     }
 

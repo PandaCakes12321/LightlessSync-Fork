@@ -433,7 +433,8 @@ public class IdDisplayHandler
         var preferEffectiveVram = !useVisibleSortMetrics || lightlessConfig.VisiblePairSortMode != VisiblePairSortMode.VramUsage;
 
         PairDisplayRuntimeState state = _pairUiEntryFactory.GetPerformance(entry).State;
-        metrics = new UiPerformanceTextMetrics(state.GetVramBytes(preferEffectiveVram), state.Triangles?.Active ?? -1);
+        var (vram, isPartial) = state.Vram.GetVramUsage(preferEffectiveVram);
+        metrics = new UiPerformanceTextMetrics(vram, state.Triangles?.Active ?? -1, isPartial);
         return metrics.HasData;
     }
 

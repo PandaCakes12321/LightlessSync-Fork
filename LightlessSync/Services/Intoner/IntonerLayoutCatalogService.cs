@@ -30,7 +30,7 @@ namespace LightlessSync.Services.Intoner
             {
                 Session = session;
                 Scope = scope;
-                FeatureEnabled = session.Connection.ServerCapabilities.IntonerLayouts is { Supported: true, Enabled: true };
+                FeatureEnabled = session.SupportsIntonerLayouts;
                 _lifetimeCts = CancellationTokenSource.CreateLinkedTokenSource(session.Lifetime, serviceLifetime);
                 Lifetime = _lifetimeCts.Token;
             }

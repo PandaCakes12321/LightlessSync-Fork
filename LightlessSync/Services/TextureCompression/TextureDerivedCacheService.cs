@@ -60,27 +60,17 @@ public sealed class TextureDerivedCacheService
     }
 
     public bool ShouldRequestXubc7Downloads
+        => _configService.Current.PreferXubc7TextureDownloads && CanDecodeXubc7();
+
+    internal bool CanDecodeXubc7()
     {
-        get
-        {
-            if (!_configService.Current.PreferXubc7TextureDownloads)
-            {
-                return false;
-            }
+        if (_decodePipeline.IsAvailable(out var failureReason))
+            return true;
 
-            if (_decodePipeline.IsAvailable(out var failureReason))
-            {
-                return true;
-            }
-
-            if (!string.IsNullOrWhiteSpace(failureReason)
-                && Interlocked.Exchange(ref _availabilityLogged, 1) == 0)
-            {
-                _logger.LogDebug("XUBC7 derived texture support unavailable: {Reason}", failureReason);
-            }
-
-            return false;
-        }
+        if (!string.IsNullOrWhiteSpace(failureReason)
+            && Interlocked.Exchange(ref _availabilityLogged, 1) == 0)
+            _logger.LogDebug("XUBC7 derived texture support unavailable: {Reason}", failureReason);
+        return false;
     }
 
     public string GetPreferredPath(string hash, string originalPath)
@@ -147,11 +137,11 @@ public sealed class TextureDerivedCacheService
         }
     }
 
-    internal DownloadedTexture? FindReusableTexture(DownloadedTextureCandidates candidates, Xubc7TextureOutputPolicy requestedPolicy, CancellationToken token)
+    internal DownloadedTexture? FindReusableTexture(DownloadedTextureCandidates candidates, Xubc7TextureOutputPolicy requestedPolicy, CancellationToken token, bool preferXubc7 = false)
     {
         var config = _configService.Current;
         var root = config.CacheFolder;
-        if (!config.PreferXubc7TextureDownloads || string.IsNullOrWhiteSpace(root))
+        if (!(preferXubc7 || config.PreferXubc7TextureDownloads) || string.IsNullOrWhiteSpace(root))
             return null;
         return Verify(candidates.Preferred) ?? Verify(candidates.Full);
 
@@ -183,10 +173,11 @@ public sealed class TextureDerivedCacheService
 
     internal async Task<(string? Path, DownloadedTexture? WrittenFile)> PersistDownloadAsync(
         string hash, Stream encodedAscf, string profile, Xubc7TextureOutputPolicy policy, CancellationToken token,
-        IAscfStreamDecodeScheduler? scheduler, long? encodedLength)
+        IAscfStreamDecodeScheduler? scheduler, long? encodedLength, Xubc7TexturePrefix? range = null, bool preferXubc7 = false)
     {
         var root = _configService.Current.CacheFolder;
-        if (string.IsNullOrWhiteSpace(root) || !FileCacheKey.TryNormalizeHash(hash, out var normalizedHash) || !ShouldRequestXubc7Downloads)
+        if (string.IsNullOrWhiteSpace(root) || !FileCacheKey.TryNormalizeHash(hash, out var normalizedHash)
+            || !(preferXubc7 ? CanDecodeXubc7() : ShouldRequestXubc7Downloads))
             return default;
 
         var destinationPath = GetOutputPath(root, policy.GetCacheKey(normalizedHash));
@@ -216,10 +207,12 @@ public sealed class TextureDerivedCacheService
             try
             {
                 Directory.CreateDirectory(directory);
-                Xubc7TextureDecodeResult decodeResult = await _decodePipeline
-                    .TryDecodeAscfToTexFileAsync(
+                Xubc7TextureDecodeResult decodeResult = range is { } prefix
+                    ? await _decodePipeline.DecodePrefixAsync(encodedAscf, prefix, texStagingPath, profile, policy.MaxDimension, token)
+                        .ConfigureAwait(false)
+                    : await _decodePipeline.TryDecodeAscfToTexFileAsync(
                         encodedAscf, ktx2StagingPath, texStagingPath, profile, policy.MaxDimension, token, scheduler, encodedLength)
-                    .ConfigureAwait(false);
+                        .ConfigureAwait(false);
 
                 if (!decodeResult.Succeeded)
                 {
@@ -237,9 +230,8 @@ public sealed class TextureDerivedCacheService
                     return default;
                 }
 
-                await _fileCompactor
-                    .CompactWrittenFileAsync(texStagingPath, token)
-                    .ConfigureAwait(false);
+                await _fileCompactor.CompactWrittenFileAsync(texStagingPath, token).ConfigureAwait(false);
+
                 token.ThrowIfCancellationRequested();
                 if (!_fileCacheManager.CanMutateCacheFilePath(destinationPath))
                     return null;

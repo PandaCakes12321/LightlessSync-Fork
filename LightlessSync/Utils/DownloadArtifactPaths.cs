@@ -18,7 +18,7 @@ namespace LightlessSync.Utils
                     nameof(identifier));
             }
 
-            string directory = Path.Combine(EnsureDirectory(cacheFolder), GetShard(identifier));
+            string directory = Path.Combine(GetDirectoryPath(cacheFolder), GetShard(identifier));
             Directory.CreateDirectory(directory);
             return Path.Combine(directory, filename);
         }
@@ -26,12 +26,8 @@ namespace LightlessSync.Utils
         internal static string GetDirectoryPath(string cacheFolder)
             => Path.Combine(cacheFolder, DirectoryName);
 
-        internal static string EnsureDirectory(string cacheFolder)
-        {
-            string directory = GetDirectoryPath(cacheFolder);
-            Directory.CreateDirectory(directory);
-            return directory;
-        }
+        internal static void EnsureDirectory(string cacheFolder)
+            => Directory.CreateDirectory(GetDirectoryPath(cacheFolder));
 
         internal static string GetShard(string identifier)
             => HasHexShardPrefix(identifier) ? identifier[..2].ToUpperInvariant() : MiscShardName;

@@ -2,7 +2,9 @@ using LightlessSync.FileCache;
 using LightlessSync.Utils;
 using Lumina.Data.Files;
 using OtterTex;
+using System.Buffers.Binary;
 using System.Runtime.InteropServices;
+using System.Security.Cryptography;
 
 namespace LightlessSync.Services.TextureCompression;
 
@@ -168,8 +170,7 @@ internal static class TexFileHelper
 
         source.Position = layout.MipOffsets[firstMip];
         using var output = new FileStream(stagingPath, FileMode.CreateNew, FileAccess.Write, FileShare.Read);
-        using var writer = new BinaryWriter(output);
-        WriteHeader(writer, header);
+        WriteHeader(output, header);
         var buffer = System.Buffers.ArrayPool<byte>.Shared.Rent(Math.Min(payloadSize, 1024 * 1024));
         try
         {
@@ -221,9 +222,8 @@ internal static class TexFileHelper
 
         var mode = File.Exists(path) ? FileMode.Truncate : FileMode.CreateNew;
         using var stream = new FileStream(path, mode, FileAccess.Write, FileShare.Read);
-        using var writer = new BinaryWriter(stream);
-        WriteHeader(writer, header);
-        writer.Write(image.Pixels);
+        WriteHeader(stream, header);
+        stream.Write(image.Pixels);
         GC.KeepAlive(image);
     }
 
@@ -232,13 +232,11 @@ internal static class TexFileHelper
         var header = BuildBc7Header(buffer);
         var mode = File.Exists(path) ? FileMode.Truncate : FileMode.CreateNew;
         using var stream = new FileStream(path, mode, FileAccess.ReadWrite, FileShare.Read);
-        using var digest = FileGenerationIdentityReader.TryRead(stream.SafeFileHandle, out _)
-            ? null : new Blake3.Blake3Stream(stream, false);
-        using var writer = new BinaryWriter((Stream?)digest ?? stream, System.Text.Encoding.UTF8, leaveOpen: true);
-        WriteHeader(writer, header);
-        writer.Write(buffer.Pixels);
+        var algorithm = FileGenerationIdentityReader.TryRead(stream.SafeFileHandle, out _)
+            ? (Crypto.HashAlgo?)null : Crypto.HashAlgo.Blake3;
+        var digest = WriteBc7(stream, header, buffer.Pixels, algorithm);
         GC.KeepAlive(buffer);
-        return digest?.ComputeHash().ToString();
+        return digest;
     }
 
     public static void WarmRuntimeBackends()
@@ -381,7 +379,7 @@ internal static class TexFileHelper
     }
 
     [System.Diagnostics.CodeAnalysis.SuppressMessage("Code Smell", "S6640", Justification = "TEX stores mip offsets in a fixed native header array.")]
-    internal static unsafe void SaveBc7(Stream stream, in TexMeta meta, ReadOnlySpan<byte> pixels)
+    internal static unsafe string? SaveBc7(Stream stream, in TexMeta meta, ReadOnlySpan<byte> pixels, Crypto.HashAlgo? algorithm)
     {
         if (!CanLoadTopMipPartially(meta) || meta.MipLevels > MaxSupportedMipLevels
             || meta.Width > ushort.MaxValue || meta.Height > ushort.MaxValue
@@ -400,9 +398,41 @@ internal static class TexFileHelper
         if (size != pixels.Length)
             throw new InvalidDataException("BC7 payload does not match its mip layout.");
         SetLodOffsets(ref header);
-        using var writer = new BinaryWriter(stream, System.Text.Encoding.UTF8, leaveOpen: true);
-        WriteHeader(writer, header);
-        writer.Write(pixels);
+        return WriteBc7(stream, header, pixels, algorithm);
+    }
+
+    private static string? WriteBc7(Stream stream, in TexFile.TexHeader header, ReadOnlySpan<byte> pixels,
+        Crypto.HashAlgo? algorithm)
+    {
+        if (!algorithm.HasValue)
+        {
+            WriteHeader(stream, header);
+            stream.Write(pixels);
+            return null;
+        }
+
+        Span<byte> headerBytes = stackalloc byte[HeaderSize];
+        WriteHeader(headerBytes, header);
+        using var blake3 = algorithm == Crypto.HashAlgo.Blake3 ? Crypto.CreateBlake3Hasher() : null;
+        using var sha1 = blake3 is null ? IncrementalHash.CreateHash(HashAlgorithmName.SHA1) : null;
+        Write(headerBytes);
+        const int writeSize = 256 * 1024;
+        while (!pixels.IsEmpty)
+        {
+            var part = pixels[..Math.Min(pixels.Length, writeSize)];
+            Write(part);
+            pixels = pixels[part.Length..];
+        }
+        return blake3 is not null ? blake3.Finalize().ToString() : Convert.ToHexString(sha1!.GetHashAndReset());
+
+        void Write(ReadOnlySpan<byte> bytes)
+        {
+            stream.Write(bytes);
+            if (blake3 is not null)
+                blake3.Update(bytes);
+            else
+                sha1!.AppendData(bytes);
+        }
     }
 
     private static bool TryReadHeaderMetadata(Stream stream, out TexFile.TexHeader header, out TexMeta meta)
@@ -662,22 +692,26 @@ internal static class TexFileHelper
         header.LodOffset[2] = (byte)Math.Min(header.MipCount - 1, 2);
     }
 
-    private static unsafe void WriteHeader(BinaryWriter writer, in TexFile.TexHeader header)
+    private static void WriteHeader(Stream stream, in TexFile.TexHeader header)
     {
-        writer.Write((uint)header.Type);
-        writer.Write((uint)header.Format);
-        writer.Write(header.Width);
-        writer.Write(header.Height);
-        writer.Write(header.Depth);
-        writer.Write((byte)(header.MipCount | (header.MipUnknownFlag ? 0x80 : 0)));
-        writer.Write(header.ArraySize);
-        writer.Write(header.LodOffset[0]);
-        writer.Write(header.LodOffset[1]);
-        writer.Write(header.LodOffset[2]);
+        Span<byte> bytes = stackalloc byte[HeaderSize];
+        WriteHeader(bytes, header);
+        stream.Write(bytes);
+    }
+
+    private static unsafe void WriteHeader(Span<byte> bytes, in TexFile.TexHeader header)
+    {
+        BinaryPrimitives.WriteUInt32LittleEndian(bytes, (uint)header.Type);
+        BinaryPrimitives.WriteUInt32LittleEndian(bytes[4..], (uint)header.Format);
+        BinaryPrimitives.WriteUInt16LittleEndian(bytes[8..], header.Width);
+        BinaryPrimitives.WriteUInt16LittleEndian(bytes[10..], header.Height);
+        BinaryPrimitives.WriteUInt16LittleEndian(bytes[12..], header.Depth);
+        bytes[14] = (byte)(header.MipCount | (header.MipUnknownFlag ? 0x80 : 0));
+        bytes[15] = header.ArraySize;
+        for (var i = 0; i < 3; i++)
+            BinaryPrimitives.WriteUInt32LittleEndian(bytes[(16 + i * sizeof(uint))..], header.LodOffset[i]);
         for (var i = 0; i < MaxSupportedMipLevels; i++)
-        {
-            writer.Write(header.OffsetToSurface[i]);
-        }
+            BinaryPrimitives.WriteUInt32LittleEndian(bytes[(28 + i * sizeof(uint))..], header.OffsetToSurface[i]);
     }
 
     private static TexDimension ToDimension(this TexFile.Attribute attribute)

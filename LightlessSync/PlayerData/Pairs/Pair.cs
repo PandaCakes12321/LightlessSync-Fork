@@ -5,11 +5,11 @@ using LightlessSync.API.Data.Extensions;
 using LightlessSync.API.Dto.User;
 using LightlessSync.PlayerData.Factories;
 using LightlessSync.PlayerData.Integrations;
+using LightlessSync.Services;
 using LightlessSync.Services.Mediator;
 using LightlessSync.Services.ServerConfiguration;
 using LightlessSync.UI;
 using Microsoft.Extensions.Logging;
-using System.Collections.Concurrent;
 
 namespace LightlessSync.PlayerData.Pairs;
 
@@ -24,14 +24,13 @@ public class Pair : IPairRuntimeOwner
     private readonly ServerConfigurationManager _serverConfigurationManager;
     private readonly string _pairUid;
     private readonly Lock _receivedStateLock = new();
-    private readonly ConcurrentDictionary<string, byte> _forceOriginalTextureHashes = new(StringComparer.OrdinalIgnoreCase);
-    private readonly ConcurrentDictionary<string, byte> _forceOriginalModelHashes = new(StringComparer.OrdinalIgnoreCase);
+    private readonly Lock _originalAssetOverridesLock = new();
     private readonly CharacterSyncAlgebra _characterSyncAlgebra;
     private readonly InboundDesiredStateReducer _inboundDesiredStateReducer;
     private readonly PairRelationshipState _relationships;
     private InboundDesiredState _inboundDesiredState;
     private long _lastDataReceivedTicks;
-    private long _originalAssetOverrideVersion;
+    private PairOriginalAssetOverrides _originalAssetOverrides = PairOriginalAssetOverrides.Empty;
     private UserFullPairDto _userPair;
 
     private const int _lightlessPrefixColor = 708;
@@ -79,17 +78,21 @@ public class Pair : IPairRuntimeOwner
         _runtime.GetCachedPlayerValue(static handler => handler.PlayerName ?? string.Empty, string.Empty);
     public nint PlayerCharacter => _runtime.GetCachedPlayerValue(static handler => handler.PlayerCharacter, nint.Zero);
 
-    public long LastAppliedDataBytes =>
-        _runtime.GetCachedPlayerValue(static handler => handler.LastAppliedDataBytes, -1L);
+    public long LastAppliedDataBytes => ReadCompletedFileSize(GetLastAppliedDataBytesAsync());
+
+    internal ValueTask<long> GetLastAppliedDataBytesAsync()
+        => _runtime.GetCachedPlayerValue(static handler => handler.GetLastAppliedDataBytesAsync(), ValueTask.FromResult(-1L));
+
+    private static long ReadCompletedFileSize(ValueTask<long> measurement)
+        => measurement.IsCompletedSuccessfully ? measurement.Result : -1;
 
     public PairTriangleMetrics? Triangles =>
         _runtime.GetCachedPlayerValue(static handler => handler.Triangles, null);
 
-    public long LastAppliedApproximateVRAMBytes =>
-        _runtime.GetCachedPlayerValue(static handler => handler.LastAppliedApproximateVRAMBytes, -1L);
-
-    public long LastAppliedApproximateEffectiveVRAMBytes =>
-        _runtime.GetCachedPlayerValue(static handler => handler.LastAppliedApproximateEffectiveVRAMBytes, -1L);
+    public long LastAppliedApproximateVRAMBytes => LastAppliedVram.ApproximateVramBytes;
+    public long LastAppliedApproximateEffectiveVRAMBytes => LastAppliedVram.ApproximateEffectiveVramBytes;
+    internal PlayerPerformanceMeasurement LastAppliedVram =>
+        _runtime.GetCachedPlayerValue(static handler => handler.LastAppliedVram, PlayerPerformanceMeasurement.Unavailable);
 
     public IReadOnlyDictionary<string, string>? LastAppliedModPaths =>
         _runtime.GetCachedPlayerValue(static handler => handler.LastAppliedModPaths, null);
@@ -130,52 +133,37 @@ public class Pair : IPairRuntimeOwner
     string IPairRuntimeOwner.RuntimeUid => _pairUid;
     bool IPairRuntimeOwner.IsEffectivelyPaused => IsEffectivelyPaused;
 
-    public long OriginalAssetOverrideVersion => Interlocked.Read(ref _originalAssetOverrideVersion);
+    internal PairOriginalAssetOverrides OriginalAssetOverrides => Volatile.Read(ref _originalAssetOverrides);
+
+    public long OriginalAssetOverrideVersion => OriginalAssetOverrides.Version;
 
     public bool ShouldUseOriginalTexture(string hash)
     {
-        return !string.IsNullOrWhiteSpace(hash) && _forceOriginalTextureHashes.ContainsKey(hash);
+        return !string.IsNullOrWhiteSpace(hash) && OriginalAssetOverrides.Textures.Contains(hash);
     }
 
     public bool ShouldUseOriginalModel(string hash)
     {
-        return !string.IsNullOrWhiteSpace(hash) && _forceOriginalModelHashes.ContainsKey(hash);
+        return !string.IsNullOrWhiteSpace(hash) && OriginalAssetOverrides.Models.Contains(hash);
     }
 
     public void SetUseOriginalTextureOverrides(IEnumerable<string> hashes, bool useOriginal)
     {
-        SetUseOriginalOverrides(_forceOriginalTextureHashes, hashes, useOriginal, ref _originalAssetOverrideVersion);
+        SetOriginalAssetOverrides(hashes, [], useOriginal);
     }
 
     public void SetUseOriginalModelOverrides(IEnumerable<string> hashes, bool useOriginal)
     {
-        SetUseOriginalOverrides(_forceOriginalModelHashes, hashes, useOriginal, ref _originalAssetOverrideVersion);
+        SetOriginalAssetOverrides([], hashes, useOriginal);
     }
 
-    private static void SetUseOriginalOverrides(ConcurrentDictionary<string, byte> store, IEnumerable<string> hashes,
-        bool useOriginal, ref long overrideVersion)
+    internal void SetOriginalAssetOverrides(IEnumerable<string> textures, IEnumerable<string> models, bool useOriginal)
     {
-        var changed = false;
-        foreach (var hash in hashes)
+        lock (_originalAssetOverridesLock)
         {
-            if (string.IsNullOrWhiteSpace(hash))
-            {
-                continue;
-            }
-
-            if (useOriginal)
-            {
-                changed |= store.TryAdd(hash, 1);
-            }
-            else
-            {
-                changed |= store.TryRemove(hash, out _);
-            }
-        }
-
-        if (changed)
-        {
-            Interlocked.Increment(ref overrideVersion);
+            var updated = _originalAssetOverrides.Update(textures, models, useOriginal);
+            if (!ReferenceEquals(updated, _originalAssetOverrides))
+                Volatile.Write(ref _originalAssetOverrides, updated);
         }
     }
 
@@ -432,9 +420,9 @@ public class Pair : IPairRuntimeOwner
             return new PairDisplayRuntimeState(
                 handler.IsVisible,
                 handler.PlayerName ?? string.Empty,
-                includePerformanceMetrics ? handler.LastAppliedDataBytes : -1L,
-                includePerformanceMetrics ? handler.LastAppliedApproximateVRAMBytes : -1L,
-                includePerformanceMetrics ? handler.LastAppliedApproximateEffectiveVRAMBytes : -1L, soundActivity,
+                includePerformanceMetrics ? ReadCompletedFileSize(handler.GetLastAppliedDataBytesAsync()) : -1L,
+                includePerformanceMetrics ? handler.LastAppliedVram : PlayerPerformanceMeasurement.Unavailable,
+                soundActivity,
                 includePerformanceMetrics ? handler.Triangles : null);
         }
     }
@@ -608,15 +596,9 @@ internal readonly record struct PairDisplayRuntimeState(
     bool IsVisible,
     string PlayerName,
     long LastAppliedDataBytes,
-    long LastAppliedApproximateVramBytes,
-    long LastAppliedApproximateEffectiveVramBytes,
+    PlayerPerformanceMeasurement Vram,
     PairSoundActivityInfo? RecentSoundActivity,
     PairTriangleMetrics? Triangles)
 {
-    public static PairDisplayRuntimeState Empty { get; } = new(false, string.Empty, -1L, -1L, -1L, null, null);
-
-    public long GetVramBytes(bool preferEffective)
-        => preferEffective && LastAppliedApproximateEffectiveVramBytes >= 0
-            ? LastAppliedApproximateEffectiveVramBytes
-            : LastAppliedApproximateVramBytes;
+    public static PairDisplayRuntimeState Empty { get; } = new(false, string.Empty, -1L, PlayerPerformanceMeasurement.Unavailable, null, null);
 }

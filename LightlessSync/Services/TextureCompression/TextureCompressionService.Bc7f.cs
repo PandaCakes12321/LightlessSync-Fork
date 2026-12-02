@@ -85,10 +85,14 @@ public sealed partial class TextureCompressionService
     private sealed class Bc7FEncoder
     {
         private readonly ILogger _logger;
+        private readonly Bc7FEncodeScheduler _scheduler;
         private int _availabilityLogged;
 
-        public Bc7FEncoder(ILogger logger)
-            => _logger = logger;
+        public Bc7FEncoder(ILogger logger, Bc7FEncodeScheduler scheduler)
+        {
+            _logger = logger;
+            _scheduler = scheduler;
+        }
 
         public bool IsAvailable
         {
@@ -137,7 +141,7 @@ public sealed partial class TextureCompressionService
 
                     var sourceImage = input.GetImage(mip, 0, 0);
                     var destinationImage = output.GetImage(mip, 0, 0);
-                    if (!EncodeMip(nativeBindings, sourceLayout, sourceImage, destinationImage))
+                    if (!EncodeMip(nativeBindings, sourceLayout, sourceImage, destinationImage, mip == 0, token))
                     {
                         output.Dispose();
                         return null;
@@ -187,7 +191,7 @@ public sealed partial class TextureCompressionService
                     var sourceImage = (generatedMip ?? input).GetImage(0, 0, 0);
                     var destinationImage = output.GetImage(mip, 0, 0);
                     var startedAt = TextureProcessingTelemetry.BeginStage();
-                    var encoded = EncodeMip(nativeBindings, sourceLayout, sourceImage, destinationImage);
+                    var encoded = EncodeMip(nativeBindings, sourceLayout, sourceImage, destinationImage, mip == 0, token);
                     compressionTicks += TextureProcessingTelemetry.GetElapsedTicks(startedAt);
                     if (!encoded)
                     {
@@ -229,19 +233,15 @@ public sealed partial class TextureCompressionService
                 && meta.ArraySize == 1
                 && meta.Depth <= 1;
 
-        private static bool EncodeMip(
+        private bool EncodeMip(
             Bc7FNativeModule.Bc7FNativeBindings nativeBindings,
             Bc7fSourceLayout sourceLayout,
             Image source,
-            Image destination)
-            => nativeBindings.EncodeImage2D(
-                (uint)source.Width,
-                (uint)source.Height,
-                source.Pixels,
-                (uint)source.RowPitch,
-                (int)sourceLayout,
-                destination.Pixels,
-                (uint)destination.RowPitch,
-                (uint)destination.SlicePitch) != 0;
+            Image destination,
+            bool firstMip,
+            CancellationToken token)
+            => _scheduler.Encode(nativeBindings, new Bc7FEncodeScheduler.Mip(
+                (uint)source.Width, (uint)source.Height, source.Pixels, (uint)source.RowPitch, (int)sourceLayout,
+                destination.Pixels, (uint)destination.RowPitch, (uint)destination.SlicePitch), firstMip, token);
     }
 }

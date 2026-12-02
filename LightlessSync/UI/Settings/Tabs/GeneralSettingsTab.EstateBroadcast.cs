@@ -11,7 +11,6 @@ namespace LightlessSync.UI.Settings.Tabs;
 
 public sealed partial class GeneralSettingsTab
 {
-    private (string ServiceUri, string Uid)? _estateSyncshellOptionsScope;
     private (string ServiceUri, string Uid, EstateAddress Address)? _estateDraftScope;
     private string? _estateDraftGid;
     private bool _estateDraftIncludeYard = true;
@@ -19,8 +18,6 @@ public sealed partial class GeneralSettingsTab
 
     private void DrawEstateBroadcastSettings()
     {
-        EnsureEstateSyncshellOptionsLoaded();
-
         var snapshot = _ctx.EstateBroadcastCoordinator.GetUiSnapshot();
 
         SubcategoryChip.Draw("Automatic Estate Broadcasting", UIColors.Get("LightlessPurple"));
@@ -31,22 +28,6 @@ public sealed partial class GeneralSettingsTab
             snapshot.StatusText);
         DrawRegisterCurrentEstateCard(snapshot.CurrentLocation, snapshot.Registrations);
         DrawRegisteredEstatesCard(snapshot.Registrations);
-    }
-
-    private void EnsureEstateSyncshellOptionsLoaded()
-    {
-        var scope = (
-            ServiceUri: _ctx.ServerConfigurationManager.CurrentApiUrl,
-            Uid: _ctx.ApiController.UID ?? string.Empty);
-        if (_estateSyncshellOptionsScope is { } loaded
-            && EstateBroadcastRegistration.ServiceUrisEqual(loaded.ServiceUri, scope.ServiceUri)
-            && string.Equals(loaded.Uid, scope.Uid, StringComparison.Ordinal))
-        {
-            return;
-        }
-
-        _estateSyncshellOptionsScope = scope;
-        _ctx.LightFinderSyncshellService.Open();
     }
 
     private void DrawEstateAutomationCard(

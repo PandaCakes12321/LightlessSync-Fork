@@ -1,6 +1,7 @@
 using LightlessSync.FileCache;
 using LightlessSync.Interop.Ipc.Framework;
 using LightlessSync.Interop.Ipc.Penumbra;
+using LightlessSync.Utils;
 using System.Collections.Immutable;
 
 namespace LightlessSync.PlayerData.Integrations;
@@ -14,13 +15,76 @@ internal sealed class PenumbraModState(
         ImmutableDictionary<string, string>.Empty.WithComparers(StringComparer.Ordinal));
 
     private CacheLeaseRegistry.CacheLease? _cacheLease = cacheLease;
+    private Lazy<Task<long>>? _fileSize;
+    private int _disposed;
 
     public ImmutableDictionary<string, string> Paths { get; } = paths;
 
     public ImmutableDictionary<string, string?> ModelHashes { get; init; } =
         ImmutableDictionary<string, string?>.Empty.WithComparers(StringComparer.OrdinalIgnoreCase);
 
-    public void Dispose() => Interlocked.Exchange(ref _cacheLease, null)?.Dispose();
+    public ValueTask<long> GetFileBytesAsync()
+    {
+        if (Paths.IsEmpty || Volatile.Read(ref _disposed) != 0)
+            return ValueTask.FromResult(-1L);
+
+        var fileSize = Volatile.Read(ref _fileSize) ?? LazyInitializer.EnsureInitialized(ref _fileSize,
+            () => new Lazy<Task<long>>(() => Task.Run(MeasureFileBytes)));
+        return new ValueTask<long>(fileSize.Value);
+    }
+
+    public bool Matches(IReadOnlyDictionary<string, string> paths, ImmutableDictionary<string, string?>? modelHashes)
+        => MappingsMatch(Paths, paths, StringComparer.Ordinal)
+            && (modelHashes is null || MappingsMatch(ModelHashes, modelHashes, StringComparer.OrdinalIgnoreCase));
+
+    public void Dispose()
+    {
+        Volatile.Write(ref _disposed, 1);
+        Interlocked.Exchange(ref _cacheLease, null)?.Dispose();
+    }
+
+    private static bool MappingsMatch<T>(IReadOnlyDictionary<string, T> current,
+        IReadOnlyDictionary<string, T> desired, IEqualityComparer<T> comparer)
+    {
+        if (ReferenceEquals(current, desired))
+            return true;
+        if (current.Count != desired.Count)
+            return false;
+
+        foreach (var (key, value) in desired)
+        {
+            if (!current.TryGetValue(key, out var existing) || !comparer.Equals(existing, value))
+                return false;
+        }
+
+        return true;
+    }
+
+    private long MeasureFileBytes()
+    {
+        long total = -1;
+        var seen = new HashSet<string>(CachePathUtils.LocalPathComparer);
+        foreach (var path in Paths.Values)
+        {
+            if (Volatile.Read(ref _disposed) != 0)
+                return -1;
+            if (!Path.IsPathFullyQualified(path) || !seen.Add(path))
+                continue;
+
+            try
+            {
+                var file = new FileInfo(path);
+                if (file.Exists)
+                    total = Math.Max(0, total) + file.Length;
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException)
+            {
+                // An unavailable file has no size to report.
+            }
+        }
+
+        return Volatile.Read(ref _disposed) == 0 ? total : -1;
+    }
 }
 
 /// <summary>Recorded state of the Penumbra collection used by one pair handler.</summary>
@@ -29,11 +93,10 @@ internal sealed record PairPenumbraSessionSnapshot(
     PairTarget? Assignment,
     PenumbraModState ModState,
     string Manipulation,
-    long DiagnosticBytes,
     Guid? CleanupId)
 {
     public static PairPenumbraSessionSnapshot Empty(PenumbraTemporaryCollectionHandle handle)
-        => new(handle, null, PenumbraModState.Empty, string.Empty, -1, null);
+        => new(handle, null, PenumbraModState.Empty, string.Empty, null);
 
     public Guid CollectionId => Handle.CollectionId;
 
@@ -45,30 +108,26 @@ internal sealed record PairPenumbraSessionSnapshot(
 
     public void DisposeSources(PairPenumbraSessionSnapshot? retainedBy = null)
     {
-        if (retainedBy is null || !retainedBy.OwnsSource(ModState))
-        {
+        if (retainedBy?.OwnsSource(ModState) != true)
             ModState.Dispose();
-        }
+        DisposeRetainedSources(retainedBy);
+    }
+
+    public void DisposeRetainedSources(PairPenumbraSessionSnapshot? retainedBy = null)
+    {
         foreach (PenumbraModState source in RetainedSources)
         {
-            if (retainedBy is null || !retainedBy.OwnsSource(source))
-            {
+            if (!ReferenceEquals(ModState, source) && retainedBy?.OwnsSource(source) != true)
                 source.Dispose();
-            }
         }
     }
 
     private bool OwnsSource(PenumbraModState source)
         => ReferenceEquals(ModState, source) || RetainedSources.Contains(source);
 
-    public bool Matches(IReadOnlyDictionary<string, string> paths, string manipulation)
-    {
-        return string.Equals(Manipulation, manipulation, StringComparison.Ordinal) &&
-               ModPaths.Count == paths.Count &&
-               paths.All(entry =>
-                   ModPaths.TryGetValue(entry.Key, out var value) &&
-                   string.Equals(value, entry.Value, StringComparison.Ordinal));
-    }
+    public bool Matches(IReadOnlyDictionary<string, string> paths, string manipulation,
+        ImmutableDictionary<string, string?>? modelHashes = null)
+        => string.Equals(Manipulation, manipulation, StringComparison.Ordinal) && ModState.Matches(paths, modelHashes);
 
     public bool IsAssignedTo(PairTarget target)
     {
@@ -139,9 +198,7 @@ internal sealed class PairPenumbraSession : IDisposable
                     return;
                 }
 
-                _current = null;
-                existing.DisposeSources();
-                invalidated = existing.CollectionId;
+                invalidated = ReleaseCollection(existing);
             }
         });
         invalidatedCollection = invalidated;
@@ -149,21 +206,14 @@ internal sealed class PairPenumbraSession : IDisposable
     }
 
     public bool TryAcknowledgeState(PairPenumbraSessionSnapshot expectedCollection,
-        IReadOnlyDictionary<string, string> paths, string manipulation, long diagnosticBytes,
+        IReadOnlyDictionary<string, string> paths, string manipulation,
         PairTarget? assignment = null)
-    {
-        return TryAcknowledgeState(expectedCollection, paths.ToImmutableDictionary(StringComparer.Ordinal), manipulation,
-            diagnosticBytes, assignment);
-    }
-
-    public bool TryAcknowledgeState(PairPenumbraSessionSnapshot expectedCollection,
-        ImmutableDictionary<string, string> paths, string manipulation, long diagnosticBytes,
-        PairTarget? assignment = null)
-        => TryAcknowledgeState(expectedCollection, new PenumbraModState(paths), manipulation, diagnosticBytes, assignment);
+        => TryAcknowledgeState(expectedCollection, new PenumbraModState(paths.ToImmutableDictionary(StringComparer.Ordinal)),
+            manipulation, assignment);
 
     /// <summary>Takes ownership of the modState on success.</summary>
     public bool TryAcknowledgeState(PairPenumbraSessionSnapshot expectedCollection,
-        PenumbraModState modState, string manipulation, long diagnosticBytes, PairTarget? assignment = null)
+        PenumbraModState modState, string manipulation, PairTarget? assignment = null)
     {
         return TryUpdate(expectedCollection,
             current => current with
@@ -171,7 +221,6 @@ internal sealed class PairPenumbraSession : IDisposable
                 Assignment = assignment ?? current.Assignment,
                 ModState = modState,
                 Manipulation = manipulation,
-                DiagnosticBytes = diagnosticBytes,
                 CleanupId = null,
                 RetainedSources = ReferenceEquals(current.ModState, modState)
                     ? current.RetainedSources
@@ -197,7 +246,6 @@ internal sealed class PairPenumbraSession : IDisposable
             {
                 ModState = PenumbraModState.Empty,
                 Manipulation = string.Empty,
-                DiagnosticBytes = -1,
                 CleanupId = cleanupId,
                 RetainedSources = RetainCurrentSource(expected)
             };
@@ -206,42 +254,25 @@ internal sealed class PairPenumbraSession : IDisposable
     }
 
     public bool TryCompleteQuiescence(PairPenumbraSessionSnapshot expected, Guid cleanupId)
-    {
-        lock (_gate)
-        {
-            if (!ReferenceEquals(_current, expected) || expected.CleanupId != cleanupId)
-            {
-                return false;
-            }
-
-            ReleaseRetainedSources(expected);
-            return true;
-        }
-    }
+        => expected.CleanupId == cleanupId && TryReleaseRetainedSources(expected);
 
     public bool TryCompleteApplyRedraw(PairPenumbraSessionSnapshot expected, PairTarget target)
+        => !expected.IsQuiesced && expected.IsAssignedTo(target) && TryReleaseRetainedSources(expected);
+
+    private bool TryReleaseRetainedSources(PairPenumbraSessionSnapshot expected)
     {
         lock (_gate)
         {
-            if (!ReferenceEquals(_current, expected) || expected.IsQuiesced || !expected.IsAssignedTo(target))
-            {
+            if (!ReferenceEquals(_current, expected))
                 return false;
-            }
 
-            ReleaseRetainedSources(expected);
+            if (!expected.RetainedSources.IsEmpty)
+            {
+                _current = expected with { RetainedSources = [] };
+                expected.DisposeRetainedSources();
+            }
             return true;
         }
-    }
-
-    private void ReleaseRetainedSources(PairPenumbraSessionSnapshot expected)
-    {
-        if (expected.RetainedSources.IsEmpty)
-        {
-            return;
-        }
-
-        _current = expected with { RetainedSources = [] };
-        expected.DisposeSources(_current);
     }
 
     private static ImmutableArray<PenumbraModState> RetainCurrentSource(PairPenumbraSessionSnapshot snapshot)
@@ -273,9 +304,7 @@ internal sealed class PairPenumbraSession : IDisposable
                 return null;
             }
 
-            _current = null;
-            expected.DisposeSources();
-            return expected.CollectionId;
+            return ReleaseCollection(expected);
         }
     }
 
@@ -288,9 +317,7 @@ internal sealed class PairPenumbraSession : IDisposable
                 return null;
             }
 
-            _current = null;
-            current.DisposeSources();
-            return current.CollectionId;
+            return ReleaseCollection(current);
         }
     }
 
@@ -303,9 +330,7 @@ internal sealed class PairPenumbraSession : IDisposable
                 return null;
             }
 
-            _current = null;
-            current.DisposeSources();
-            return current.CollectionId;
+            return ReleaseCollection(current);
         }
     }
 
@@ -334,6 +359,13 @@ internal sealed class PairPenumbraSession : IDisposable
         CloseAndTakeCollectionForCleanup()?.DisposeSources();
     }
 
+    private Guid ReleaseCollection(PairPenumbraSessionSnapshot current)
+    {
+        _current = null;
+        current.DisposeSources();
+        return current.CollectionId;
+    }
+
     private bool TryUpdate(PairPenumbraSessionSnapshot expected,
         Func<PairPenumbraSessionSnapshot, PairPenumbraSessionSnapshot> update)
     {
@@ -346,7 +378,6 @@ internal sealed class PairPenumbraSession : IDisposable
                     return;
 
                 _current = update(current);
-                current.DisposeSources(_current);
                 updated = true;
             }
         });

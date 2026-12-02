@@ -34,8 +34,8 @@ internal sealed class DownloadSourceHistory : IDisposable
             return default;
         if (alternate is not null)
         {
-            _cache.Set((service, alternate), hash, Entry);
-            _cache.Set((service, hash), alternate, Entry);
+            RememberAlias(service, alternate, hash);
+            RememberAlias(service, hash, alternate);
         }
         var expectedSource = alternate ?? _cache.Get<string>((service, hash));
         if (alternate is null && expectedSource is not null && ConflictsWithRoute(service, expectedSource, hash))
@@ -62,6 +62,13 @@ internal sealed class DownloadSourceHistory : IDisposable
         }
     }
 
+    private void RememberAlias(string service, string lookupHash, string mappedHash)
+    {
+        object key = (service, lookupHash);
+        if (!string.Equals(_cache.Get<string>(key), mappedHash, StringComparison.Ordinal))
+            _cache.Set(key, mappedHash, Entry);
+    }
+
     private bool ConflictsWithRoute(string service, string hash, string alternate)
         => _cache.Get<string>((service, hash)) is { } known && !string.Equals(known, alternate, StringComparison.Ordinal);
 
@@ -72,9 +79,10 @@ internal sealed class DownloadSourceHistory : IDisposable
         alternate = null;
         if (!FileCacheKey.TryNormalizeHash(transfer.Hash, out hash) || !transfer.CanBeTransferred)
             return false;
-        foreach (var route in transfer.QueueRouteHashes)
+        var routes = transfer.QueueRouteHashes;
+        for (var index = 0; index < routes.Count; ++index)
         {
-            if (!FileCacheKey.TryNormalizeHash(route, out var other))
+            if (!FileCacheKey.TryNormalizeHash(routes[index], out var other))
                 return false;
             if (string.Equals(other, hash, StringComparison.Ordinal) || string.Equals(other, alternate, StringComparison.Ordinal))
                 continue;

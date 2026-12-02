@@ -9,6 +9,7 @@ using LightlessSync.Utils;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
 using System.Collections.Concurrent;
+using System.Diagnostics.CodeAnalysis;
 using System.Runtime.InteropServices;
 using BattleNpcSubKind = FFXIVClientStructs.FFXIV.Client.Game.Object.BattleNpcSubKind;
 using DalamudObjectKind = Dalamud.Game.ClientState.Objects.Enums.ObjectKind;
@@ -54,6 +55,7 @@ public sealed partial class ActorObjectService : IHostedService, IDisposable, IM
         ushort ObjectIndex,
         NativeObjectDrawCondition DrawCondition)
     {
+        public nint DrawObjectAddress { get; init; }
         public bool IsReady => Address != nint.Zero && DrawCondition == NativeObjectDrawCondition.None;
     }
 
@@ -71,6 +73,7 @@ public sealed partial class ActorObjectService : IHostedService, IDisposable, IM
     private readonly Lock _trackingWorkLock = new();
     private long _trackingGeneration;
     private bool _trackingStopped;
+    private bool _zoneTransitionActive;
     private readonly ConcurrentDictionary<nint, byte> _renderedPlayers = new();
     private readonly ConcurrentDictionary<nint, byte> _renderedCompanions = new();
 
@@ -130,6 +133,7 @@ public sealed partial class ActorObjectService : IHostedService, IDisposable, IM
 
     public bool HooksActive => _hooksActive;
     public bool DrawHooksActive => _drawObjectTracking.HooksActive;
+    internal bool IsZoneTransitionActive => _zoneTransitionActive;
     public IReadOnlyList<nint> RenderedPlayerAddresses => Snapshot.OwnedObjects.RenderedPlayers;
     public IReadOnlyList<nint> RenderedCompanionAddresses => Snapshot.OwnedObjects.RenderedCompanions;
     public IReadOnlyList<nint> OwnedObjectAddresses => Snapshot.OwnedObjects.OwnedAddresses;
@@ -307,12 +311,7 @@ public sealed partial class ActorObjectService : IHostedService, IDisposable, IM
     public bool TryGetOwnedActor(uint ownerEntityId, LightlessObjectKind? kindFilter, out ActorDescriptor descriptor)
     {
         descriptor = default;
-        if (!ActorEntityIdUtils.IsValid(ownerEntityId))
-            return false;
-
-        if (!Snapshot.ByOwnerEntityId.TryGetValue(ownerEntityId, out var candidates))
-            return false;
-
+        var candidates = GetOwnedActorCandidates(ownerEntityId);
         for (var i = 0; i < candidates.Count; i++)
         {
             var candidate = candidates[i];
@@ -328,6 +327,10 @@ public sealed partial class ActorObjectService : IHostedService, IDisposable, IM
 
         return false;
     }
+
+    internal IReadOnlyList<ActorDescriptor> GetOwnedActorCandidates(uint ownerEntityId)
+        => ActorEntityIdUtils.IsValid(ownerEntityId) && Snapshot.ByOwnerEntityId.TryGetValue(ownerEntityId, out var candidates)
+            ? candidates : [];
 
     public bool TryGetTrackedPlayerByOwnerEntityId(uint ownerEntityId, out ActorDescriptor descriptor)
     {
@@ -377,45 +380,24 @@ public sealed partial class ActorObjectService : IHostedService, IDisposable, IM
 
     public bool TryGetOwnedObject(LightlessObjectKind kind, out nint address)
     {
-        var ownedSlots = Volatile.Read(ref _ownedSlotState);
-        address = kind switch
-        {
-            LightlessObjectKind.Player => ownedSlots.Player.Address,
-            LightlessObjectKind.Pet => ownedSlots.Pet.Address,
-            LightlessObjectKind.MinionOrMount => ownedSlots.MinionOrMount.Address,
-            LightlessObjectKind.Companion => ownedSlots.Companion.Address,
-            LightlessObjectKind.FashionAccessory => ownedSlots.FashionAccessory.Address,
-            _ => nint.Zero,
-        };
-
+        address = Volatile.Read(ref _ownedSlotState).Get(kind).Address;
         return address != nint.Zero;
     }
 
     public bool TryGetOwnedObject(uint ownerEntityId, LightlessObjectKind kind, out nint address, out ushort objectIndex)
     {
-        address = nint.Zero;
-        objectIndex = 0;
-        if (!ActorEntityIdUtils.IsValid(ownerEntityId))
-            return false;
-
-        var ownedSlotsByOwner = Volatile.Read(ref _ownedSlotsByOwner);
-        if (!ownedSlotsByOwner.TryGetValue(ownerEntityId, out var ownedSlots))
-            return false;
-
-        var ownedSlot = kind switch
-        {
-            LightlessObjectKind.Player => ownedSlots.Player,
-            LightlessObjectKind.Pet => ownedSlots.Pet,
-            LightlessObjectKind.MinionOrMount => ownedSlots.MinionOrMount,
-            LightlessObjectKind.Companion => ownedSlots.Companion,
-            LightlessObjectKind.FashionAccessory => ownedSlots.FashionAccessory,
-            _ => OwnedSlotEntry.Empty,
-        };
-
-        address = ownedSlot.Address;
-        objectIndex = address != nint.Zero ? ownedSlot.ObjectIndex : (ushort)0;
+        var slot = GetOwnedSlot(ownerEntityId, kind);
+        address = slot.Address;
+        objectIndex = address != nint.Zero ? slot.ObjectIndex : (ushort)0;
         return address != nint.Zero;
     }
+
+    internal DalamudObjectKind GetOwnedSlotObjectKind(uint ownerEntityId, LightlessObjectKind kind)
+        => GetOwnedSlot(ownerEntityId, kind).ObjectKind;
+
+    private OwnedSlotEntry GetOwnedSlot(uint ownerEntityId, LightlessObjectKind kind)
+        => ActorEntityIdUtils.IsValid(ownerEntityId) && Volatile.Read(ref _ownedSlotsByOwner).TryGetValue(ownerEntityId, out var slots)
+            ? slots.Get(kind) : OwnedSlotEntry.Empty;
 
     public bool TryGetObjectRuntimeStateOnFrameworkThread(nint address, out ObjectRuntimeState state)
     {
@@ -504,7 +486,7 @@ public sealed partial class ActorObjectService : IHostedService, IDisposable, IM
 
     private unsafe void ProcessPendingActorObservations()
     {
-        if (_pendingActorObservations.IsEmpty || !CanAccessNativeActors || !_hooksActive || !_clientState.IsLoggedIn)
+        if (_pendingActorObservations.IsEmpty || _zoneTransitionActive || !CanAccessNativeActors || !_hooksActive || !_clientState.IsLoggedIn)
             return;
 
         foreach (var request in _pendingActorObservations.Values)
@@ -537,7 +519,8 @@ public sealed partial class ActorObjectService : IHostedService, IDisposable, IM
 
     internal void PublishPendingActorObservation(PendingActorObservation request, ActorDescriptor descriptor)
     {
-        if (!_pendingActorObservations.TryGetValue(request.Address, out var current) || !ReferenceEquals(current, request))
+        if (_zoneTransitionActive || !_pendingActorObservations.TryGetValue(request.Address, out var current)
+            || !ReferenceEquals(current, request))
             return;
 
         TrackResolvedDescriptor(descriptor with { Lifetime = request.Lifetime });
@@ -794,6 +777,9 @@ public sealed partial class ActorObjectService : IHostedService, IDisposable, IM
 
     private unsafe void ReconcileObjectTable()
     {
+        if (_zoneTransitionActive)
+            return;
+
         var manager = GameObjectManager.Instance();
         if (manager == null)
             return;
@@ -901,6 +887,7 @@ public sealed partial class ActorObjectService : IHostedService, IDisposable, IM
 
     internal void ReconcileDescriptors(IReadOnlyList<ActorDescriptor> descriptors)
     {
+        var previous = _trackedActors.Values;
         var plan = new MutationPlan();
         var seenAddresses = new HashSet<nint>();
         for (var i = 0; i < descriptors.Count; i++)
@@ -927,13 +914,13 @@ public sealed partial class ActorObjectService : IHostedService, IDisposable, IM
                 plan.Added.Add(descriptor);
             }
 
-            if (TryGetCanonicalReplacementDescriptor(descriptor, _trackedActors.Values, out var replacedDescriptor))
+            if (previous.Count != 0 && TryGetCanonicalReplacementDescriptor(descriptor, previous, out var replacedDescriptor))
             {
                 plan.Replacements.Add((replacedDescriptor, descriptor));
             }
         }
 
-        foreach (var descriptor in _trackedActors.Values)
+        foreach (var descriptor in previous)
         {
             if (!seenAddresses.Contains(descriptor.Address))
                 plan.Removed.Add(descriptor);
@@ -1187,7 +1174,7 @@ public sealed partial class ActorObjectService : IHostedService, IDisposable, IM
     {
         descriptor = default;
 
-        if (!TryGetLiveActor(address, out var gameObject))
+        if (_zoneTransitionActive || !TryGetLiveActor(address, out var gameObject))
             return false;
 
         var objectKind = (DalamudObjectKind)gameObject->ObjectKind;
@@ -1316,93 +1303,9 @@ public sealed partial class ActorObjectService : IHostedService, IDisposable, IM
                 gposeIndex++;
             }
 
-            if (descriptor.OwnedKind is not { } ownedKind)
-            {
-                descriptorsByAddress[descriptor.Address] = descriptor;
-                if (ActorEntityIdUtils.IsValid(descriptor.OwnerEntityId))
-                {
-                    if (!descriptorsByOwnerEntity.TryGetValue(descriptor.OwnerEntityId, out var ownerDescriptors))
-                    {
-                        ownerDescriptors = [];
-                        descriptorsByOwnerEntity[descriptor.OwnerEntityId] = ownerDescriptors;
-                    }
-
-                    ownerDescriptors.Add(descriptor);
-                }
-                continue;
-            }
-
-            ownedDescriptors[ownedIndex] = descriptor;
-            ownedAddresses[ownedIndex] = descriptor.Address;
-            ownedMap[descriptor.Address] = ownedKind;
-
-            if (ActorEntityIdUtils.IsValid(descriptor.OwnerEntityId))
-            {
-                var ownerIdent = ResolveOwnerIdent(descriptor, ownedKind, ownerPlayerByEntityId, previousOwnedSlotsByOwner);
-                if (!ownedSlotsByOwner.TryGetValue(descriptor.OwnerEntityId, out var ownerOwnedSlots))
-                {
-                    ownerOwnedSlots = OwnedSlotState.Empty;
-                }
-
-                switch (ownedKind)
-                {
-                    case LightlessObjectKind.Player:
-                        if (IsBetterOwnedSlotCandidate(descriptor, ownerOwnedSlots.Player))
-                        {
-                            ownerOwnedSlots = ownerOwnedSlots with
-                            {
-                                Player = new OwnedSlotEntry(descriptor.Address, descriptor.OwnerEntityId,
-                                    descriptor.ObjectIndex, ownerIdent, descriptor.Lifetime, descriptor.IsInGpose)
-                            };
-                        }
-                        break;
-                    case LightlessObjectKind.Pet:
-                        if (IsBetterOwnedSlotCandidate(descriptor, ownerOwnedSlots.Pet))
-                        {
-                            ownerOwnedSlots = ownerOwnedSlots with
-                            {
-                                Pet = new OwnedSlotEntry(descriptor.Address, descriptor.OwnerEntityId,
-                                    descriptor.ObjectIndex, ownerIdent, descriptor.Lifetime, descriptor.IsInGpose)
-                            };
-                        }
-                        break;
-                    case LightlessObjectKind.MinionOrMount:
-                        if (IsBetterOwnedSlotCandidate(descriptor, ownerOwnedSlots.MinionOrMount))
-                        {
-                            ownerOwnedSlots = ownerOwnedSlots with
-                            {
-                                MinionOrMount = new OwnedSlotEntry(descriptor.Address, descriptor.OwnerEntityId,
-                                    descriptor.ObjectIndex, ownerIdent, descriptor.Lifetime, descriptor.IsInGpose)
-                            };
-                        }
-                        break;
-                    case LightlessObjectKind.Companion:
-                        if (IsBetterOwnedSlotCandidate(descriptor, ownerOwnedSlots.Companion))
-                        {
-                            ownerOwnedSlots = ownerOwnedSlots with
-                            {
-                                Companion = new OwnedSlotEntry(descriptor.Address, descriptor.OwnerEntityId,
-                                    descriptor.ObjectIndex, ownerIdent, descriptor.Lifetime, descriptor.IsInGpose)
-                            };
-                        }
-                        break;
-                    case LightlessObjectKind.FashionAccessory:
-                        if (IsBetterOwnedSlotCandidate(descriptor, ownerOwnedSlots.FashionAccessory))
-                        {
-                            ownerOwnedSlots = ownerOwnedSlots with
-                            {
-                                FashionAccessory = new OwnedSlotEntry(descriptor.Address, descriptor.OwnerEntityId,
-                                    descriptor.ObjectIndex, ownerIdent, descriptor.Lifetime, descriptor.IsInGpose)
-                            };
-                        }
-                        break;
-                }
-
-                ownedSlotsByOwner[descriptor.OwnerEntityId] = ownerOwnedSlots;
-            }
-
             descriptorsByAddress[descriptor.Address] = descriptor;
-            if (ActorEntityIdUtils.IsValid(descriptor.OwnerEntityId))
+            bool hasOwner = ActorEntityIdUtils.IsValid(descriptor.OwnerEntityId);
+            if (hasOwner)
             {
                 if (!descriptorsByOwnerEntity.TryGetValue(descriptor.OwnerEntityId, out var ownerDescriptors))
                 {
@@ -1411,6 +1314,24 @@ public sealed partial class ActorObjectService : IHostedService, IDisposable, IM
                 }
 
                 ownerDescriptors.Add(descriptor);
+            }
+
+            if (descriptor.OwnedKind is not { } ownedKind)
+                continue;
+
+            ownedDescriptors[ownedIndex] = descriptor;
+            ownedAddresses[ownedIndex] = descriptor.Address;
+            ownedMap[descriptor.Address] = ownedKind;
+            if (hasOwner)
+            {
+                var ownerOwnedSlots = ownedSlotsByOwner.GetValueOrDefault(descriptor.OwnerEntityId) ?? OwnedSlotState.Empty;
+                if (IsBetterOwnedSlotCandidate(descriptor, ownerOwnedSlots.Get(ownedKind)))
+                {
+                    var ownerIdent = ResolveOwnerIdent(descriptor, ownedKind, ownerPlayerByEntityId, previousOwnedSlotsByOwner);
+                    var slot = new OwnedSlotEntry(descriptor.Address, descriptor.OwnerEntityId, descriptor.ObjectIndex,
+                        ownerIdent, descriptor.Lifetime, descriptor.IsInGpose, descriptor.ObjectKind);
+                    ownedSlotsByOwner[descriptor.OwnerEntityId] = ownerOwnedSlots.With(ownedKind, slot);
+                }
             }
 
             ownedIndex++;
@@ -1431,11 +1352,7 @@ public sealed partial class ActorObjectService : IHostedService, IDisposable, IM
             renderedCompanions,
             ownedAddresses,
             ownedMap,
-            nextOwnedSlotState.Player.Address,
-            nextOwnedSlotState.Pet.Address,
-            nextOwnedSlotState.MinionOrMount.Address,
-            nextOwnedSlotState.Companion.Address,
-            nextOwnedSlotState.FashionAccessory.Address);
+            nextOwnedSlotState.MinionOrMount.Address);
 
         var nextActorGeneration = Snapshot.Generation + 1;
         var nextGposeGeneration = CurrentGposeSnapshot.Generation + 1;
@@ -1499,19 +1416,12 @@ public sealed partial class ActorObjectService : IHostedService, IDisposable, IM
         if (!previousOwnedSlotsByOwner.TryGetValue(descriptor.OwnerEntityId, out var previousSlots))
             return null;
 
-        var previousSlot = ownedKind switch
-        {
-            LightlessObjectKind.Player => previousSlots.Player,
-            LightlessObjectKind.Pet => previousSlots.Pet,
-            LightlessObjectKind.MinionOrMount => previousSlots.MinionOrMount,
-            LightlessObjectKind.Companion => previousSlots.Companion,
-            LightlessObjectKind.FashionAccessory => previousSlots.FashionAccessory,
-            _ => OwnedSlotEntry.Empty,
-        };
+        var previousSlot = previousSlots.Get(ownedKind);
 
         if (previousSlot.Address != descriptor.Address
             || previousSlot.ObjectIndex != descriptor.ObjectIndex
             || previousSlot.OwnerEntityId != descriptor.OwnerEntityId
+            || !ReferenceEquals(previousSlot.Lifetime, descriptor.Lifetime)
             || string.IsNullOrEmpty(previousSlot.OwnerIdent))
         {
             return null;
@@ -1738,6 +1648,7 @@ public sealed partial class ActorObjectService : IHostedService, IDisposable, IM
         {
             _trackingGeneration++;
             _trackingStopped |= stop;
+            _zoneTransitionActive = false;
             _pendingActorObservations.Clear();
             _trackedActors.Clear();
             _renderedPlayers.Clear();
@@ -1756,18 +1667,26 @@ public sealed partial class ActorObjectService : IHostedService, IDisposable, IM
     {
         lock (_trackingWorkLock)
         {
+            _zoneTransitionActive = true;
             ++_trackingGeneration;
             _pendingActorObservations.Clear();
             _renderedPlayers.Clear();
             _renderedCompanions.Clear();
             ReconcileDescriptors([]);
         }
+
+        _mediator.Publish(new ActorTrackingResetMessage());
     }
 
     internal void EndZoneTransition()
     {
-        if (!_trackingStopped && _hooksActive)
-            ReconcileObjectTable();
+        lock (_trackingWorkLock)
+        {
+            _zoneTransitionActive = false;
+            ++_trackingGeneration;
+            if (!_trackingStopped && _hooksActive && _clientState.IsLoggedIn)
+                ReconcileObjectTable();
+        }
     }
 
     private static bool IsTrackableDescriptor(ActorDescriptor descriptor)
@@ -2102,8 +2021,17 @@ public sealed partial class ActorObjectService : IHostedService, IDisposable, IM
         if (!CanAccessNativeActors || !TryGetGameObjectByAddress(address, out var gameObject))
             return false;
 
-        state = new ObjectRuntimeState(address, gameObject->ObjectIndex, NativeGameObjectUtils.GetDrawCondition(gameObject, _isWine));
+        state = ReadObjectRuntimeState(gameObject);
         return true;
+    }
+
+    [SuppressMessage("Code Smell", "S6640", Justification = "Copies draw state from an actor already validated on the framework thread.")]
+    private unsafe ObjectRuntimeState ReadObjectRuntimeState(GameObject* gameObject)
+    {
+        return new ObjectRuntimeState((nint)gameObject, gameObject->ObjectIndex, NativeGameObjectUtils.GetDrawCondition(gameObject, _isWine))
+        {
+            DrawObjectAddress = (nint)gameObject->DrawObject,
+        };
     }
 
     private void ExecuteOriginal(Action action, string errorMessage)
@@ -2141,7 +2069,8 @@ public sealed partial class ActorObjectService : IHostedService, IDisposable, IM
         ushort ObjectIndex,
         string? OwnerIdent,
         ActorLifetimeHandle? Lifetime,
-        bool IsInGpose = false)
+        bool IsInGpose = false,
+        DalamudObjectKind ObjectKind = DalamudObjectKind.None)
     {
         public static OwnedSlotEntry Empty => new(nint.Zero, 0, ushort.MaxValue, null, null);
     }
@@ -2159,6 +2088,26 @@ public sealed partial class ActorObjectService : IHostedService, IDisposable, IM
             OwnedSlotEntry.Empty,
             OwnedSlotEntry.Empty,
             OwnedSlotEntry.Empty);
+
+        public OwnedSlotEntry Get(LightlessObjectKind kind) => kind switch
+        {
+            LightlessObjectKind.Player => Player,
+            LightlessObjectKind.Pet => Pet,
+            LightlessObjectKind.MinionOrMount => MinionOrMount,
+            LightlessObjectKind.Companion => Companion,
+            LightlessObjectKind.FashionAccessory => FashionAccessory,
+            _ => OwnedSlotEntry.Empty,
+        };
+
+        public OwnedSlotState With(LightlessObjectKind kind, OwnedSlotEntry slot) => kind switch
+        {
+            LightlessObjectKind.Player => this with { Player = slot },
+            LightlessObjectKind.Pet => this with { Pet = slot },
+            LightlessObjectKind.MinionOrMount => this with { MinionOrMount = slot },
+            LightlessObjectKind.Companion => this with { Companion = slot },
+            LightlessObjectKind.FashionAccessory => this with { FashionAccessory = slot },
+            _ => this,
+        };
     }
 
     private sealed record OwnedObjectSnapshot(
@@ -2166,21 +2115,13 @@ public sealed partial class ActorObjectService : IHostedService, IDisposable, IM
         IReadOnlyList<nint> RenderedCompanions,
         IReadOnlyList<nint> OwnedAddresses,
         IReadOnlyDictionary<nint, LightlessObjectKind> Map,
-        nint LocalPlayer,
-        nint LocalPet,
-        nint LocalMinionOrMount,
-        nint LocalCompanion,
-        nint LocalFashionAccessory)
+        nint LocalMinionOrMount)
     {
         public static OwnedObjectSnapshot Empty { get; } = new(
             Array.Empty<nint>(),
             Array.Empty<nint>(),
             Array.Empty<nint>(),
             new Dictionary<nint, LightlessObjectKind>(),
-            nint.Zero,
-            nint.Zero,
-            nint.Zero,
-            nint.Zero,
             nint.Zero);
     }
 

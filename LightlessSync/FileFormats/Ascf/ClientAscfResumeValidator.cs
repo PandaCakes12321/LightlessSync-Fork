@@ -2,39 +2,39 @@ using ASCF;
 
 namespace LightlessSync.FileFormats.Ascf;
 
-internal readonly record struct ClientAscfResumeValidation(
-    AscfFileMetadata Metadata,
-    AscfPartialValidationResult Partial)
-{
-    public long ResumeOffset => Partial.NextEncodedOffset;
-}
-
 internal static class ClientAscfResumeValidator
 {
-    public static async Task<ClientAscfResumeValidation> ValidateLocalAsync(
+    public static async Task<AscfPartialValidationResult> ValidateLocalAsync(
         string path,
+        long length,
+        string expectedHash,
+        bool allowPartial,
         CancellationToken token)
     {
+        AscfFileMetadata metadata;
+        try
+        {
+            metadata = await AscfFileReader.ReadPartialMetadataAsync(path, ClientAscfOptions.Reader, token)
+                .ConfigureAwait(false);
+        }
+        catch (EndOfStreamException ex)
+        {
+            throw new InvalidDataException("The partial ASCF download has an incomplete header.", ex);
+        }
+
+        var storedHash = metadata.StoredHashes.GetHash(ClientAscfOptions.GetRawHashAlgorithm(expectedHash));
+        if (storedHash is not null && !string.Equals(storedHash, expectedHash, StringComparison.OrdinalIgnoreCase))
+            throw new InvalidDataException("The ASCF download does not match the requested hash.");
+
+        if (!allowPartial && metadata.EncodedSize > length)
+            return default;
+
         var partial = await AscfFileReader
             .ValidatePartialFileAsync(path, ClientAscfOptions.Reader, token)
             .ConfigureAwait(false);
         if (!partial.HeaderValid || partial.IsCorrupt)
-        {
             throw new InvalidDataException("The partial ASCF download is invalid.");
-        }
 
-        var metadata = await AscfFileReader
-            .ReadPartialMetadataAsync(path, ClientAscfOptions.Reader, token)
-            .ConfigureAwait(false);
-        return new ClientAscfResumeValidation(metadata, partial);
+        return partial.IsComplete || allowPartial ? partial : default;
     }
-
-    public static bool MatchesExpectedHash(in ClientAscfResumeValidation local, string expectedHash)
-    {
-        var storedHash = local.Metadata.StoredHashes.GetHash(ClientAscfOptions.GetRawHashAlgorithm(expectedHash));
-        return storedHash is null || HashEquals(storedHash, expectedHash);
-    }
-
-    private static bool HashEquals(string? left, string? right)
-        => string.Equals(left, right, StringComparison.OrdinalIgnoreCase);
 }

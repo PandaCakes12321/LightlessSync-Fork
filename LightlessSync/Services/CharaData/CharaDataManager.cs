@@ -583,7 +583,7 @@ internal sealed partial class CharaDataManager : DisposableMediatorSubscriberBas
                 if (tempHandler == null) return;
                 if (spawnedByLightless)
                 {
-                    await WaitForSpawnedActorAsync(tempHandler, applicationId, CancellationToken.None).ConfigureAwait(false);
+                    await WaitForSpawnedActorAsync(tempHandler, CancellationToken.None).ConfigureAwait(false);
                 }
                 bool isSelf = await IsLocalPlayerActor(target).ConfigureAwait(false);
 
@@ -1059,8 +1059,7 @@ internal sealed partial class CharaDataManager : DisposableMediatorSubscriberBas
                     actor.TableIndex,
                     Assignment: PenumbraCollectionAssignment.Assign,
                     ModPaths: modPaths,
-                    ManipulationData: manipData ?? string.Empty,
-                    UpdateState: true),
+                    ManipulationData: manipData ?? string.Empty),
                 token, () => _gposeActors.ResolveAddress(actor) == actor.Address && actor.Address != 0).ConfigureAwait(false);
             if (!penumbraApplied)
                 throw new InvalidOperationException("Penumbra temporary collection could not be applied");
@@ -1069,12 +1068,11 @@ internal sealed partial class CharaDataManager : DisposableMediatorSubscriberBas
             DataApplicationProgress = "Applying Glamourer and redrawing Character";
             glamourerApplied = true;
             await _ipcManager.Glamourer.ApplyAllAsync(Logger, tempHandler, glamourerData, applicationId, token).ConfigureAwait(false);
-            await _ipcManager.Penumbra.RedrawAsync(Logger, tempHandler, applicationId, token).ConfigureAwait(false);
+            await _ipcManager.Penumbra.RedrawAsync(Logger, tempHandler, token).ConfigureAwait(false);
             bool drawCompleted = await _actorDrawReadiness
                 .WaitUntilNotDrawingAsync(
                     Logger,
                     tempHandler,
-                    applicationId,
                     ActorDrawReadinessService.ActorDrawWaitOptions.AfterMutation(5000),
                     token)
                 .ConfigureAwait(false);
@@ -1239,7 +1237,7 @@ internal sealed partial class CharaDataManager : DisposableMediatorSubscriberBas
 
         if (spawnedByLightless)
         {
-            await WaitForSpawnedActorAsync(tempHandler, applicationId, token).ConfigureAwait(false);
+            await WaitForSpawnedActorAsync(tempHandler, token).ConfigureAwait(false);
         }
 
         var extendedMetaInfo = await CacheData(metaInfo, token).ConfigureAwait(false);
@@ -1250,11 +1248,10 @@ internal sealed partial class CharaDataManager : DisposableMediatorSubscriberBas
             !autoRevert && _configService.Current.ReleaseMcdoCollectionAfterApply).ConfigureAwait(false);
     }
 
-    private Task<bool> WaitForSpawnedActorAsync(GameObjectHandler handler, Guid applicationId, CancellationToken token)
+    private Task<bool> WaitForSpawnedActorAsync(GameObjectHandler handler, CancellationToken token)
         => _actorDrawReadiness.WaitUntilNotDrawingAsync(
             Logger,
             handler,
-            applicationId,
             ActorDrawReadinessService.ActorDrawWaitOptions.AfterMutation(5000),
             token);
 

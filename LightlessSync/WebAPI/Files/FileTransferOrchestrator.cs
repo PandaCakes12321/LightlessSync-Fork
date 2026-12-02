@@ -113,11 +113,10 @@ public partial class FileTransferOrchestrator : DisposableMediatorSubscriberBase
     private readonly ConcurrentDictionary<string, byte> _observedHttpProtocols = new(StringComparer.Ordinal);
 
     private readonly DownloadTransferScheduler _downloadScheduler;
-    private readonly ConcurrencyMetrics _downloadSlotMetrics = new();
     private FileTransferConnection? _connection;
     private volatile Crypto.HashAlgo _preferredFileHashAlgorithm = Crypto.HashAlgo.Blake3;
 
-    private int CurrentlyUsedDownloadSlots => _downloadScheduler.UsedSlots;
+    internal DownloadBandwidthLimiter DownloadBandwidth { get; }
 
     public FileTransferOrchestrator(
         ILogger<FileTransferOrchestrator> logger,
@@ -134,10 +133,18 @@ public partial class FileTransferOrchestrator : DisposableMediatorSubscriberBase
 
         Logger.LogInformation("QUIC/h3 supported by runtime: {supported}", System.Net.Quic.QuicConnection.IsSupported);
 
-        _downloadScheduler = new DownloadTransferScheduler(ConfiguredParallelDownloads);
+        _ = lightlessConfig.Current;
+        _downloadScheduler = new DownloadTransferScheduler(() => ConfiguredParallelDownloads);
+        DownloadBandwidth = new(DownloadLimitPerSlot);
+        DownloadBandwidth.Refresh();
 
         _connectionSessionSource.Subscribe(SetConnectionSession);
         Mediator.Subscribe<DownloadReadyMessage>(this, msg => MarkDownloadReady(msg.RequestId));
+        Mediator.Subscribe<DownloadLimitChangedMessage>(this, _ =>
+        {
+            _downloadScheduler.RefreshLimit();
+            DownloadBandwidth.Refresh();
+        });
     }
 
     /// <summary> selected destination for file service requests </summary>
@@ -178,17 +185,17 @@ public partial class FileTransferOrchestrator : DisposableMediatorSubscriberBase
     /// Configured parallel downloads in settings (ParallelDownloads)
     /// </summary>
     public int ConfiguredParallelDownloads
-        => TransferConcurrencyLimits.ClampParallelDownloads(_lightlessConfig.Current.ParallelDownloads);
+        => TransferConcurrencyLimits.ClampParallelDownloads(_lightlessConfig.ReadCurrent().ParallelDownloads);
 
     public Dictionary<string, object?> GetDiagnosticInfo()
     {
-        var slotMetrics = _downloadSlotMetrics.Snapshot(ConfiguredParallelDownloads);
+        var slotMetrics = _downloadScheduler.GetMetrics();
         return new Dictionary<string, object?>
         {
             ["isInitialized"] = IsInitialized,
             ["filesServiceUri"] = FilesServiceUri?.ToString(),
             ["configuredParallelDownloads"] = ConfiguredParallelDownloads,
-            ["currentlyUsedDownloadSlots"] = CurrentlyUsedDownloadSlots,
+            ["currentlyUsedDownloadSlots"] = slotMetrics.Active,
             ["downloadSlotMetrics"] = new
             {
                 metricsSinceUtc = slotMetrics.MetricsSinceUtc.ToString("O"),
@@ -343,8 +350,7 @@ public partial class FileTransferOrchestrator : DisposableMediatorSubscriberBase
     public void ReleaseDownloadSlot()
     {
         _downloadScheduler.Release();
-        _downloadSlotMetrics.Released();
-        Mediator.Publish(new DownloadLimitChangedMessage());
+        DownloadBandwidth.Refresh();
     }
 
     /// <summary> waits for a download slot with priority and fair session scheduling </summary>
@@ -353,27 +359,12 @@ public partial class FileTransferOrchestrator : DisposableMediatorSubscriberBase
     /// <param name="token">cancellation token</param>
     public async Task WaitForDownloadSlotAsync(Guid sessionId, DownloadPriority priority, CancellationToken token)
     {
-        _downloadScheduler.SetMaxSlots(ConfiguredParallelDownloads);
+        var timing = OperationTimingProfile.Current;
+        long waitStarted = timing is null ? 0 : Stopwatch.GetTimestamp();
+        await _downloadScheduler.WaitAsync(sessionId, priority, token).ConfigureAwait(false);
+        timing?.RecordElapsed("download.http_slot_wait", waitStarted);
 
-        var waitStarted = Stopwatch.GetTimestamp();
-        var wasContended = _downloadScheduler.AvailableSlots == 0;
-        if (wasContended)
-            _downloadSlotMetrics.EnterQueue();
-
-        try
-        {
-            await _downloadScheduler.WaitAsync(sessionId, priority, token).ConfigureAwait(false);
-        }
-        finally
-        {
-            if (wasContended)
-                _downloadSlotMetrics.LeaveQueue();
-        }
-
-        _downloadSlotMetrics.Acquired(waitStarted);
-        OperationTimingProfile.Current?.RecordElapsed("download.http_slot_wait", waitStarted);
-
-        Mediator.Publish(new DownloadLimitChangedMessage());
+        DownloadBandwidth.Refresh();
     }
 
     /// <summary>
@@ -382,10 +373,11 @@ public partial class FileTransferOrchestrator : DisposableMediatorSubscriberBase
     /// <returns>Bytes of the download limit</returns>
     public long DownloadLimitPerSlot()
     {
-        long limit = _lightlessConfig.Current.DownloadSpeedLimitInBytes;
+        var settings = _lightlessConfig.ReadCurrent();
+        long limit = settings.DownloadSpeedLimitInBytes;
         if (limit <= 0) return 0;
 
-        limit = _lightlessConfig.Current.DownloadSpeedType switch
+        limit = settings.DownloadSpeedType switch
         {
             LightlessConfiguration.Models.DownloadSpeeds.Bps => limit,
             LightlessConfiguration.Models.DownloadSpeeds.KBps => limit * 1024,
@@ -393,18 +385,7 @@ public partial class FileTransferOrchestrator : DisposableMediatorSubscriberBase
             _ => limit,
         };
 
-        var usedSlots = CurrentlyUsedDownloadSlots;
-        var divided = limit / (usedSlots <= 0 ? 1 : usedSlots);
-
-        if (divided < 0)
-        {
-            Logger.LogWarning(
-                "Calculated Bandwidth Limit is negative, returning Infinity: {value}, usedSlots={usedSlots}, limit={limit}, avail={avail}, currentCount={count}",
-                divided, usedSlots, limit, _downloadScheduler.MaxSlots, _downloadScheduler.AvailableSlots);
-            return long.MaxValue;
-        }
-
-        return Math.Clamp(divided, 1, long.MaxValue);
+        return Math.Max(1L, limit / Math.Max(1, _downloadScheduler.UsedSlots));
     }
 
     /// <summary>
@@ -564,17 +545,7 @@ public partial class FileTransferOrchestrator : DisposableMediatorSubscriberBase
             }
 
             if (Logger.IsEnabled(LogLevel.Debug))
-            {
-                if (requestMessage.Content is JsonContent jsonContent)
-                {
-                    var content = await jsonContent.ReadAsStringAsync().ConfigureAwait(false);
-                    Logger.LogDebug("Sending {method} to {uri} (Content: {content})", requestMessage.Method, requestMessage.RequestUri?.GetLeftPart(UriPartial.Path), content);
-                }
-                else
-                {
-                    Logger.LogDebug("Sending {method} to {uri}", requestMessage.Method, requestMessage.RequestUri?.GetLeftPart(UriPartial.Path));
-                }
-            }
+                LogOutgoingRequest(Logger, requestMessage.Method, requestMessage.RequestUri?.GetLeftPart(UriPartial.Path));
 
             try
             {
@@ -647,9 +618,12 @@ public partial class FileTransferOrchestrator : DisposableMediatorSubscriberBase
             Volatile.Write(ref _connection, connection);
         }
         _observedHttpProtocols.Clear();
-        _downloadSlotMetrics.Reset();
+        _downloadScheduler.ResetMetrics();
         SetCatalogConnection(connection);
     }
+
+    [LoggerMessage(Level = LogLevel.Debug, SkipEnabledCheck = true, Message = "Sending {method} to {uri}")]
+    private static partial void LogOutgoingRequest(ILogger logger, HttpMethod method, string? uri);
 
     private bool IsCurrentConnection(FileTransferConnection connection)
         => ReferenceEquals(connection, Volatile.Read(ref _connection))
@@ -704,6 +678,7 @@ public partial class FileTransferOrchestrator : DisposableMediatorSubscriberBase
             Volatile.Write(ref _connection, null);
             SetCatalogConnection(null);
             _downloadScheduler.Dispose();
+            DownloadBandwidth.Dispose();
         }
 
         base.Dispose(disposing);

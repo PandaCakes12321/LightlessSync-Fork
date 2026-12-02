@@ -1,19 +1,32 @@
+using System.Runtime.CompilerServices;
+
 namespace LightlessSync.Services.PairProcessing;
 
-/// <summary> grants download and application leases under atomic lane and combined limits </summary>
+internal interface IPairProcessingLease : IAsyncDisposable
+{
+    bool OverlapsSettlement { get; }
+
+    void BeginSettlement();
+}
+
 internal sealed class PairProcessingPermitQueue : IDisposable
 {
     private const int ApplicationGrantBurst = 2;
 
     private readonly Lock _lock = new();
-    private readonly Queue<Waiter> _downloads = [];
-    private readonly Queue<Waiter> _applications = [];
+    private readonly WaitQueue _downloads = new();
+    private readonly WaitQueue _shortDownloads = new();
+    private readonly WaitQueue _applications = new();
+    private long _waiterOrder;
     private int _downloadLimit;
     private int _applicationLimit;
     private int _combinedLimit;
     private int _activeDownloads;
     private int _activeApplications;
+    private int _settlingApplications;
     private int _applicationGrantsSinceDownload;
+    private bool _downloadHeadOwed;
+    private bool _overlapInUse;
     private bool _enabled;
     private bool _disposed;
 
@@ -27,40 +40,52 @@ internal sealed class PairProcessingPermitQueue : IDisposable
         _enabled = enabled;
     }
 
-    public ValueTask<IAsyncDisposable> AcquireAsync(PairProcessingWorkKind kind, CancellationToken token)
+    public ValueTask<IPairProcessingLease> AcquireAsync(PairProcessingWorkKind kind, CancellationToken token,
+        bool shortDownload = false)
     {
         Waiter waiter;
-        List<Waiter> grants;
+        GrantBatch grants;
         lock (_lock)
         {
             if (_disposed || !_enabled)
-                return ValueTask.FromResult<IAsyncDisposable>(NoopLease.Instance);
+                return ValueTask.FromResult<IPairProcessingLease>(Lease.Bypass);
             if (token.IsCancellationRequested)
-                return ValueTask.FromCanceled<IAsyncDisposable>(token);
+                return ValueTask.FromCanceled<IPairProcessingLease>(token);
 
-            waiter = new Waiter(this, kind, token);
-            GetQueue(kind).Enqueue(waiter);
+            if (!HasWaitingDownloads && _applications.Count == 0 && HasLaneCapacity(kind)
+                && (HasSharedCapacity || (kind == PairProcessingWorkKind.Application && CanOverlapSettlement)))
+            {
+                return ValueTask.FromResult<IPairProcessingLease>(ReserveUnsafe(kind));
+            }
+
+            var queue = kind != PairProcessingWorkKind.Download ? _applications
+                : shortDownload ? _shortDownloads : _downloads;
+            waiter = new Waiter(this, ++_waiterOrder);
+            queue.Enqueue(waiter);
+            waiter.Registration = token.UnsafeRegister(static (state, canceledToken) => ((Waiter)state!).Cancel(canceledToken), waiter);
             grants = GrantAvailableUnsafe();
         }
 
-        waiter.RegisterCancellation();
-        CompleteGrants(grants);
-        return new ValueTask<IAsyncDisposable>(waiter.Completion.Task);
+        grants.Complete();
+        return new ValueTask<IPairProcessingLease>(waiter.Task);
     }
 
-    public Snapshot GetSnapshot()
+    public PairProcessingLimiterSnapshot GetSnapshot()
     {
         lock (_lock)
         {
-            return new Snapshot(
+            return new PairProcessingLimiterSnapshot(
                 _enabled,
                 _downloadLimit,
                 _applicationLimit,
                 _combinedLimit,
                 _activeDownloads,
                 _activeApplications,
-                CountWaiting(_downloads),
-                CountWaiting(_applications));
+                _downloads.Count + _shortDownloads.Count,
+                _applications.Count)
+            {
+                SettlingApplications = _settlingApplications,
+            };
         }
     }
 
@@ -70,7 +95,8 @@ internal sealed class PairProcessingPermitQueue : IDisposable
         ArgumentOutOfRangeException.ThrowIfLessThan(applicationLimit, 1);
         ArgumentOutOfRangeException.ThrowIfLessThan(combinedLimit, 1);
 
-        List<Waiter> waiters;
+        GrantBatch grants = default;
+        List<Waiter>? bypassed = null;
         lock (_lock)
         {
             if (_disposed)
@@ -80,18 +106,23 @@ internal sealed class PairProcessingPermitQueue : IDisposable
             _applicationLimit = applicationLimit;
             _combinedLimit = combinedLimit;
             _enabled = enabled;
-            waiters = enabled ? GrantAvailableUnsafe() : DrainWaitersUnsafe();
+            if (enabled)
+                grants = GrantAvailableUnsafe();
+            else
+                bypassed = DrainWaitersUnsafe();
         }
 
-        if (enabled)
-            CompleteGrants(waiters);
-        else
-            CompleteBypasses(waiters);
+        grants.Complete();
+        if (bypassed is not null)
+        {
+            foreach (var waiter in bypassed)
+                waiter.Complete(Lease.Bypass);
+        }
     }
 
     public void Dispose()
     {
-        List<Waiter> waiters;
+        List<Waiter>? waiters;
         lock (_lock)
         {
             if (_disposed)
@@ -102,62 +133,121 @@ internal sealed class PairProcessingPermitQueue : IDisposable
             waiters = DrainWaitersUnsafe();
         }
 
-        foreach (var waiter in waiters)
-            waiter.DisposeWaiting();
+        if (waiters is not null)
+            foreach (var waiter in waiters)
+                waiter.CompleteDisposed();
     }
 
-    private void Release(PairProcessingWorkKind kind)
+    private void BeginSettlement(Lease lease)
     {
-        List<Waiter> grants;
+        GrantBatch grants;
         lock (_lock)
         {
-            if (kind == PairProcessingWorkKind.Download)
-                _activeDownloads = Math.Max(0, _activeDownloads - 1);
-            else
-                _activeApplications = Math.Max(0, _activeApplications - 1);
+            if (lease.Kind != PairProcessingWorkKind.Application || lease.IsReleased || lease.IsSettling)
+                return;
 
-            grants = _disposed ? [] : GrantAvailableUnsafe();
+            lease.IsSettling = true;
+            _activeApplications--;
+            _settlingApplications++;
+            grants = _applications.Count == 0 ? default : GrantAvailableUnsafe();
         }
 
-        CompleteGrants(grants);
+        grants.Complete();
     }
 
-    private List<Waiter> GrantAvailableUnsafe()
+    private void Release(Lease lease)
     {
-        List<Waiter> grants = [];
+        GrantBatch grants;
+        lock (_lock)
+        {
+            if (lease.IsReleased)
+                return;
+
+            lease.MarkReleased();
+            if (lease.OverlapsSettlement)
+                _overlapInUse = false;
+
+            if (lease.Kind == PairProcessingWorkKind.Download)
+                _activeDownloads--;
+            else if (lease.IsSettling)
+                _settlingApplications--;
+            else
+                _activeApplications--;
+
+            grants = GrantAvailableUnsafe();
+        }
+
+        grants.Complete();
+    }
+
+    private GrantBatch GrantAvailableUnsafe()
+    {
+        Grant? first = null;
+        List<Grant>? remaining = null;
         while (SelectNextKindUnsafe() is { } kind)
         {
-            var waiter = GetQueue(kind).Dequeue();
-            if (!waiter.TryGrant())
-            {
-                waiter.DisposeRegistration();
-                continue;
-            }
-
-            if (kind == PairProcessingWorkKind.Download)
-            {
-                _activeDownloads++;
-                _applicationGrantsSinceDownload = 0;
-            }
+            var bypassedHead = false;
+            var queue = kind == PairProcessingWorkKind.Download ? SelectDownloadQueueUnsafe(out bypassedHead) : _applications;
+            var waiter = queue.First!;
+            queue.Remove(waiter);
+            var grant = new Grant(waiter, ReserveUnsafe(kind, bypassedHead));
+            if (first is null)
+                first = grant;
             else
-            {
-                _activeApplications++;
-                _applicationGrantsSinceDownload++;
-            }
-
-            grants.Add(waiter);
+                (remaining ??= []).Add(grant);
         }
 
-        return grants;
+        return new GrantBatch(first, remaining);
     }
+
+    private Lease ReserveUnsafe(PairProcessingWorkKind kind, bool bypassedDownloadHead = false)
+    {
+        var overlapsSettlement = !HasSharedCapacity;
+        _overlapInUse |= overlapsSettlement;
+        if (kind == PairProcessingWorkKind.Download)
+        {
+            _activeDownloads++;
+            _applicationGrantsSinceDownload = 0;
+            _downloadHeadOwed = bypassedDownloadHead;
+        }
+        else
+        {
+            _activeApplications++;
+            _applicationGrantsSinceDownload = Math.Min(_applicationGrantsSinceDownload + 1, ApplicationGrantBurst);
+        }
+
+        return new Lease(this, kind, overlapsSettlement);
+    }
+
+    private bool HasSharedCapacity
+        => _activeDownloads + _activeApplications + _settlingApplications
+            - (_overlapInUse && _applicationLimit > 1 ? 1 : 0) < _combinedLimit;
+
+    private bool CanOverlapSettlement
+        => !_overlapInUse && _applicationLimit > 1 && _activeDownloads == 0 && _activeApplications == 0
+            && _settlingApplications == _combinedLimit;
+
+    private bool HasWaitingDownloads => _downloads.Count != 0 || _shortDownloads.Count != 0;
+
+    private bool HasLaneCapacity(PairProcessingWorkKind kind)
+        => kind == PairProcessingWorkKind.Download
+            ? _activeDownloads < _downloadLimit
+            : _activeApplications < _applicationLimit;
 
     private PairProcessingWorkKind? SelectNextKindUnsafe()
     {
-        if (_activeDownloads + _activeApplications >= _combinedLimit)
+        if (!_enabled || _disposed || (!HasWaitingDownloads && _applications.Count == 0))
             return null;
 
-        var canDownload = HasWaitingUnsafe(_downloads) && _activeDownloads < _downloadLimit;
-        var canApply = HasWaitingUnsafe(_applications) && _activeApplications < _applicationLimit;
+        if (!HasSharedCapacity)
+        {
+            return CanOverlapSettlement && !HasWaitingDownloads && _applications.Count != 0
+                ? PairProcessingWorkKind.Application
+                : null;
+        }
+
+        var canDownload = HasWaitingDownloads && HasLaneCapacity(PairProcessingWorkKind.Download);
+        var canApply = _applications.Count != 0 && HasLaneCapacity(PairProcessingWorkKind.Application);
         if (canDownload && canApply)
         {
             return _applicationGrantsSinceDownload < ApplicationGrantBurst
@@ -171,143 +261,158 @@ internal sealed class PairProcessingPermitQueue : IDisposable
         return canDownload ? PairProcessingWorkKind.Download : null;
     }
 
-    private Queue<Waiter> GetQueue(PairProcessingWorkKind kind)
-        => kind == PairProcessingWorkKind.Download ? _downloads : _applications;
-
-    private List<Waiter> DrainWaitersUnsafe()
+    private void CancelWaiter(Waiter waiter, CancellationToken token)
     {
-        List<Waiter> waiters = [.. _downloads, .. _applications];
-        _downloads.Clear();
-        _applications.Clear();
+        GrantBatch grants = default;
+        lock (_lock)
+        {
+            if (waiter.Queue is not { } queue)
+                return;
+
+            queue.Remove(waiter);
+            if (queue != _applications && CanOverlapSettlement && _applications.Count != 0)
+                grants = GrantAvailableUnsafe();
+        }
+
+        waiter.TrySetCanceled(token);
+        grants.Complete();
+    }
+
+    private WaitQueue SelectDownloadQueueUnsafe(out bool bypassedHead)
+    {
+        bypassedHead = false;
+        if (_shortDownloads.First is not { } shortDownload)
+            return _downloads;
+        if (_downloads.First is not { } oldest || shortDownload.Order < oldest.Order)
+            return _shortDownloads;
+
+        bypassedHead = !_downloadHeadOwed;
+        return bypassedHead ? _shortDownloads : _downloads;
+    }
+
+    private List<Waiter>? DrainWaitersUnsafe()
+    {
+        _downloadHeadOwed = false;
+        int count = _downloads.Count + _shortDownloads.Count + _applications.Count;
+        if (count == 0)
+            return null;
+
+        List<Waiter> waiters = new(count);
+        Drain(_downloads);
+        Drain(_shortDownloads);
+        Drain(_applications);
         return waiters;
+
+        void Drain(WaitQueue queue)
+        {
+            while (queue.First is { } waiter)
+            {
+                queue.Remove(waiter);
+                waiters.Add(waiter);
+            }
+        }
     }
 
-    private static bool HasWaitingUnsafe(Queue<Waiter> queue)
+    private readonly record struct GrantBatch(Grant? First, List<Grant>? Remaining)
     {
-        while (queue.TryPeek(out var waiter) && !waiter.IsWaiting)
+        public void Complete()
         {
-            queue.Dequeue();
-            waiter.DisposeRegistration();
-        }
+            First?.Complete();
+            if (Remaining is null)
+                return;
 
-        return queue.Count > 0;
+            foreach (var grant in Remaining)
+                grant.Complete();
+        }
     }
 
-    private static int CountWaiting(Queue<Waiter> queue)
+    private readonly record struct Grant(Waiter Waiter, Lease Lease)
     {
-        var count = 0;
-        foreach (var waiter in queue)
-        {
-            if (waiter.IsWaiting)
-                count++;
-        }
-
-        return count;
+        public void Complete() => Waiter.Complete(Lease);
     }
 
-    private static void CompleteGrants(List<Waiter> grants)
+    private sealed class WaitQueue
     {
-        foreach (var waiter in grants)
-            waiter.CompleteGrant();
+        private Waiter? _last;
+
+        public Waiter? First { get; private set; }
+        public int Count { get; private set; }
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public void Enqueue(Waiter waiter)
+        {
+            waiter.Queue = this;
+            waiter.Previous = _last;
+            if (_last is { } last)
+                last.Next = waiter;
+            else
+                First = waiter;
+            _last = waiter;
+            ++Count;
+        }
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public void Remove(Waiter waiter)
+        {
+            if (waiter.Previous is { } previous)
+                previous.Next = waiter.Next;
+            else
+                First = waiter.Next;
+            if (waiter.Next is { } next)
+                next.Previous = waiter.Previous;
+            else
+                _last = waiter.Previous;
+            waiter.Queue = null;
+            waiter.Previous = null;
+            waiter.Next = null;
+            --Count;
+        }
     }
 
-    private static void CompleteBypasses(List<Waiter> waiters)
+    private sealed class Waiter(PairProcessingPermitQueue owner, long order)
+        : TaskCompletionSource<IPairProcessingLease>(TaskCreationOptions.RunContinuationsAsynchronously)
     {
-        foreach (var waiter in waiters)
-            waiter.Bypass();
-    }
+        public readonly long Order = order;
+        public CancellationTokenRegistration Registration;
+        public WaitQueue? Queue;
+        public Waiter? Previous;
+        public Waiter? Next;
 
-    internal readonly record struct Snapshot(
-        bool IsEnabled,
-        int DownloadLimit,
-        int ApplicationLimit,
-        int CombinedLimit,
-        int ActiveDownloads,
-        int ActiveApplications,
-        int WaitingDownloads,
-        int WaitingApplications);
+        public void Cancel(CancellationToken token) => owner.CancelWaiter(this, token);
 
-    private sealed class Waiter(
-        PairProcessingPermitQueue owner,
-        PairProcessingWorkKind kind,
-        CancellationToken token)
-    {
-        private const int Waiting = 0;
-        private const int Granted = 1;
-        private const int Canceled = 2;
-        private const int Bypassed = 3;
-        private const int Disposed = 4;
-
-        private CancellationTokenRegistration _registration;
-        private int _state;
-
-        public TaskCompletionSource<IAsyncDisposable> Completion { get; } =
-            new(TaskCreationOptions.RunContinuationsAsynchronously);
-        public bool IsWaiting => Volatile.Read(ref _state) == Waiting;
-
-        public void RegisterCancellation()
+        public void Complete(Lease lease)
         {
-            var registration = token.UnsafeRegister(static state => ((Waiter)state!).Cancel(), this);
-            _registration = registration;
-            if (!IsWaiting)
-                registration.Dispose();
+            Registration.Unregister();
+            TrySetResult(lease);
         }
 
-        public bool TryGrant()
-            => Interlocked.CompareExchange(ref _state, Granted, Waiting) == Waiting;
-
-        public void CompleteGrant()
+        public void CompleteDisposed()
         {
-            DisposeRegistration();
-            Completion.TrySetResult(new Lease(owner, kind));
-        }
-
-        public void Bypass()
-        {
-            if (Interlocked.CompareExchange(ref _state, Bypassed, Waiting) == Waiting)
-                Completion.TrySetResult(NoopLease.Instance);
-            DisposeRegistration();
-        }
-
-        public void DisposeWaiting()
-        {
-            if (Interlocked.CompareExchange(ref _state, Disposed, Waiting) == Waiting)
-                Completion.TrySetException(new ObjectDisposedException(nameof(PairProcessingPermitQueue)));
-            DisposeRegistration();
-        }
-
-        public void DisposeRegistration()
-            => _registration.Dispose();
-
-        private void Cancel()
-        {
-            if (Interlocked.CompareExchange(ref _state, Canceled, Waiting) == Waiting)
-                Completion.TrySetCanceled(token);
+            Registration.Unregister();
+            TrySetException(new ObjectDisposedException(nameof(PairProcessingPermitQueue)));
         }
     }
 
     private sealed class Lease(
-        PairProcessingPermitQueue owner,
-        PairProcessingWorkKind kind) : IAsyncDisposable
+        PairProcessingPermitQueue? owner,
+        PairProcessingWorkKind kind,
+        bool overlapsSettlement = false) : IPairProcessingLease
     {
+        public static readonly Lease Bypass = new(null, PairProcessingWorkKind.Download);
         private PairProcessingPermitQueue? _owner = owner;
+        public PairProcessingWorkKind Kind { get; } = kind;
+        public bool OverlapsSettlement { get; } = overlapsSettlement;
+        public bool IsSettling { get; set; }
+        public bool IsReleased => _owner is null;
+
+        public void BeginSettlement() => Volatile.Read(ref _owner)?.BeginSettlement(this);
+
+        public void MarkReleased() => Volatile.Write(ref _owner, null);
 
         public ValueTask DisposeAsync()
         {
-            Interlocked.Exchange(ref _owner, null)?.Release(kind);
+            Volatile.Read(ref _owner)?.Release(this);
             return ValueTask.CompletedTask;
         }
-    }
-
-    private sealed class NoopLease : IAsyncDisposable
-    {
-        public static readonly NoopLease Instance = new();
-
-        private NoopLease()
-        {
-        }
-
-        public ValueTask DisposeAsync()
-            => ValueTask.CompletedTask;
     }
 }

@@ -27,6 +27,7 @@ internal readonly record struct DownloadAssetRequest
     private bool RequiresOriginal { get; }
     public DownloadAssetKind SourceKind => Kind.SourceKind(RequiresOriginal);
     public bool CanUseXubc7 => SourceKind == DownloadAssetKind.Texture;
+    public bool PreferXubc7 { get; init; }
     public Xubc7TextureOutputPolicy OutputPolicy { get; }
     public string Extension { get; }
     public string GamePath => _gamePath ?? string.Empty;
@@ -54,7 +55,7 @@ internal readonly record struct DownloadAssetRequest
 
     public static Dictionary<string, DownloadAssetRequest> Build(IReadOnlyList<FileReplacementData> files,
         Func<string, bool> allowModel, Func<IEnumerable<string>, Xubc7TextureOutputPolicy> texturePolicy,
-        Func<string, bool>? requiresOriginal = null, CancellationToken token = default)
+        Func<string, bool>? requiresOriginal = null, CancellationToken token = default, bool preferXubc7 = false)
     {
         Dictionary<string, DownloadAssetRequest> result = new(files.Count, StringComparer.OrdinalIgnoreCase);
         foreach (var file in files)
@@ -63,7 +64,9 @@ internal readonly record struct DownloadAssetRequest
             if (file is null || string.IsNullOrWhiteSpace(file.Hash))
                 continue;
             var request = Create(file, allowModel, texturePolicy, requiresOriginal?.Invoke(file.Hash) == true);
-            result[file.Hash] = result.TryGetValue(file.Hash, out var existing) ? existing.Merge(request) : request;
+            if (result.TryGetValue(file.Hash, out var existing))
+                request = existing.Merge(request);
+            result[file.Hash] = request with { PreferXubc7 = preferXubc7 && request.CanUseXubc7 };
         }
         return result;
     }

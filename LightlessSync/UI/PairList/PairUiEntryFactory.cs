@@ -210,7 +210,7 @@ public sealed class PairUiEntryFactory
             uid,
             aliasOrUid,
             hasPreferredPermissions,
-            runtimeState.LastAppliedApproximateVramBytes,
+            runtimeState.Vram.VramThresholdBytes,
             runtimeState.Triangles?.Active ?? -1,
             heightDetails,
             config);

@@ -9,7 +9,7 @@ using LightlessSync.UI.PairList;
 
 namespace LightlessSync.UI;
 
-public partial class CompactUi
+internal partial class CompactUi
 {
     #region Folder Building
 
@@ -31,10 +31,6 @@ public partial class CompactUi
             config.ShowRecentSoundActivityInPairList);
 
         var allEntries = _pairUiEntryFactory.BuildCachedEntries(pairSnapshot, options, _pairUiEntries);
-
-        IReadOnlyList<PairUiEntry> filteredEntries = hasTextFilter
-            ? allEntries.Where(e => PassesFilter(e, filter)).ToList()
-            : allEntries;
 
         if ((config.ShowLightfinderPlayersInPairList || config.ShowLightfinderSyncshellsInPairList)
             && _broadcastService.IsBroadcasting)
@@ -66,13 +62,17 @@ public partial class CompactUi
             .OrderBy(g => g.GroupAliasOrGID, StringComparer.OrdinalIgnoreCase)
             .ToList();
 
-        var groupEntriesByGid = BuildGroupEntryLookup(allEntries);
-        var filteredGroupEntriesByGid = hasTextFilter
-            ? BuildGroupEntryLookup(filteredEntries)
-            : groupEntriesByGid;
-        var pairTagGroups = BuildTagMemberSets(_tagHandler.GetAllPairTagsSorted(), _tagHandler.GetOtherUidsForTag);
-        var syncshellTagGroups = BuildTagMemberSets(_tagHandler.GetAllSyncshellTagsSorted(), _tagHandler.GetOtherSyncshellsForTag);
-        var taggedPairUids = BuildTaggedPairUidSet(allEntries);
+        var pairTags = _tagHandler.GetAllPairTagsSorted();
+        Predicate<PairUiEntry>? matchesSearch = hasTextFilter ? entry => PassesFilter(entry, filter) : null;
+        if (hasTextFilter && (pairTags.Count != 0 || groupInfos.Count != 0))
+        {
+            var matchingEntries = new HashSet<PairUiEntry>(allEntries.Where(entry => PassesFilter(entry, filter)),
+                ReferenceEqualityComparer.Instance);
+            matchesSearch = matchingEntries.Count == allEntries.Count ? null : matchingEntries.Contains;
+        }
+
+        SyncshellMemberIndex? syncshellMembers = null;
+        var pairTagMembers = new PairTagMembership(pairTags, _serverManager.GetUidServerPairedUserTags(), allEntries);
         var taggedSyncshellIds = BuildTaggedSyncshellIdSet(groupInfos);
 
         if (showVisibleUsersSeparately)
@@ -80,9 +80,7 @@ public partial class CompactUi
             var allVisiblePairs = SortVisibleEntries(allEntries.Where(e => FilterVisibleUsers(e, showSyncshellUsersInVisible)), sortKey);
             if (allVisiblePairs.Count > 0)
             {
-                var filteredVisiblePairs = hasTextFilter
-                    ? SortVisibleEntries(filteredEntries.Where(e => FilterVisibleUsers(e, showSyncshellUsersInVisible)), sortKey)
-                    : allVisiblePairs;
+                var filteredVisiblePairs = PairFolderProjection.FilterOrdered(allVisiblePairs, matchesSearch);
                 AddTagFolder(rows, TagHandler.CustomVisibleTag, filteredVisiblePairs, allVisiblePairs, 0);
             }
         }
@@ -90,9 +88,7 @@ public partial class CompactUi
         var allTemporaryPairs = SortOnlineEntries(allEntries.Where(static entry => entry.IsTemporaryOnly), sortKey);
         if (allTemporaryPairs.Count > 0)
         {
-            var filteredTemporaryPairs = hasTextFilter
-                ? SortOnlineEntries(filteredEntries.Where(static entry => entry.IsTemporaryOnly), sortKey)
-                : allTemporaryPairs;
+            var filteredTemporaryPairs = PairFolderProjection.FilterOrdered(allTemporaryPairs, matchesSearch);
             AddTagFolder(rows, TagHandler.CustomTemporaryTag, filteredTemporaryPairs, allTemporaryPairs, 0);
         }
 
@@ -105,10 +101,8 @@ public partial class CompactUi
                 continue;
             }
 
-            var allGroupEntries = ResolveGroupEntries(groupEntriesByGid, group, applyFilters: false, showOfflineUsersSeparately, showSyncshellOfflineUsersSeparately, sortKey);
-            var filteredGroupEntries = ResolveGroupEntries(filteredGroupEntriesByGid, group, applyFilters: true, showOfflineUsersSeparately, showSyncshellOfflineUsersSeparately, sortKey);
             // Always create the folder so empty syncshells remain visible in the UI.
-            syncshellGroups.Add(new CompactSyncshellGroup(group.Group.GID, group, filteredGroupEntries, allGroupEntries));
+            syncshellGroups.Add(CreateSyncshellGroup(group.Group.GID, group));
         }
 
         // filter grouped syncshells
@@ -125,117 +119,88 @@ public partial class CompactUi
         }
 
         // filter tagged pairs
-        foreach (var tagGroup in pairTagGroups)
+        Predicate<PairUiEntry>? showTaggedMember = !showOfflineInCustomFolders && showOfflineUsersSeparately
+            ? entry => MatchesSearch(entry) && (entry.IsOnline || entry.IsPaused)
+            : matchesSearch;
+        foreach (var tag in pairTags)
         {
-            var allTagPairs = SortEntries(allEntries.Where(e => FilterTagUsers(e, tagGroup.Members)), sortKey);
-            // When enabled, custom folders show their offline members inline (instead of pushing them to the global Offline bucket).
-            var filteredTagPairs = SortEntries(filteredEntries.Where(e => FilterTagUsers(e, tagGroup.Members)
-                && (showOfflineInCustomFolders || FilterOnlineOrPausedSelf(e, showOfflineUsersSeparately))), sortKey);
-            AddTagFolder(rows, tagGroup.Name, filteredTagPairs, allTagPairs, 0);
+            var allTagPairs = SortEntries(pairTagMembers.GetMembers(tag), sortKey);
+            var filteredTagPairs = PairFolderProjection.FilterOrdered(allTagPairs, showTaggedMember);
+            AddTagFolder(rows, tag, filteredTagPairs, allTagPairs, 0);
         }
 
         // filter tagged syncshells
-        foreach (var syncshellTag in syncshellTagGroups)
+        foreach (var tag in _tagHandler.GetAllSyncshellTagsSorted())
         {
+            var taggedGroupIds = _tagHandler.GetOtherSyncshellsForTag(tag);
             var taggedSyncshellGroups = new List<CompactSyncshellGroup>();
             foreach (var group in groupInfos)
             {
-                if (!syncshellTag.Members.Contains(group.Group.GID))
+                if (!taggedGroupIds.Contains(group.Group.GID))
                 {
                     continue;
                 }
 
-                var allGroupEntries = ResolveGroupEntries(groupEntriesByGid, group, applyFilters: false, showOfflineUsersSeparately, showSyncshellOfflineUsersSeparately, sortKey);
-                var filteredGroupEntries = ResolveGroupEntries(filteredGroupEntriesByGid, group, applyFilters: true, showOfflineUsersSeparately, showSyncshellOfflineUsersSeparately, sortKey);
                 // Keep tagged syncshells rendered regardless of whether membership info has loaded.
-                taggedSyncshellGroups.Add(new CompactSyncshellGroup($"tag_{group.Group.GID}", group, filteredGroupEntries, allGroupEntries));
+                taggedSyncshellGroups.Add(CreateSyncshellGroup($"tag_{group.Group.GID}", group));
             }
 
-            AddSyncshellBundle(rows, $"__folder_{syncshellTag.Name}", syncshellTag.Name, taggedSyncshellGroups, 0);
+            AddSyncshellBundle(rows, $"__folder_{tag}", tag, taggedSyncshellGroups, 0);
         }
 
         // filter untagged pairs
-        var allOnlineNotTaggedPairs = SortEntries(allEntries.Where(e => FilterNotTaggedUsers(e, taggedPairUids)), sortKey);
-        if (allOnlineNotTaggedPairs.Count > 0 && showOfflineUsersSeparately)
+        var allUntagged = SortEntries(pairTagMembers.Untagged, sortKey);
+        if (allUntagged.Count > 0)
         {
-            var filteredOnlineEntries = SortOnlineEntries(filteredEntries.Where(e => FilterNotTaggedUsers(e, taggedPairUids) && FilterOnlineOrPausedSelf(e, showOfflineUsersSeparately)), sortKey);
-            AddTagFolder(rows, TagHandler.CustomOnlineTag, filteredOnlineEntries, allOnlineNotTaggedPairs, 0);
-        }
-        else if (allOnlineNotTaggedPairs.Count > 0 && !showOfflineUsersSeparately)
-        {
-            var onlineNotTaggedPairs = hasTextFilter
-                ? SortEntries(filteredEntries.Where(e => FilterNotTaggedUsers(e, taggedPairUids)), sortKey)
-                : allOnlineNotTaggedPairs;
-            AddTagFolder(rows, TagHandler.CustomAllTag, onlineNotTaggedPairs, allOnlineNotTaggedPairs, 0);
+            var drawnUntagged = showOfflineUsersSeparately
+                ? SortOnlineEntries(pairTagMembers.Untagged.Where(entry => MatchesSearch(entry) && (entry.IsOnline || entry.IsPaused)), sortKey)
+                : PairFolderProjection.FilterOrdered(allUntagged, matchesSearch);
+            AddTagFolder(rows, showOfflineUsersSeparately ? TagHandler.CustomOnlineTag : TagHandler.CustomAllTag,
+                drawnUntagged, allUntagged, 0);
         }
 
         if (showOfflineUsersSeparately)
         {
             // Tagged pairs shown offline inside their custom folder must not be duplicated in the global Offline bucket.
-            bool NotInCustomFolder(PairUiEntry e) => !showOfflineInCustomFolders || !taggedPairUids.Contains(e.DisplayEntry.Ident.UserId);
-            var allOfflinePairs = SortEntries(allEntries.Where(e => FilterOfflineUsers(e, showSyncshellOfflineUsersSeparately) && NotInCustomFolder(e)), sortKey);
-            if (allOfflinePairs.Count > 0)
-            {
-                var filteredOfflinePairs = hasTextFilter
-                    ? SortOfflineEntries(filteredEntries.Where(e => FilterOfflineUsers(e, showSyncshellOfflineUsersSeparately) && NotInCustomFolder(e)), sortKey)
-                    : allOfflinePairs;
-                AddTagFolder(rows, TagHandler.CustomOfflineTag, filteredOfflinePairs, allOfflinePairs, 0);
-            }
+            bool NotInCustomFolder(PairUiEntry e) => !showOfflineInCustomFolders || !pairTagMembers.IsTagged(e.Ident.UserId);
+            AddOfflineFolder(TagHandler.CustomOfflineTag,
+                allEntries.Where(e => FilterOfflineUsers(e, showSyncshellOfflineUsersSeparately) && NotInCustomFolder(e)));
 
             if (showSyncshellOfflineUsersSeparately)
-            {
-                var allOfflineSyncshellUsers = SortEntries(allEntries.Where(FilterOfflineSyncshellUsers), sortKey);
-                if (allOfflineSyncshellUsers.Count > 0)
-                {
-                    var filteredOfflineSyncshellUsers = hasTextFilter
-                        ? SortOfflineEntries(filteredEntries.Where(FilterOfflineSyncshellUsers), sortKey)
-                        : allOfflineSyncshellUsers;
-                    AddTagFolder(rows, TagHandler.CustomOfflineSyncshellTag, filteredOfflineSyncshellUsers, allOfflineSyncshellUsers, 0);
-                }
-            }
+                AddOfflineFolder(TagHandler.CustomOfflineSyncshellTag, allEntries.Where(FilterOfflineSyncshellUsers));
         }
 
         var unpairedAllEntries = SortEntries(allEntries.Where(e => e.IsOneSided), sortKey);
         if (unpairedAllEntries.Count > 0)
         {
-            var unpairedFiltered = hasTextFilter
-                ? SortEntries(filteredEntries.Where(e => e.IsOneSided), sortKey)
-                : unpairedAllEntries;
+            var unpairedFiltered = PairFolderProjection.FilterOrdered(unpairedAllEntries, matchesSearch);
             AddTagFolder(rows, TagHandler.CustomUnpairedTag, unpairedFiltered, unpairedAllEntries, 0);
         }
 
         return ApplyFolderOrder(rows);
-    }
 
-    private static List<TagMemberSet> BuildTagMemberSets(IReadOnlyCollection<string> tags, Func<string, IReadOnlySet<string>> resolveMembers)
-    {
-        var tagGroups = new List<TagMemberSet>(tags.Count);
-        foreach (var tag in tags)
+        void AddOfflineFolder(string tag, IEnumerable<PairUiEntry> entries)
         {
-            tagGroups.Add(new TagMemberSet(tag, resolveMembers(tag)));
+            var ordered = SortOfflineEntries(entries, sortKey);
+            if (ordered.Count != 0)
+                AddTagFolder(rows, tag, PairFolderProjection.FilterOrdered(ordered, matchesSearch), ordered, 0);
         }
 
-        return tagGroups;
-    }
+        bool MatchesSearch(PairUiEntry entry) => matchesSearch is null || matchesSearch(entry);
 
-    private HashSet<string> BuildTaggedPairUidSet(IEnumerable<PairUiEntry> entries)
-    {
-        var taggedUids = new HashSet<string>(StringComparer.Ordinal);
-        foreach (var entry in entries)
+        bool ShowSyncshellMember(PairUiEntry entry)
+            => MatchesSearch(entry)
+                && (!showOfflineUsersSeparately || !FilterOfflineUsers(entry, showSyncshellOfflineUsersSeparately))
+                && (!showSyncshellOfflineUsersSeparately || !FilterOfflineSyncshellUsers(entry));
+
+        CompactSyncshellGroup CreateSyncshellGroup(string id, GroupFullInfoDto group)
         {
-            if (!entry.IsDirectlyPaired || entry.IsOneSided)
-            {
-                continue;
-            }
-
-            var uid = entry.DisplayEntry.Ident.UserId;
-            if (_tagHandler.HasAnyPairTag(uid))
-            {
-                taggedUids.Add(uid);
-            }
+            syncshellMembers ??= new SyncshellMemberIndex(allEntries, sortKey,
+                matchesSearch is null && !showOfflineUsersSeparately && !showSyncshellOfflineUsersSeparately
+                    ? null : ShowSyncshellMember);
+            var (all, drawn) = syncshellMembers.Get(group);
+            return new CompactSyncshellGroup(id, group, drawn, all);
         }
-
-        return taggedUids;
     }
 
     private HashSet<string> BuildTaggedSyncshellIdSet(IEnumerable<GroupFullInfoDto> groups)
@@ -296,19 +261,8 @@ public partial class CompactUi
         return !string.IsNullOrEmpty(entry.Note) ? entry.Note : (entry.AliasOrUid ?? string.Empty);
     }
 
-    private static bool FilterOnlineOrPausedSelf(PairUiEntry entry, bool showOfflineUsersSeparately)
-        => entry.IsOnline || entry.IsPaused || !showOfflineUsersSeparately;
-
     private static bool FilterVisibleUsers(PairUiEntry entry, bool showSyncshellUsersInVisible)
         => entry.IsVisible && entry.IsOnline && (entry.IsTemporaryOnly || showSyncshellUsersInVisible || entry.IsDirectlyPaired);
-
-    private static bool FilterTagUsers(PairUiEntry entry, IReadOnlySet<string> taggedUids)
-        => entry.IsDirectlyPaired && !entry.IsOneSided && taggedUids.Contains(entry.DisplayEntry.Ident.UserId);
-
-    private static bool FilterNotTaggedUsers(PairUiEntry entry, IReadOnlySet<string> taggedUids)
-        => entry.IsDirectlyPaired
-            && !entry.IsOneSided
-            && !taggedUids.Contains(entry.DisplayEntry.Ident.UserId);
 
     private static bool FilterNotTaggedSyncshells(
         GroupFullInfoDto group,
@@ -341,8 +295,6 @@ public partial class CompactUi
         IEnumerable<PairUiEntry> entries,
         Func<PairUiEntry, string> sortKey)
     {
-        var entryList = entries.ToList();
-
         var sortMode = _configService.Current.VisiblePairSortMode;
         if (!_configService.Current.ShowRecentSoundActivityInPairList
             && sortMode == VisiblePairSortMode.RecentSoundActivity)
@@ -353,28 +305,25 @@ public partial class CompactUi
         return sortMode switch
         {
             VisiblePairSortMode.VramUsage =>
-                SortVisibleByStatus(entryList, e => SortByMetric(e, x => _pairUiEntryFactory.GetPerformance(x).State.GetVramBytes(preferEffective: false), sortKey)),
+                SortByMetric(entries, x => _pairUiEntryFactory.GetPerformance(x).State.Vram.ApproximateVramBytes, sortKey),
 
             VisiblePairSortMode.EffectiveVramUsage =>
-                SortVisibleByStatus(entryList, e => SortByMetric(e, x => _pairUiEntryFactory.GetPerformance(x).State.GetVramBytes(preferEffective: true), sortKey)),
+                SortByMetric(entries, x => _pairUiEntryFactory.GetPerformance(x).State.Vram.GetVramUsage(preferEffective: true).Bytes, sortKey),
 
             VisiblePairSortMode.TriangleCount =>
-                SortVisibleByStatus(entryList, e => SortByMetric(e, x => _pairUiEntryFactory.GetPerformance(x).State.Triangles?.Active ?? -1, sortKey)),
+                SortByMetric(entries, x => _pairUiEntryFactory.GetPerformance(x).State.Triangles?.Active ?? -1, sortKey),
 
-            VisiblePairSortMode.Alphabetical =>
-                SortVisibleByStatus(entryList, e => SortAlphabetically(e, descending: false, sortKey)),
-
-            VisiblePairSortMode.AlphhabeticalDecending =>
-                SortVisibleByStatus(entryList, e => SortAlphabetically(e, descending: true, sortKey)),
+            VisiblePairSortMode.Alphabetical => SortAlphabetically(entries, descending: false, sortKey),
+            VisiblePairSortMode.AlphhabeticalDecending => SortAlphabetically(entries, descending: true, sortKey),
 
             VisiblePairSortMode.PreferredDirectPairs =>
-                SortVisibleByStatus(entryList, e => SortByPreferred(e, sortKey)),
+                SortByPreferred(entries, sortKey).ToList(),
 
             VisiblePairSortMode.RecentSoundActivity =>
-                SortByRecentSoundActivity(entryList, sortKey),
+                SortByRecentSoundActivity(entries, sortKey),
 
             _ =>
-                SortVisibleByStatus(entryList, e => SortEntries(e, sortKey)),
+                SortEntries(entries, sortKey),
         };
     }
 
@@ -382,7 +331,6 @@ public partial class CompactUi
         IEnumerable<PairUiEntry> entries,
         Func<PairUiEntry, string> sortKey)
     {
-        var entryList = entries.ToList();
         var sortMode = _configService.Current.OnlinePairSortMode;
         if (!_configService.Current.ShowRecentSoundActivityInPairList
             && sortMode == OnlinePairSortMode.RecentSoundActivity)
@@ -392,12 +340,12 @@ public partial class CompactUi
 
         return sortMode switch
         {
-            OnlinePairSortMode.Alphabetical => SortAlphabetically(entryList, descending: false, sortKey),
-            OnlinePairSortMode.AlphhabeticalDecending => SortAlphabetically(entryList, descending: true, sortKey),
-            OnlinePairSortMode.PreferredDirectPairs => SortByPreferred(entryList, sortKey).ToList(),
-            OnlinePairSortMode.PreferredNotes => SortByNotes(entryList, sortKey).ToList(),
-            OnlinePairSortMode.RecentSoundActivity => SortByRecentSoundActivity(entryList, sortKey),
-            _ => SortEntries(entryList, sortKey),
+            OnlinePairSortMode.Alphabetical => SortAlphabetically(entries, descending: false, sortKey),
+            OnlinePairSortMode.AlphhabeticalDecending => SortAlphabetically(entries, descending: true, sortKey),
+            OnlinePairSortMode.PreferredDirectPairs => SortByPreferred(entries, sortKey).ToList(),
+            OnlinePairSortMode.PreferredNotes => SortByNotes(entries, sortKey).ToList(),
+            OnlinePairSortMode.RecentSoundActivity => SortByRecentSoundActivity(entries, sortKey),
+            _ => SortEntries(entries, sortKey),
         };
     }
 
@@ -405,40 +353,14 @@ public partial class CompactUi
         IEnumerable<PairUiEntry> entries,
         Func<PairUiEntry, string> sortKey)
     {
-        var entryList = entries.ToList();
-
         return _configService.Current.OfflinePairSortMode switch
         {
-            OfflinePairSortMode.Alphabetical => SortAlphabetically(entryList, descending: false, sortKey),
-            OfflinePairSortMode.AlphabeticalDescending => SortAlphabetically(entryList, descending: true, sortKey),
-            OfflinePairSortMode.PreferredDirectPairs => SortByPreferred(entryList, sortKey).ToList(),
-            OfflinePairSortMode.PerferredNotes => SortByNotes(entryList, sortKey).ToList(),
-            _ => SortEntries(entryList, sortKey),
+            OfflinePairSortMode.Alphabetical => SortAlphabetically(entries, descending: false, sortKey),
+            OfflinePairSortMode.AlphabeticalDescending => SortAlphabetically(entries, descending: true, sortKey),
+            OfflinePairSortMode.PreferredDirectPairs => SortByPreferred(entries, sortKey).ToList(),
+            OfflinePairSortMode.PerferredNotes => SortByNotes(entries, sortKey).ToList(),
+            _ => SortEntries(entries, sortKey),
         };
-    }
-
-    private static List<PairUiEntry> SortVisibleByStatus(
-        IEnumerable<PairUiEntry> entries,
-        Func<IEnumerable<PairUiEntry>, IEnumerable<PairUiEntry>> sortWithinStatus)
-    {
-        var online = new List<PairUiEntry>();
-        var offline = new List<PairUiEntry>();
-        foreach (var entry in entries)
-        {
-            if (entry.IsOnline)
-            {
-                online.Add(entry);
-            }
-            else
-            {
-                offline.Add(entry);
-            }
-        }
-
-        var result = new List<PairUiEntry>(online.Count + offline.Count);
-        result.AddRange(sortWithinStatus(online));
-        result.AddRange(sortWithinStatus(offline));
-        return result;
     }
 
     private static List<PairUiEntry> SortAlphabetically(
@@ -451,15 +373,15 @@ public partial class CompactUi
             : entries.OrderBy(sortKey, StringComparer.OrdinalIgnoreCase).ToList();
     }
 
-    private static IEnumerable<PairUiEntry> SortByMetric(
+    private static List<PairUiEntry> SortByMetric(
         IEnumerable<PairUiEntry> entries,
         Func<PairUiEntry, long> selector,
         Func<PairUiEntry, string> sortKey)
     {
         return entries
-            .OrderByDescending(entry => selector(entry) >= 0)
-            .ThenByDescending(selector)
-            .ThenBy(sortKey, StringComparer.OrdinalIgnoreCase);
+            .OrderByDescending(selector)
+            .ThenBy(sortKey, StringComparer.OrdinalIgnoreCase)
+            .ToList();
     }
 
     private static IEnumerable<PairUiEntry> SortByPreferred(
@@ -490,82 +412,6 @@ public partial class CompactUi
             .ThenByDescending(entry => entry.IsOnline)
             .ThenBy(sortKey, StringComparer.OrdinalIgnoreCase)
             .ToList();
-    }
-
-    private List<PairUiEntry> SortGroupEntries(
-        IEnumerable<PairUiEntry> entries,
-        GroupFullInfoDto group,
-        Func<PairUiEntry, string> sortKey)
-    {
-        return entries
-            .OrderByDescending(e => e.IsOnline)
-            .ThenBy(e => GroupSortWeight(e, group))
-            .ThenBy(sortKey, StringComparer.OrdinalIgnoreCase)
-            .ToList();
-    }
-
-    private int GroupSortWeight(PairUiEntry entry, GroupFullInfoDto group)
-    {
-        if (string.Equals(entry.DisplayEntry.Ident.UserId, group.OwnerUID, StringComparison.Ordinal))
-        {
-            return 0;
-        }
-
-        if (group.GroupPairUserInfos.TryGetValue(entry.DisplayEntry.Ident.UserId, out var info))
-        {
-            if (info.IsModerator()) return 1;
-            if (info.IsPinned()) return 2;
-        }
-
-        return entry.IsVisible ? 3 : 4;
-    }
-
-    private static Dictionary<string, List<PairUiEntry>> BuildGroupEntryLookup(IEnumerable<PairUiEntry> entries)
-    {
-        var groupEntries = new Dictionary<string, List<PairUiEntry>>(StringComparer.Ordinal);
-        foreach (var entry in entries)
-        {
-            foreach (var group in entry.DisplayEntry.Groups)
-            {
-                if (!groupEntries.TryGetValue(group.Group.GID, out var groupList))
-                {
-                    groupList = [];
-                    groupEntries[group.Group.GID] = groupList;
-                }
-
-                groupList.Add(entry);
-            }
-        }
-
-        return groupEntries;
-    }
-
-    private List<PairUiEntry> ResolveGroupEntries(
-        IReadOnlyDictionary<string, List<PairUiEntry>> groupEntriesByGid,
-        GroupFullInfoDto group,
-        bool applyFilters,
-        bool showOfflineUsersSeparately,
-        bool showSyncshellOfflineUsersSeparately,
-        Func<PairUiEntry, string> sortKey)
-    {
-        if (!groupEntriesByGid.TryGetValue(group.Group.GID, out var groupEntries))
-        {
-            return [];
-        }
-
-        IEnumerable<PairUiEntry> entries = groupEntries;
-
-        if (applyFilters && showOfflineUsersSeparately)
-        {
-            entries = entries.Where(entry => !FilterOfflineUsers(entry, showSyncshellOfflineUsersSeparately));
-        }
-
-        if (applyFilters && showSyncshellOfflineUsersSeparately)
-        {
-            entries = entries.Where(entry => !FilterOfflineSyncshellUsers(entry));
-        }
-
-        return SortGroupEntries(entries, group, sortKey);
     }
 
     #endregion

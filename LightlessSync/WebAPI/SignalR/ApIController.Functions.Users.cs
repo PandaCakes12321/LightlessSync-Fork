@@ -264,12 +264,10 @@ public partial class ApiController
                 Pairs = [.. pairs],
             };
         }
-        catch (HubException) when (!session.Lifetime.IsCancellationRequested)
+        catch (HubException) when (emptyClaim.Source == TemporarySyncSource.Party && !session.Lifetime.IsCancellationRequested)
         {
-            // Clear is intentionally not rate limited, but the server rejects
-            // it when the claim already expired or never committed. A
-            // revisioned empty replacement confirms the desired state and
-            // returns the repair snapshot in that ambiguous case.
+            // Older servers can reject a clear when the claim has already expired.
+            // An empty replacement returns the repair snapshot for those servers.
             return await TemporarySyncUpdateClaimsV2(
                 session,
                 emptyClaim,

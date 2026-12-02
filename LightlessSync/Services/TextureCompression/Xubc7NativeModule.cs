@@ -415,6 +415,8 @@ internal static class Xubc7NativeModule
             GetLastError = Export<LightlessXubc7GetLastErrorDelegate>("LightlessXubc7_GetLastError");
             CreateDecoder = Export<LightlessXubc7CreateBc7DecoderDelegate>("LightlessXubc7_CreateBc7Decoder");
             DecodePrefix = Export<LightlessXubc7DecodeBc7PrefixDelegate>("LightlessXubc7_DecodeBc7Prefix");
+            if (NativeLibrary.TryGetExport(library, "LightlessXubc7_DecodeBc7PrefixAssisted", out nint assisted))
+                DecodePrefixAssisted = Marshal.GetDelegateForFunctionPointer<LightlessXubc7DecodeBc7PrefixDelegate>(assisted);
             FreeDecoder = Export<LightlessXubc7FreeBufferDelegate>("LightlessXubc7_FreeBc7Decoder");
             _ = Export<LightlessXubc7GetVersionDelegate>("LightlessXubc7_GetVersion")();
 
@@ -427,6 +429,7 @@ internal static class Xubc7NativeModule
         internal LightlessXubc7GetLastErrorDelegate GetLastError { get; }
         internal LightlessXubc7CreateBc7DecoderDelegate CreateDecoder { get; }
         internal LightlessXubc7DecodeBc7PrefixDelegate DecodePrefix { get; }
+        internal LightlessXubc7DecodeBc7PrefixDelegate? DecodePrefixAssisted { get; }
         internal LightlessXubc7FreeBufferDelegate FreeDecoder { get; }
 
         internal string GetLastErrorText()
@@ -442,6 +445,7 @@ internal static class Xubc7NativeModule
     {
         private readonly Xubc7NativeBindings _native;
         private readonly int _inputLength;
+        private readonly int _inputCapacity;
         private readonly int _firstMip;
         private readonly byte* _input;
         private int _availableBytes;
@@ -450,7 +454,7 @@ internal static class Xubc7NativeModule
         private bool _complete;
         private bool _disposed;
 
-        internal StreamingDecoder(int inputLength, int firstMip)
+        internal StreamingDecoder(int inputLength, int firstMip, int? prefixLength = null)
         {
             ArgumentOutOfRangeException.ThrowIfNegativeOrZero(inputLength);
             ArgumentOutOfRangeException.ThrowIfNegative(firstMip);
@@ -458,18 +462,29 @@ internal static class Xubc7NativeModule
             if (!TryGetBindings(out _native, out string? reason))
                 throw new InvalidDataException(reason);
             _inputLength = inputLength;
+            _inputCapacity = prefixLength ?? inputLength;
+            if (_inputCapacity is <= 0 || _inputCapacity > inputLength)
+                throw new ArgumentOutOfRangeException(nameof(prefixLength));
             _firstMip = firstMip;
-            _input = (byte*)NativeMemory.Alloc((nuint)inputLength);
+            _input = (byte*)NativeMemory.Alloc((nuint)_inputCapacity);
         }
 
         internal Xubc7Bc7Buffer Output => _complete && !_disposed && _output is not null
             ? _output : throw new InvalidDataException("XUBC7 mip decoding is incomplete.");
 
-        internal void Append(ReadOnlySpan<byte> bytes)
+        internal bool CanAssist => !_complete && _native.DecodePrefixAssisted is not null
+            && _output is { } output && Math.Max(output.Width, output.Height) >= 2048;
+
+        internal void Append(ReadOnlySpan<byte> bytes, bool assist = false)
         {
             ObjectDisposedException.ThrowIf(_disposed, this);
-            if (bytes.Length > _inputLength - _availableBytes)
+            if (bytes.Length > _inputCapacity - _availableBytes)
                 throw new InvalidDataException("XUBC7 input exceeded its declared length.");
+            if (_complete)
+            {
+                _availableBytes += bytes.Length;
+                return;
+            }
             bytes.CopyTo(new Span<byte>(_input + _availableBytes, bytes.Length));
             _availableBytes += bytes.Length;
             if (_decoder == 0)
@@ -492,7 +507,8 @@ internal static class Xubc7NativeModule
                 }
             }
 
-            int result = _native.DecodePrefix(_decoder, (nuint)_availableBytes);
+            var decode = assist ? _native.DecodePrefixAssisted ?? _native.DecodePrefix : _native.DecodePrefix;
+            int result = decode(_decoder, (nuint)_availableBytes);
             if (result == 0)
                 throw new InvalidDataException(_native.GetLastErrorText());
             _complete = result == 2;

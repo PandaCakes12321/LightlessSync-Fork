@@ -30,14 +30,13 @@ using LightlessSync.WebAPI;
 using LightlessSync.WebAPI.Files;
 using LightlessSync.WebAPI.SignalR.Utils;
 using Microsoft.Extensions.Logging;
-using System.Collections.Concurrent;
 using System.Globalization;
 using System.Numerics;
 using System.Reflection;
 
 namespace LightlessSync.UI;
 
-public partial class CompactUi : WindowMediatorSubscriberBase
+internal partial class CompactUi : WindowMediatorSubscriberBase
 {
     #region Constants
 
@@ -63,7 +62,6 @@ public partial class CompactUi : WindowMediatorSubscriberBase
 
     #endregion
 
-    private readonly record struct TagMemberSet(string Name, IReadOnlySet<string> Members);
 
     private enum CompactMainSection
     {
@@ -135,7 +133,7 @@ public partial class CompactUi : WindowMediatorSubscriberBase
 
     #region State
 
-    private readonly ConcurrentDictionary<string, DownloadUiTrackedEntry> _currentDownloads = new(StringComparer.Ordinal);
+    private readonly DownloadUiState _downloadUiState;
     private CompactPairList _pairList = CompactPairList.Empty;
     private readonly PairUiEntryCache _pairUiEntries = new();
     private readonly PairListRefreshState _pairListRefresh = new();
@@ -176,6 +174,7 @@ public partial class CompactUi : WindowMediatorSubscriberBase
         ServerConfigurationManager serverManager,
         LightlessMediator mediator,
         FileUploadManager fileTransferManager,
+        DownloadUiState downloadUiState,
         TagHandler tagHandler,
         PairUiEntryFactory pairUiEntryFactory,
         PairLocationIndicatorRenderer pairLocationIndicator,
@@ -222,6 +221,7 @@ public partial class CompactUi : WindowMediatorSubscriberBase
         _pairUiService = pairUiService;
         _serverManager = serverManager;
         _fileTransferManager = fileTransferManager;
+        _downloadUiState = downloadUiState;
         _tagHandler = tagHandler;
         _pairUiEntryFactory = pairUiEntryFactory;
         _pairLocationIndicator = pairLocationIndicator;
@@ -313,26 +313,6 @@ public partial class CompactUi : WindowMediatorSubscriberBase
             _zoneChatUi.IsOpen = false;
             _lightFinderPanel.Open();
         });
-        Mediator.Subscribe<DownloadStartedMessage>(this, msg =>
-        {
-            _currentDownloads[msg.DownloadKey] = new DownloadUiTrackedEntry(
-                msg.Handler,
-                msg.OwnerKey,
-                msg.DisplayName,
-                msg.DownloadStatus,
-                msg.Progress);
-        });
-        Mediator.Subscribe<DownloadFinishedMessage>(this, msg => _currentDownloads.TryRemove(msg.DownloadKey, out _));
-        Mediator.Subscribe<DownloadClearedMessage>(this, msg =>
-        {
-            if (string.IsNullOrWhiteSpace(msg.DownloadKey))
-            {
-                _currentDownloads.Clear();
-                return;
-            }
-
-            _currentDownloads.TryRemove(msg.DownloadKey, out _);
-        });
         Mediator.Subscribe<RefreshUiMessage>(this, message => InvalidatePairEntries(message.PairUid, immediate: message.PairUid is null));
         Mediator.Subscribe<PairListFolderStyleChangedMessage>(this, _ => InvalidatePairList(immediate: true));
         Mediator.Subscribe<PairDataChangedMessage>(this, _ => InvalidatePairEntries());
@@ -379,7 +359,6 @@ public partial class CompactUi : WindowMediatorSubscriberBase
     protected override void DrawInternal()
     {
         using var profile = LightlessProfiler.Measure(ProfileZone.MainUIDraw);
-        PruneInvalidDownloads();
         _idDisplayHandler.BeginQuickProfileHoverFrame();
 
         var drawList = ImGui.GetWindowDrawList();
@@ -507,19 +486,6 @@ public partial class CompactUi : WindowMediatorSubscriberBase
             _lastSize = size;
             _lastPosition = pos;
             Mediator.Publish(new CompactUiBoundsChangedMessage(_lastSize, _lastPosition));
-        }
-    }
-
-    private void PruneInvalidDownloads()
-    {
-        foreach (var entry in _currentDownloads)
-        {
-            if (entry.Value.Progress.GetSnapshot().StatusCount > 0)
-            {
-                continue;
-            }
-
-            _currentDownloads.TryRemove(entry.Key, out _);
         }
     }
 
@@ -1317,21 +1283,8 @@ public partial class CompactUi : WindowMediatorSubscriberBase
 
     private OptimizationSummaryCard.DownloadSummary GetDownloadSummary()
     {
-        long totalBytes = 0;
-        long transferredBytes = 0;
-        int totalFiles = 0;
-        int transferredFiles = 0;
-
-        foreach (var kvp in _currentDownloads)
-        {
-            var metrics = kvp.Value.Progress.GetSnapshot().Metrics;
-            totalBytes += metrics.TotalBytes;
-            transferredBytes += metrics.TransferredBytes;
-            totalFiles += metrics.TotalFiles;
-            transferredFiles += metrics.TransferredFiles;
-        }
-
-        return new OptimizationSummaryCard.DownloadSummary(totalFiles, transferredFiles, transferredBytes, totalBytes);
+        var totals = _downloadUiState.GetDownloadTotals();
+        return new(totals.TotalFiles, totals.TransferredFiles, totals.TransferredBytes, totals.TotalBytes);
     }
 
     #endregion

@@ -85,78 +85,65 @@ internal sealed class FileResourceMaterializer(
     public async Task<FileResourceMaterialization> MaterializeAsync(IEnumerable<string> hashes, string? ownerUid,
         DownloadPriority priority, CancellationToken cancellationToken)
     {
-        var normalizedHashes = NormalizeHashes(hashes);
-        var operationLease = await cacheLeases.AcquireAsync(normalizedHashes, cancellationToken).ConfigureAwait(false);
+        var lease = await cacheLeases.AcquireAsync(hashes, cancellationToken).ConfigureAwait(false);
 
         try
         {
-            var missingHashes = normalizedHashes
-                .Where(hash => cache.ResolveVerifiedPath(hash) is null && !downloader.IsForbidden(hash))
-                .ToList();
-
+            var orderedHashes = lease.Hashes.ToArray();
+            Array.Sort(orderedHashes, StringComparer.Ordinal);
+            var pathsByHash = new Dictionary<string, string>(StringComparer.Ordinal);
+            var statusByHash =
+                new Dictionary<string, FileResourceMaterializationStatus>(orderedHashes.Length, StringComparer.Ordinal);
+            var missingHashes = ResolvePaths(collectMissing: true);
             var downloadResult = DownloadExecutionResult.Completed;
-            if (missingHashes.Count > 0)
+            if (missingHashes is not null)
             {
                 downloadResult = await downloader.DownloadHashesAsync(missingHashes, ownerUid, priority, cancellationToken)
                     .ConfigureAwait(false);
+                pathsByHash.Clear();
+                statusByHash.Clear();
+                ResolvePaths(collectMissing: false);
             }
 
-            var pathsByHash = new Dictionary<string, string>(StringComparer.Ordinal);
-            var statusByHash =
-                new Dictionary<string, FileResourceMaterializationStatus>(normalizedHashes.Length, StringComparer.Ordinal);
-            foreach (var hash in normalizedHashes)
+            foreach (var path in pathsByHash.Values)
+                cache.Touch(path);
+
+            cancellationToken.ThrowIfCancellationRequested();
+            if (pathsByHash.Count != orderedHashes.Length)
             {
-                if (TryResolve(hash, pathsByHash))
-                {
-                    statusByHash.Add(hash, FileResourceMaterializationStatus.Ready);
-                }
-                else if (downloader.IsForbidden(hash))
-                {
-                    statusByHash.Add(hash, FileResourceMaterializationStatus.Forbidden);
-                }
-                else
-                {
-                    statusByHash.Add(hash, FileResourceMaterializationStatus.Missing);
-                }
+                var retained = await cacheLeases.AcquireAsync(pathsByHash.Keys, cancellationToken).ConfigureAwait(false);
+                lease.Dispose();
+                lease = retained;
             }
 
-            var retainedLease = await cacheLeases.AcquireAsync(pathsByHash.Keys, cancellationToken).ConfigureAwait(false);
-            await operationLease.DisposeAsync();
-            return new FileResourceMaterialization(pathsByHash, statusByHash, retainedLease, downloadResult.FailureKind);
+            return new FileResourceMaterialization(pathsByHash, statusByHash, lease, downloadResult.FailureKind);
+
+            List<string>? ResolvePaths(bool collectMissing)
+            {
+                List<string>? missing = null;
+                foreach (var hash in orderedHashes)
+                {
+                    var path = cache.ResolveVerifiedPath(hash);
+                    if (!string.IsNullOrWhiteSpace(path))
+                    {
+                        pathsByHash.Add(hash, path);
+                        statusByHash.Add(hash, FileResourceMaterializationStatus.Ready);
+                        continue;
+                    }
+
+                    bool forbidden = downloader.IsForbidden(hash);
+                    statusByHash.Add(hash, forbidden ? FileResourceMaterializationStatus.Forbidden : FileResourceMaterializationStatus.Missing);
+                    if (collectMissing && !forbidden)
+                        (missing ??= []).Add(hash);
+                }
+
+                return missing;
+            }
         }
         catch
         {
-            await operationLease.DisposeAsync();
+            lease.Dispose();
             throw;
         }
-    }
-
-    private bool TryResolve(string hash, Dictionary<string, string> pathsByHash)
-    {
-        var path = cache.ResolveVerifiedPath(hash);
-        if (string.IsNullOrWhiteSpace(path))
-        {
-            return false;
-        }
-
-        cache.Touch(path);
-        pathsByHash.Add(hash, path);
-        return true;
-    }
-
-    private static string[] NormalizeHashes(IEnumerable<string> hashes)
-    {
-        HashSet<string> normalized = new(StringComparer.Ordinal);
-        foreach (var hash in hashes)
-        {
-            if (!FileCacheKey.TryNormalizeHash(hash, out var normalizedHash))
-            {
-                throw new ArgumentException("Resource hashes must contain 40 or 64 hexadecimal characters.", nameof(hashes));
-            }
-
-            normalized.Add(normalizedHash);
-        }
-
-        return [.. normalized.Order(StringComparer.Ordinal)];
     }
 }

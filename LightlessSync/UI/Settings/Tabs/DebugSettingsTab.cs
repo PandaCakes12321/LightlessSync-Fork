@@ -691,15 +691,11 @@ public sealed class DebugSettingsTab
             return;
         }
 
-        var tuning = FileDownloadManager.BuildDirectDownloadDebugSnapshot(_ctx.ConfigService.Current);
         ImGui.TextUnformatted($"Entries: {snapshot.Count}");
         ImGui.TextUnformatted($"Blacklist window: {ShardHealthTracker.HostBlacklistDuration.TotalMinutes:0} min");
+        ImGui.TextUnformatted($"Body read timeout: {FileHttpResponseReader.NoProgressTimeout.TotalSeconds:0}s");
         ImGui.TextUnformatted(
-            $"Stall detection: {tuning.NoProgressTimeout.TotalSeconds:0}s no-progress, {tuning.ThroughputWindow.TotalSeconds:0}s window");
-        ImGui.TextUnformatted(
-            $"Min throughput: {FormatBytesPerSecond(tuning.MinBytesPerSecond)} (files >= {FormatBytes(tuning.MinTrackedBytes)})");
-        ImGui.TextUnformatted(
-            $"Seeding: {tuning.MinSeedPercent}-{tuning.MaxSeedPercent}% based on pull/(has+pull)");
+            $"Seeding: {FileDownloadManager.MinPullThroughSeedPercent}-{FileDownloadManager.MaxPullThroughSeedPercent}% based on pull/(has+pull)");
 
         if (ImGui.BeginTable("##shardHealthTable", 6, ImGuiTableFlags.RowBg | ImGuiTableFlags.SizingStretchProp | ImGuiTableFlags.ScrollY))
         {
@@ -1006,8 +1002,7 @@ public sealed class DebugSettingsTab
         }
         else if (_ctx.UiShared.IconTextButton(FontAwesomeIcon.Copy, "Copy Pair Diagnostics##pairDebugCopy"))
         {
-            string diagnostics = SettingsHelper.BuildPairDiagnosticsText(pair, snapshot, _ctx.EventAggregator);
-            _pairClipboardTask = PreparePairClipboardAsync(pair, debugInfo, diagnostics);
+            _pairClipboardTask = PreparePairClipboardAsync(pair, debugInfo, snapshot);
         }
 
         UiSharedService.AttachToolTip("Copies the current pair diagnostics (including Penumbra collection dump) to the clipboard.");
@@ -1074,8 +1069,9 @@ public sealed class DebugSettingsTab
         if (ImGui.BeginTable("##pairDebugDataStats", 2, ImGuiTableFlags.SizingStretchProp))
         {
             DrawPairPropertyRow("Last Data Size", FormatBytes(pair.LastAppliedDataBytes));
-            DrawPairPropertyRow("Approx. VRAM", FormatBytes(pair.LastAppliedApproximateVRAMBytes));
-            DrawPairPropertyRow("Effective VRAM", FormatBytes(pair.LastAppliedApproximateEffectiveVRAMBytes));
+            var vram = pair.LastAppliedVram;
+            DrawPairPropertyRow("Approx. VRAM", UiPerformanceText.FormatVramBytes(vram.ApproximateVramBytes, vram.IsOriginalVramPartial));
+            DrawPairPropertyRow("Effective VRAM", FormatBytes(vram.ApproximateEffectiveVramBytes));
             PairTriangleMetrics? triangles = pair.Triangles;
             DrawPairPropertyRow("Active Triangles", triangles?.Active.ToString(CultureInfo.InvariantCulture) ?? "n/a");
             DrawPairPropertyRow("Before Decimation", triangles?.BeforeDecimation?.ToString(CultureInfo.InvariantCulture) ?? "n/a");
@@ -1204,13 +1200,10 @@ public sealed class DebugSettingsTab
         DrawPairEventLog(pair);
     }
 
-    private Task<string?> PreparePairClipboardAsync(Pair pair, PairDebugInfo debugInfo, string? diagnostics = null)
-        => Task.Run(async () =>
-        {
-            var dump = await SettingsHelper.BuildPenumbraCollectionDumpAsync(pair, debugInfo, _ctx.IpcManager, _ctx.Logger)
-                .ConfigureAwait(false);
-            return diagnostics is null ? dump : diagnostics + (dump is null ? string.Empty : dump + Environment.NewLine);
-        });
+    private Task<string?> PreparePairClipboardAsync(Pair pair, PairDebugInfo debugInfo, PairCollectionView? snapshot = null)
+        => Task.Run(async () => snapshot is null
+            ? await SettingsHelper.BuildPenumbraCollectionDumpAsync(pair, debugInfo, _ctx.IpcManager, _ctx.Logger).ConfigureAwait(false)
+            : await SettingsHelper.BuildPairDiagnosticsTextAsync(_ctx, pair, snapshot).ConfigureAwait(false));
 
     private string? TakePairClipboardResult()
     {

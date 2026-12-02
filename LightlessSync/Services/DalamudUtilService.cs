@@ -57,7 +57,7 @@ public class DalamudUtilService : IHostedService, IMediatorSubscriber
     private uint _lastZone = 0;
     private ushort _lastWorldId = 0;
     private uint _lastMapId = 0;
-    private bool _sentBetweenAreas = false;
+    private bool _zoneTransitionActive;
     private long _pairApplyBlockedUntilTick = 0;
     private string _hashedCid = string.Empty;
     private bool _isZoning;
@@ -350,7 +350,8 @@ public class DalamudUtilService : IHostedService, IMediatorSubscriber
     public bool IsGameUiHidden => _gameGui.GameUiHidden;
     public bool IsLoggedIn { get; private set; }
     public bool IsOnFrameworkThread => _framework.IsInFrameworkUpdateThread;
-    public bool IsZoning => IsOnFrameworkThread ? ReadIsZoning() : Volatile.Read(ref _isZoning);
+    public bool IsZoning => Volatile.Read(ref _zoneTransitionActive)
+        || (IsOnFrameworkThread ? ReadIsZoning() : Volatile.Read(ref _isZoning));
 
     private bool ReadIsZoning()
         => _condition[ConditionFlag.BetweenAreas] || _condition[ConditionFlag.BetweenAreas51];
@@ -1258,6 +1259,8 @@ public class DalamudUtilService : IHostedService, IMediatorSubscriber
             InitializeClientLogin(localPlayer);
         }
 
+        UpdateZoneTransition(_isZoning);
+
         if (localPlayer != null && ((GameObject*)localPlayer)->IsDead() && _condition[ConditionFlag.BoundByDuty])
         {
             return;
@@ -1276,6 +1279,41 @@ public class DalamudUtilService : IHostedService, IMediatorSubscriber
 
         _performanceCollector.LogPerformance(this, $"FrameworkOnUpdateInternal+{(isNormalFrameworkUpdate ? "Regular" : "Delayed")}",
             () => FrameworkOnUpdateCore(localPlayer, isNormalFrameworkUpdate, clientLoggedIn));
+    }
+
+    private void UpdateZoneTransition(bool betweenAreas)
+    {
+        bool needsTransition = betweenAreas;
+        if (IsLoggedIn)
+        {
+            uint territory = _clientState.TerritoryType;
+            needsTransition |= territory != _lastZone;
+            _lastZone = territory;
+        }
+        else if (!_zoneTransitionActive)
+        {
+            return;
+        }
+
+        if (needsTransition == _zoneTransitionActive)
+            return;
+
+        if (needsTransition)
+        {
+            _logger.LogDebug("Zone switch start");
+            Volatile.Write(ref _zoneTransitionActive, true);
+            _actorObjectService.BeginZoneTransition();
+            Mediator.Publish(new ZoneSwitchStartMessage());
+            Mediator.Publish(new HaltScanMessage(nameof(ConditionFlag.BetweenAreas)));
+            return;
+        }
+
+        _logger.LogDebug("Zone switch end");
+        Volatile.Write(ref _pairApplyBlockedUntilTick, Environment.TickCount64 + PairApplyPostZoneDelayMs);
+        Volatile.Write(ref _zoneTransitionActive, false);
+        _actorObjectService.EndZoneTransition();
+        Mediator.Publish(new ZoneSwitchEndMessage());
+        Mediator.Publish(new ResumeScanMessage(nameof(ConditionFlag.BetweenAreas)));
     }
 
     private unsafe void FrameworkOnUpdateCore(Character* localPlayer, bool isNormalFrameworkUpdate, bool clientLoggedIn)
@@ -1394,44 +1432,15 @@ public class DalamudUtilService : IHostedService, IMediatorSubscriber
             return;
         }
 
-        if (_condition[ConditionFlag.BetweenAreas] || _condition[ConditionFlag.BetweenAreas51])
-        {
-            var zone = _clientState.TerritoryType;
-            if (_lastZone != zone)
-            {
-                _lastZone = zone;
-                if (!_sentBetweenAreas)
-                {
-                    _logger.LogDebug("Zone switch start");
-                    _sentBetweenAreas = true;
-                    _actorObjectService.BeginZoneTransition();
-                    Mediator.Publish(new ZoneSwitchStartMessage());
-                    Mediator.Publish(new HaltScanMessage(nameof(ConditionFlag.BetweenAreas)));
-                }
-            }
-
+        if (_zoneTransitionActive)
             return;
-        }
-
-        if (_sentBetweenAreas)
-        {
-            _logger.LogDebug("Zone switch end");
-            _sentBetweenAreas = false;
-            Volatile.Write(ref _pairApplyBlockedUntilTick, Environment.TickCount64 + PairApplyPostZoneDelayMs);
-            _actorObjectService.EndZoneTransition();
-            Mediator.Publish(new ZoneSwitchEndMessage());
-            Mediator.Publish(new ResumeScanMessage(nameof(ConditionFlag.BetweenAreas)));
-        }
 
         //Map
-        if (!_sentBetweenAreas)
+        var mapid = _clientState.MapId;
+        if (mapid != _lastMapId)
         {
-            var mapid = _clientState.MapId;
-            if (mapid != _lastMapId)
-            {
-                _lastMapId = mapid;
-                Mediator.Publish(new MapChangedMessage(mapid));
-            }
+            _lastMapId = mapid;
+            Mediator.Publish(new MapChangedMessage(mapid));
         }
 
 

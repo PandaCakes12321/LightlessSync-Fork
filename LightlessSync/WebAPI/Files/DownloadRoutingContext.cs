@@ -67,4 +67,12 @@ internal sealed class DownloadRoutingContext
         => _origins.TryGetValue(origin, out OriginHints? hints) ? hints.ShardId : null;
 }
 
-internal sealed record DownloadMetadataResponse(List<DownloadFileDto> Files, DownloadRoutingContext? Routing);
+internal sealed record DownloadMetadataResponse(List<DownloadFileDto> Files, DownloadRoutingContext? Routing)
+{
+    internal IReadOnlyDictionary<string, TaskCompletionSource<DownloadDerivedRoute?>>? PendingRoutes { get; init; }
+}
+
+internal sealed record DownloadDerivedRoute(DownloadFileDerivedDto? File, DownloadRoutingContext? Routing)
+{
+    internal static readonly DownloadDerivedRoute Unavailable = new(null, null);
+}

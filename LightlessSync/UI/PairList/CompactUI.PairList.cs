@@ -1,5 +1,4 @@
-﻿using LightlessSync.UI.Tooltips;
-using Dalamud.Bindings.ImGui;
+﻿using Dalamud.Bindings.ImGui;
 using Dalamud.Interface;
 using Dalamud.Interface.Utility;
 using Dalamud.Interface.Utility.Raii;
@@ -17,13 +16,14 @@ using LightlessSync.UI.Optimization;
 using LightlessSync.UI.Optimization.Rows;
 using LightlessSync.UI.PairList;
 using LightlessSync.UI.Style;
+using LightlessSync.UI.Tooltips;
 using LightlessSync.Utils;
 using System.Globalization;
 using System.Numerics;
 
 namespace LightlessSync.UI;
 
-public partial class CompactUi
+internal partial class CompactUi
 {
     private const string CompactFlyoutPopupId = "flyout";
     private const string CompactFolderCountTooltipId = "folder_count_tooltip";
@@ -1592,26 +1592,26 @@ public partial class CompactUi
             content.Text(temporarySources switch
             {
                 TemporarySyncSource.Party => "You are temporarily paired (Party Sync)",
+                TemporarySyncSource.Nearby => "You are temporarily paired (" + UiSharedService.CitySyncLabel + ")",
+                TemporarySyncSource.Party | TemporarySyncSource.Nearby => "You are temporarily paired (Party and " + UiSharedService.CitySyncLabel + ")",
                 _ => "You are temporarily paired",
             });
     }
 
     internal static void AppendCompactPairModInfo(TooltipContent content, bool isPaired, PairDisplayRuntimeState metrics)
     {
-        if (metrics.LastAppliedDataBytes < 0
-            && metrics.LastAppliedApproximateVramBytes < 0 && metrics.LastAppliedApproximateEffectiveVramBytes < 0
-            && metrics.Triangles is null)
+        var vram = metrics.Vram;
+        if (metrics.LastAppliedDataBytes < 0 && !vram.HasVramData && metrics.Triangles is null)
             return;
 
         content.Section(isPaired ? "Mods Info" : "(Last) Mods Info");
         if (metrics.LastAppliedDataBytes >= 0)
             content.Row("Files Size", UiSharedService.ByteToString(metrics.LastAppliedDataBytes, true));
-        if (metrics.LastAppliedApproximateVramBytes >= 0 || metrics.LastAppliedApproximateEffectiveVramBytes >= 0)
+        if (vram.HasVramData)
         {
-            content.Row("Approx. VRAM Usage", metrics.LastAppliedApproximateVramBytes >= 0
-                ? UiSharedService.ByteToString(metrics.LastAppliedApproximateVramBytes, true) : "n/a");
-            if (metrics.LastAppliedApproximateEffectiveVramBytes >= 0)
-                content.Row("Effective VRAM", UiSharedService.ByteToString(metrics.LastAppliedApproximateEffectiveVramBytes, true), secondary: true);
+            content.Row("Original VRAM", UiPerformanceText.FormatVramBytes(vram.ApproximateVramBytes, vram.IsOriginalVramPartial));
+            if (vram.ApproximateEffectiveVramBytes >= 0)
+                content.Row("Effective VRAM", UiSharedService.ByteToString(vram.ApproximateEffectiveVramBytes), secondary: true);
         }
         PairTriangleMetrics? triangles = metrics.Triangles;
         content.Row("Active triangles", triangles is null ? "n/a" : FormatCompactPairTooltipTriangles(triangles.Active));

@@ -1,5 +1,7 @@
 using ASCF;
+using LightlessSync.API.Dto.Files;
 using LightlessSync.FileFormats.Ascf;
+using LightlessSync.WebAPI.Files;
 using Microsoft.Extensions.Logging;
 using System.Buffers.Binary;
 using System.IO.MemoryMappedFiles;
@@ -16,6 +18,7 @@ public sealed class Xubc7TextureDecodePipeline
     private static readonly AscfReaderOptions Reader = ClientAscfOptions.Reader with
     {
         MaxRawFileBytes = Math.Min(ClientAscfOptions.Reader.MaxRawFileBytes, ClientAscfOptions.Reader.MaxInMemoryDecodeBytes),
+        PreferNativeBlake3 = true,
     };
 
     private readonly ILogger<Xubc7TextureDecodePipeline> _logger;
@@ -113,17 +116,32 @@ public sealed class Xubc7TextureDecodePipeline
         return result;
     }
 
+    internal async Task<Xubc7TextureDecodeResult> DecodePrefixAsync(
+        Stream spool, Xubc7TexturePrefix range, string outputPath, string profile, int maxDimension, CancellationToken token)
+    {
+        await using var context = await _decodeLimiter.AcquireContextAsync(token).ConfigureAwait(false);
+        return await DecodeReadyTextureAsync(spool, range.EncodedSize, null, outputPath, profile, maxDimension, token, range)
+            .ConfigureAwait(false);
+    }
+
     private async Task<Xubc7TextureDecodeResult> DecodeReadyTextureAsync(
-        Stream encoded, long? encodedLength, IAscfStreamDecodeScheduler scheduler,
-        string outputPath, string profile, int maxDimension, CancellationToken token)
+        Stream encoded, long? encodedLength, IAscfStreamDecodeScheduler? scheduler,
+        string outputPath, string profile, int maxDimension, CancellationToken token, Xubc7TexturePrefix? range = null)
     {
         Xubc7NativeModule.StreamingDecoder? decoder = null;
         IAsyncDisposable? memoryLease = null;
         int firstMip = 0;
         try
         {
-            long rawSize = await AscfFileReader.DecodeReadyStreamAsync(
-                encoded, encodedLength, Reader, scheduler, DecodeChunkAsync, token).ConfigureAwait(false);
+            long rawSize = range is { } prefix
+                ? await AscfFileReader.DecodeVerifiedStoredRawPrefixAsync(encoded, prefix.EncodedSize,
+                    prefix.Cutoff.RawBytes, prefix.Cutoff.PrefixBlake3, Reader, DecodeChunkAsync, token).ConfigureAwait(false)
+                : await AscfFileReader.DecodeReadyStreamAsync(encoded, encodedLength, Reader, scheduler!, DecodeChunkAsync, token)
+                    .ConfigureAwait(false);
+            if (range is null && encodedLength is long length && encoded is ProgressiveFileReadStream spool
+                && (spool.Position != length || await spool.ReadAsync(new byte[1], token).ConfigureAwait(false) != 0))
+                throw new InvalidDataException("XUBC7 download did not end at the advertised archive length.");
+
             token.ThrowIfCancellationRequested();
             if (decoder is null)
                 return Xubc7TextureDecodeResult.Failed("incomplete KTX2 header");
@@ -143,15 +161,22 @@ public sealed class Xubc7TextureDecodePipeline
         {
             if (decoder is null)
             {
-                if (!TryEstimateWorkingSet(chunk.Span, rawSize, maxDimension, out firstMip, out long bytes))
+                int? prefixLength = range?.Cutoff.RawBytes;
+                if (!TryEstimateWorkingSet(chunk.Span, rawSize, maxDimension, out firstMip, out long bytes, prefixLength))
                     throw new InvalidDataException("Unsupported KTX2 texture header.");
+                if (range is { } prefix && (rawSize != prefix.RawSize || firstMip != prefix.Cutoff.FirstMip))
+                    throw new InvalidDataException("XUBC7 prefix metadata does not match its decoded header.");
+
                 memoryLease = await _memory.AcquireAsync(bytes, cancellation).ConfigureAwait(false);
-                decoder = new Xubc7NativeModule.StreamingDecoder(checked((int)rawSize), firstMip);
+                decoder = new Xubc7NativeModule.StreamingDecoder(checked((int)rawSize), firstMip, prefixLength);
             }
 
-            await using IAsyncDisposable lease = await scheduler.AcquireAsync(cancellation).ConfigureAwait(false);
+            await using IAsyncDisposable lease = scheduler is null
+                ? await _decodeLimiter.AcquireAsync(cancellation).ConfigureAwait(false)
+                : await scheduler.AcquireAsync(cancellation).ConfigureAwait(false);
             cancellation.ThrowIfCancellationRequested();
-            decoder.Append(chunk.Span);
+            await using var helper = decoder.CanAssist ? _decodeLimiter.TryAcquireHelper() : null;
+            decoder.Append(chunk.Span, assist: helper is not null);
         }
     }
 
@@ -167,7 +192,7 @@ public sealed class Xubc7TextureDecodePipeline
         => TryEstimateWorkingSet(header, inputBytes, 0, out _, out workingSetBytes);
 
     internal static bool TryEstimateWorkingSet(ReadOnlySpan<byte> header, long inputBytes, int maxDimension,
-        out int firstMip, out long workingSetBytes)
+        out int firstMip, out long workingSetBytes, int? prefixLength = null)
     {
         firstMip = 0;
         workingSetBytes = 0;
@@ -185,12 +210,7 @@ public sealed class Xubc7TextureDecodePipeline
             || inputBytes < 80 + levels * 24)
             return false;
 
-        firstMip = TextureMipSelection.SelectFirstMip((int)width, (int)height, (int)levels, maxDimension);
-        if (firstMip > 0 && !TextureCompressionCapabilities.SupportsBlockCompressedDimensions(
-                Math.Max(1, (int)width >> firstMip), Math.Max(1, (int)height >> firstMip)))
-        {
-            firstMip = 0;
-        }
+        firstMip = SelectFirstMip((int)width, (int)height, (int)levels, maxDimension);
         long outputBytes = 0;
         for (int mip = firstMip; mip < levels; ++mip)
         {
@@ -202,8 +222,15 @@ public sealed class Xubc7TextureDecodePipeline
             return false;
 
         workingSetBytes = TextureProcessingMemory.EstimateWorkingSetBytes(
-            Math.Max(1, (int)width >> firstMip), Math.Max(1, (int)height >> firstMip), 1, inputBytes);
+            Math.Max(1, (int)width >> firstMip), Math.Max(1, (int)height >> firstMip), 1, prefixLength ?? inputBytes);
         return true;
+    }
+
+    internal static int SelectFirstMip(int width, int height, int levels, int maxDimension)
+    {
+        var firstMip = TextureMipSelection.SelectFirstMip(width, height, levels, maxDimension);
+        return firstMip == 0 || TextureCompressionCapabilities.SupportsBlockCompressedDimensions(
+            Math.Max(1, width >> firstMip), Math.Max(1, height >> firstMip)) ? firstMip : 0;
     }
 
     private static unsafe Xubc7TextureDecodeResult TranscodeMappedFile(FileStream input, string outputTexPath, int firstMip)
@@ -233,6 +260,8 @@ public sealed class Xubc7TextureDecodePipeline
             return Xubc7TextureDecodeResult.Success(ktx2.Length) with { OutputHash = TexFileHelper.SaveBc7(outputTexPath, bc7) };
     }
 }
+
+internal readonly record struct Xubc7TexturePrefix(long EncodedSize, int RawSize, Xubc7MipCutoffDto Cutoff);
 
 public readonly record struct Xubc7TextureDecodeResult(bool Succeeded, int Ktx2Bytes, string? FailureReason)
 {

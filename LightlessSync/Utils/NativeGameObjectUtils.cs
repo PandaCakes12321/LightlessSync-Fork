@@ -1,6 +1,7 @@
 using FFXIVClientStructs.FFXIV.Client.Game.Character;
 using FFXIVClientStructs.FFXIV.Client.Game.Object;
 using FFXIVClientStructs.FFXIV.Client.Graphics.Scene;
+using System.Numerics;
 
 namespace LightlessSync.Utils;
 
@@ -16,7 +17,7 @@ public enum NativeObjectDrawCondition
 
 internal static unsafe class NativeGameObjectUtils
 {
-    private const VisibilityFlags LoadingRenderFlag = (VisibilityFlags)0x800;
+    internal static readonly int NameplateVisibilityBit = BitOperations.TrailingZeroCount((ulong)VisibilityFlags.Nameplate);
 
     public const ulong InvalidGameObjectId = ulong.MaxValue;
 
@@ -95,5 +96,5 @@ internal static unsafe class NativeGameObjectUtils
     }
 
     public static bool IsLoadingRenderFlags(VisibilityFlags renderFlags)
-        => (renderFlags & LoadingRenderFlag) != VisibilityFlags.None;
+        => (renderFlags & VisibilityFlags.Nameplate) != VisibilityFlags.None;
 }

@@ -13,6 +13,7 @@ public readonly record struct PairProcessingLimiterSnapshot(
     int WaitingDownloads,
     int WaitingApplications)
 {
-    public int InFlight => ActiveDownloads + ActiveApplications;
+    public int SettlingApplications { get; init; }
+    public int InFlight => ActiveDownloads + ActiveApplications + SettlingApplications;
     public int Waiting => WaitingDownloads + WaitingApplications;
 }

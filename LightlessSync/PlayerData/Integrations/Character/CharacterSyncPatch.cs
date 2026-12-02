@@ -36,29 +36,26 @@ internal sealed class CharacterSyncPatch(IEnumerable<KeyValuePair<CharacterField
         return _values.TryGetValue(field, out value);
     }
 
-    internal CharacterSyncPatch Transform(Func<CharacterFieldKey, CharacterFieldValue, CharacterFieldValue?> transform)
+    internal CharacterSyncPatch SetField(CharacterFieldKey field, CharacterFieldValue value)
+        => new(_values.SetItem(field, value));
+
+    internal CharacterSyncPatch Transform<TState>(TState state,
+        Func<TState, CharacterFieldKey, CharacterFieldValue, CharacterFieldValue> transform)
     {
         ImmutableDictionary<CharacterFieldKey, CharacterFieldValue>.Builder? values = null;
         foreach (var (key, current) in _values)
         {
-            CharacterFieldValue? transformed = transform(key, current);
-            if (transformed is { } unchanged && unchanged == current)
+            var transformed = transform(state, key, current);
+            if (transformed == current)
             {
                 continue;
             }
 
             values ??= _values.ToBuilder();
-            if (transformed is { } value)
-            {
-                values[key] = value;
-            }
-            else
-            {
-                values.Remove(key);
-            }
+            values[key] = transformed;
         }
 
-        return values is null ? this : values.Count == 0 ? Empty : new CharacterSyncPatch(values.ToImmutable());
+        return values is null ? this : new CharacterSyncPatch(values.ToImmutable());
     }
 
     public bool ReferencesFile(string hash, string extension)

@@ -74,7 +74,7 @@ internal sealed class PlayerDataFactory(
             return false;
         }
 
-        var ready = await _actorDrawReadiness.WaitUntilNotDrawingAsync(_logger, playerRelatedObject, Guid.NewGuid(),
+        var ready = await _actorDrawReadiness.WaitUntilNotDrawingAsync(_logger, playerRelatedObject,
                 ActorDrawReadinessService.ActorDrawWaitOptions.WithGlobalBlockRetry(30000), token)
             .ConfigureAwait(false);
         token.ThrowIfCancellationRequested();

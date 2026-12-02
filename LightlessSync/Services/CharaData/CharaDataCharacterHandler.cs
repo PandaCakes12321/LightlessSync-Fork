@@ -72,7 +72,7 @@ internal sealed class CharaDataCharacterHandler : DisposableMediatorSubscriberBa
             Logger, applicationId, penumbraCollection).ConfigureAwait(false);
         if (handler != null)
         {
-            await _ipcManager.Penumbra.RedrawAsync(Logger, handler, applicationId, CancellationToken.None).ConfigureAwait(false);
+            await _ipcManager.Penumbra.RedrawAsync(Logger, handler, CancellationToken.None).ConfigureAwait(false);
         }
     }
 

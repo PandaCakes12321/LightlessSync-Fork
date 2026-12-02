@@ -3,6 +3,7 @@ using LightlessSync.API.Dto.Group;
 using LightlessSync.API.Dto.User;
 using LightlessSync.LightlessConfiguration;
 using LightlessSync.LightlessConfiguration.Models;
+using LightlessSync.PlayerData.Pairs;
 using LightlessSync.Services.Mediator;
 using LightlessSync.UI;
 using LightlessSync.UI.Models;
@@ -623,7 +624,7 @@ public sealed class LightFinderService : IHostedService, IMediatorSubscriber
                 var groups = await session.InvokeAsync<List<GroupFullInfoDto>>(
                     nameof(ApiController.GroupsGetAll), [], hostCancellationToken).ConfigureAwait(false);
                 var selected = groups.FirstOrDefault(shell => string.Equals(shell.GID, desired.Gid, StringComparison.Ordinal));
-                if (selected is null || !LightFinderSyncshellService.CanBroadcastSyncshell(selected, session.Connection.User.UID))
+                if (selected is null || !PairManager.CanManageGroup(selected, session.Connection.User.UID))
                 {
                     RejectBroadcast(desired, "The current account must own or moderate the selected syncshell. Choose another syncshell or disable broadcasting.");
                     return;

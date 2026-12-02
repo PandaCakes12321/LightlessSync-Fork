@@ -16,16 +16,23 @@ internal sealed class TemporarySyncSourceReconciler(
     TimeProvider timeProvider)
 {
     private static readonly TimeSpan ObservationStabilityDelay = TimeSpan.FromMilliseconds(500);
+    private static readonly TimeSpan MaxNearbyObservationDelay = TimeSpan.FromSeconds(1);
+    private static readonly TimeSpan MinNearbyUpdateInterval = TimeSpan.FromSeconds(2);
     private static readonly TimeSpan FailureRetryDelay = TimeSpan.FromSeconds(2);
 
     private TemporarySyncObservation _observation = TemporarySyncObservation.Disabled;
     private TemporarySyncSourceCapabilitiesDto? _capability;
-    private string[]? _candidateClaims;
-    private string[] _sentClaims = [];
+    private IReadOnlyList<string>? _candidateClaims;
+    private IReadOnlyList<string> _sentClaims = [];
+    private NearbySyncLocation? _candidateLocation;
+    private NearbySyncLocation? _sentLocation;
     private DateTimeOffset _candidateSince;
+    private DateTimeOffset? _nearbyChangeDueAt;
     private DateTimeOffset _lastSentAt;
+    private DateTimeOffset _nextNearbyUpdateAt;
     private DateTimeOffset? _retryAt;
-    private DateTimeOffset? _rateLimitUntil;
+    private DateTimeOffset? _updateRateLimitUntil;
+    private DateTimeOffset? _clearRateLimitUntil;
     private long _revision;
     private bool _currentKnown;
 
@@ -42,10 +49,15 @@ internal sealed class TemporarySyncSourceReconciler(
         _capability = capability;
         _candidateClaims = null;
         _sentClaims = [];
+        _candidateLocation = null;
+        _sentLocation = null;
         _candidateSince = default;
+        _nearbyChangeDueAt = null;
         _lastSentAt = default;
+        _nextNearbyUpdateAt = default;
         _retryAt = null;
-        _rateLimitUntil = null;
+        _updateRateLimitUntil = null;
+        _clearRateLimitUntil = null;
         _revision = 0;
         _currentKnown = true;
         UpdateCandidate();
@@ -69,47 +81,60 @@ internal sealed class TemporarySyncSourceReconciler(
             || _candidateClaims is null)
             return null;
 
-        if (_rateLimitUntil is { } rateLimitUntil && rateLimitUntil > now)
-            return rateLimitUntil;
-
         if (_retryAt is { } retryAt && retryAt > now)
             return retryAt;
 
-        var stableAt = _candidateSince + ObservationStabilityDelay;
-        if (!_currentKnown || !_candidateClaims.SequenceEqual(_sentClaims, StringComparer.Ordinal))
-        {
-            if (stableAt > now)
-                return stableAt;
+        bool clearPreviousLocation = _sentLocation is not null && _candidateLocation != _sentLocation;
+        bool sendsPeers = !clearPreviousLocation && _candidateClaims.Count > 0;
+        var rateLimitUntil = sendsPeers ? _updateRateLimitUntil : _clearRateLimitUntil;
+        if (rateLimitUntil > now)
+            return rateLimitUntil;
 
-            dueClaim = CreateClaim();
+        if (clearPreviousLocation)
+        {
+            dueClaim = new TemporarySyncClaimDto(Source, ++_revision, []);
             return null;
         }
 
-        if (_candidateClaims.Length == 0)
-            return null;
+        bool nearby = Source == TemporarySyncSource.Nearby;
+        if (nearby && sendsPeers && _nextNearbyUpdateAt > now)
+            return _nextNearbyUpdateAt;
 
         var refreshAt = _lastSentAt + RefreshInterval(_capability);
-        if (refreshAt > now)
-            return refreshAt;
+        var sendAt = refreshAt;
+        if (!_currentKnown || _candidateLocation != _sentLocation
+            || !TemporarySyncObservation.HaveSamePeers(_candidateClaims, _sentClaims))
+        {
+            sendAt = _candidateSince + ObservationStabilityDelay;
+            if (_nearbyChangeDueAt is { } changeDueAt && changeDueAt < sendAt)
+                sendAt = changeDueAt;
+            if (nearby && _sentClaims.Count > 0 && refreshAt < sendAt)
+                sendAt = refreshAt;
+        }
+        else if (!sendsPeers)
+        {
+            return null;
+        }
 
-        dueClaim = CreateClaim();
+        if (sendAt > now)
+            return sendAt;
+
+        if (nearby && sendsPeers)
+            _nextNearbyUpdateAt = now + MinNearbyUpdateInterval;
+        dueClaim = new TemporarySyncClaimDto(Source, ++_revision, new List<string>(_candidateClaims)) { Location = _candidateLocation };
         return null;
-    }
-
-    private TemporarySyncClaimDto CreateClaim()
-    {
-        if (_candidateClaims is null)
-            throw new InvalidOperationException($"Temporary-sync source {Source} has no claims to reconcile");
-
-        return new TemporarySyncClaimDto(Source, ++_revision, [.. _candidateClaims]);
     }
 
     public void RecordSuccess(TemporarySyncClaimDto claim, DateTimeOffset now)
     {
-        _sentClaims = [.. claim.ObservedHashedCids];
+        _sentClaims = claim.ObservedHashedCids;
+        _sentLocation = claim.Location;
         _lastSentAt = now;
+        _nearbyChangeDueAt = null;
         _retryAt = null;
-        _rateLimitUntil = null;
+        _clearRateLimitUntil = null;
+        if (claim.ObservedHashedCids.Count != 0)
+            _updateRateLimitUntil = null;
         _currentKnown = true;
     }
 
@@ -119,9 +144,11 @@ internal sealed class TemporarySyncSourceReconciler(
         _retryAt = now + FailureRetryDelay;
     }
 
-    public void RecordRateLimit(DateTimeOffset retryAt)
+    public void RecordRateLimit(TemporarySyncClaimDto claim, DateTimeOffset retryAt)
     {
-        _rateLimitUntil = retryAt;
+        _updateRateLimitUntil = retryAt;
+        if (claim.ObservedHashedCids.Count == 0)
+            _clearRateLimitUntil = retryAt;
     }
 
     public void MarkUnsupportedForSession()
@@ -129,7 +156,8 @@ internal sealed class TemporarySyncSourceReconciler(
         _capability = null;
         _candidateClaims = null;
         _retryAt = null;
-        _rateLimitUntil = null;
+        _updateRateLimitUntil = null;
+        _clearRateLimitUntil = null;
         _currentKnown = true;
     }
 
@@ -142,42 +170,45 @@ internal sealed class TemporarySyncSourceReconciler(
         }
 
         if (_observation.Status == TemporarySyncObservationStatus.Unavailable)
-        {
-            // Pause if unknown -- we don't know what's going on.
             return;
-        }
 
-        string[] desired;
+        IReadOnlyList<string> desired = _observation.ObservedHashedCids;
         var stableImmediately = _observation.Status == TemporarySyncObservationStatus.Disabled;
-        if (_observation.Status == TemporarySyncObservationStatus.Disabled)
+        if (stableImmediately)
         {
             desired = [];
         }
-        else if (_observation.ObservedHashedCids.Count > _capability.MaxObservedPeers)
+        else if (desired.Count > _capability.MaxObservedPeers)
         {
             logger.LogWarning(
                 "Temporary-sync source {Source} observed {Count} peers, exceeding the server limit of {Limit}",
                 Source,
-                _observation.ObservedHashedCids.Count,
+                desired.Count,
                 _capability.MaxObservedPeers);
             desired = [];
             stableImmediately = true;
         }
-        else
-        {
-            desired = [.. _observation.ObservedHashedCids];
-        }
 
-        if (_candidateClaims is not null
-            && desired.SequenceEqual(_candidateClaims, StringComparer.Ordinal))
+        var location = desired.Count == 0 ? null : _observation.Location;
+        if (_candidateClaims is not null && location == _candidateLocation
+            && TemporarySyncObservation.HaveSamePeers(desired, _candidateClaims))
         {
+            if (stableImmediately)
+                _candidateSince = DateTimeOffset.MinValue;
             return;
         }
 
         _candidateClaims = desired;
+        _candidateLocation = location;
         _candidateSince = stableImmediately
             ? DateTimeOffset.MinValue
             : timeProvider.GetUtcNow();
+        if (Source == TemporarySyncSource.Nearby)
+        {
+            _nearbyChangeDueAt = location == _sentLocation && TemporarySyncObservation.HaveSamePeers(desired, _sentClaims)
+                ? null
+                : _nearbyChangeDueAt ?? _candidateSince + MaxNearbyObservationDelay;
+        }
         _retryAt = null;
     }
 

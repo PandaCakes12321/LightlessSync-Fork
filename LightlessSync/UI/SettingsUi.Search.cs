@@ -11,7 +11,7 @@ using System.Text;
 
 namespace LightlessSync.UI;
 
-public partial class SettingsUi
+internal partial class SettingsUi
 {
     private const int SettingsSearchMaxLength = 128;
     private const int SettingsSearchTargetScore = 0;

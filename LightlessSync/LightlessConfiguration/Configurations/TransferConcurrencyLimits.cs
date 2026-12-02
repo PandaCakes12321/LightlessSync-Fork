@@ -53,6 +53,9 @@ public static partial class TransferConcurrencyLimits
     public static int ClampParallelDownloads(int value)
         => Math.Clamp(value, MinParallelDownloads, MaxParallelDownloads);
 
+    internal static int GetDownloadDispatchWindow(int parallelDownloads)
+        => Math.Min(ClampParallelDownloads(parallelDownloads) * 2, MaxParallelDownloads);
+
     public static int ClampDownloadDecompressionConcurrency(int value)
         => Math.Clamp(value, MinDownloadDecompressionConcurrency, MaxDownloadDecompressionConcurrency);
 

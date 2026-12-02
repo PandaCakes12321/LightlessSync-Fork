@@ -1,3 +1,4 @@
+using LightlessSync.Utils;
 using Microsoft.Win32.SafeHandles;
 using System.Runtime.InteropServices;
 
@@ -35,11 +36,11 @@ internal readonly record struct FileGenerationSnapshot(
         return ReadMetadata(target);
     }
 
-    public bool IsCurrent(string path)
+    public bool IsCurrent(string path, bool preferAttributeAccess = false)
     {
         var found = Identity is null
             ? FileCacheHashService.TryReadFileMetadata(new FileInfo(path), out var current)
-            : FileGenerationIdentityReader.TryRead(path, out current, Identity);
+            : FileGenerationIdentityReader.TryRead(path, out current, Identity, preferAttributeAccess);
         return found && this == current;
     }
 }
@@ -81,7 +82,8 @@ internal static partial class FileGenerationIdentityReader
         public ulong FileIdHigh;
     }
 
-    public static bool TryRead(string filePath, out FileGenerationSnapshot snapshot, FileGenerationIdentity? previousIdentity = null)
+    public static bool TryRead(string filePath, out FileGenerationSnapshot snapshot,
+        FileGenerationIdentity? previousIdentity = null, bool preferAttributeAccess = false)
     {
         if (!OperatingSystem.IsWindows())
         {
@@ -91,6 +93,13 @@ internal static partial class FileGenerationIdentityReader
 
         try
         {
+            if (preferAttributeAccess)
+            {
+                using var attributes = WindowsFilePath.OpenAttributeHandle(filePath, WindowsFilePath.AttributeAccess.Read);
+                if (TryRead(attributes, out snapshot, previousIdentity))
+                    return true;
+            }
+
             using var handle = File.OpenHandle(
                 filePath,
                 FileMode.Open,

@@ -51,28 +51,18 @@ public sealed class ChatEmoteService : IDisposable
 
         lock (_loadLock)
         {
-            if (_disposeState != 0)
-            {
+            if (_disposeState != 0 || Volatile.Read(ref _emoteNames) is not null || _loadTask is { IsCompleted: false })
                 return;
-            }
 
-            if (_loadTask is not null && !_loadTask.IsCompleted)
-            {
-                return;
-            }
-
-            if (_emotes.Count > 0)
-            {
-                return;
-            }
-
-            var token = _lifetimeCts.Token;
-            _loadTask = Task.Run(() => LoadGlobalEmotesAsync(token), token);
+            _loadTask = Task.Run(LoadGlobalEmotesAsync, _lifetimeCts.Token);
         }
     }
 
     public IReadOnlyList<string> GetEmoteNames()
     {
+        if (Volatile.Read(ref _emoteNames) is { } names)
+            return names;
+
         EnsureGlobalEmotesLoaded();
         return Volatile.Read(ref _emoteNames) ?? Array.Empty<string>();
     }
@@ -125,8 +115,9 @@ public sealed class ChatEmoteService : IDisposable
         _lifetimeCts.Dispose();
     }
 
-    private async Task LoadGlobalEmotesAsync(CancellationToken cancellationToken)
+    private async Task LoadGlobalEmotesAsync()
     {
+        var cancellationToken = _lifetimeCts.Token;
         bool loaded = false;
         try
         {

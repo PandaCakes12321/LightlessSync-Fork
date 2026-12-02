@@ -4,12 +4,15 @@ using LightlessSync.FileFormats.Shared;
 using LightlessSync.Services.Diagnostics;
 using LightlessSync.Services.Diagnostics.Profiling;
 using LightlessSync.Utils;
+using System.Runtime.CompilerServices;
 
 namespace LightlessSync.FileCache;
 
 /// <summary> computes and validates hashes for cached file content </summary>
 public static class FileCacheHashService
 {
+    private static readonly ConditionalWeakTable<FileCacheEntity, VerifiedAlias> VerifiedAliases = new();
+
     internal static int MaximumIdentityCheckConcurrency { get; } = Math.Clamp(Environment.ProcessorCount / 2, 1, 4);
     internal static int MaximumRecoveryWorkers { get; } = Environment.ProcessorCount >= 8 ? 2 : 1;
 
@@ -67,6 +70,12 @@ public static class FileCacheHashService
     public readonly record struct HashValidationResult(bool IsValid, string ComputedHash, Exception? Error);
     internal readonly record struct RawFileHashSnapshot(string Hash, FileGenerationSnapshot File);
 
+    private sealed record VerifiedAlias(string Hash, FileGenerationSnapshot File)
+    {
+        public bool Matches(string path, string expectedHash)
+            => string.Equals(Hash, expectedHash, StringComparison.OrdinalIgnoreCase) && File.IsCurrent(path);
+    }
+
     internal static bool TryComputeStableRawFileHash(
         string filePath,
         Crypto.HashAlgo algorithm,
@@ -82,6 +91,28 @@ public static class FileCacheHashService
     {
         using var slot = await HashSlot.EnterRecoveryAsync(batch, token).ConfigureAwait(false);
         return TryReadRawFileHash(path, Crypto.DetectAlgo(expectedHash), out var snapshot, token) ? snapshot : null;
+    }
+
+    internal static async ValueTask<FileGenerationSnapshot?> VerifyDownloadAliasAsync(
+        FileCacheEntity entry, string path, string expectedHash, CancellationToken token)
+    {
+        token.ThrowIfCancellationRequested();
+        VerifiedAliases.TryGetValue(entry, out var known);
+        if (known?.Matches(path, expectedHash) == true)
+            return known.File;
+
+        using var slot = await HashSlot.EnterRecoveryAsync(batch: false, token).ConfigureAwait(false);
+        token.ThrowIfCancellationRequested();
+        if (VerifiedAliases.TryGetValue(entry, out var fresh) && !ReferenceEquals(known, fresh) && fresh.Matches(path, expectedHash))
+            return fresh.File;
+
+        if (!TryReadRawFileHash(path, Crypto.DetectAlgo(expectedHash), out var snapshot, token)
+            || !string.Equals(snapshot.Hash, expectedHash, StringComparison.OrdinalIgnoreCase))
+            return null;
+
+        if (snapshot.File.Identity is not null)
+            VerifiedAliases.AddOrUpdate(entry, new(snapshot.Hash, snapshot.File));
+        return snapshot.File;
     }
 
     private static bool TryReadRawFileHash(string filePath, Crypto.HashAlgo algorithm, out RawFileHashSnapshot snapshot, CancellationToken cancellationToken)

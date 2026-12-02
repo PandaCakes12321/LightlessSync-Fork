@@ -1,17 +1,15 @@
 using LightlessSync.PlayerData.Handlers;
 using LightlessSync.PlayerData.Pairs;
 using LightlessSync.Services.Mediator;
+using LightlessSync.WebAPI.Files.Models;
 using Microsoft.Extensions.Logging;
 using System.Collections.Concurrent;
-using System.Numerics;
 
 namespace LightlessSync.UI;
 
 internal sealed class DownloadUiState : DisposableMediatorSubscriberBase
 {
     private readonly ConcurrentDictionary<string, DownloadUiTrackedEntry> _currentDownloads = new(StringComparer.Ordinal);
-    private readonly ConcurrentDictionary<string, DownloadSpeedTracker> _downloadSpeeds = new(StringComparer.Ordinal);
-    private readonly ConcurrentDictionary<string, Vector2> _smoothed = new(StringComparer.Ordinal);
     private readonly DownloadUiNotificationController _notificationController;
     private readonly PairManager _pairManager;
     private readonly ConcurrentDictionary<string, UploadUiTrackedEntry> _uploadingPlayers = new(StringComparer.Ordinal);
@@ -34,6 +32,8 @@ internal sealed class DownloadUiState : DisposableMediatorSubscriberBase
     }
 
     public bool HasDownloads => !_currentDownloads.IsEmpty;
+    public bool HasActiveDownloads => HasDownloads
+        && _currentDownloads.Any(static entry => entry.Value.Progress.GetSnapshot().StatusCount > 0);
     public long DownloadRevision => Interlocked.Read(ref _downloadRevision);
     public bool HasTrackedUploads => !_uploadingPlayers.IsEmpty;
 
@@ -49,59 +49,16 @@ internal sealed class DownloadUiState : DisposableMediatorSubscriberBase
         PruneInvalidUploads();
     }
 
-    public double UpdateSpeed(string downloadKey, double now, long networkBytes, long totalBytes)
+    public DownloadProgressMetrics GetDownloadTotals()
     {
-        if (totalBytes <= 0)
-        {
-            return 0;
-        }
-
-        if (!_downloadSpeeds.TryGetValue(downloadKey, out var tracker))
-        {
-            tracker = new DownloadSpeedTracker(windowSeconds: 3.0);
-            _downloadSpeeds[downloadKey] = tracker;
-        }
-
-        return tracker.Update(now, networkBytes);
-    }
-
-    public void CleanupStaleSpeedTrackers(HashSet<string> activeDownloadKeys)
-    {
-        if (_downloadSpeeds.IsEmpty)
-        {
-            return;
-        }
-
-        foreach (var downloadKey in _downloadSpeeds.Keys)
-        {
-            if (activeDownloadKeys.Contains(downloadKey))
-            {
-                continue;
-            }
-
-            _downloadSpeeds.TryRemove(downloadKey, out _);
-        }
-    }
-
-    public void RemoveTransferTracking(string downloadKey)
-    {
-        if (_currentDownloads.TryRemove(downloadKey, out _))
-            Interlocked.Increment(ref _downloadRevision);
-        _downloadSpeeds.TryRemove(downloadKey, out _);
-        _smoothed.TryRemove(downloadKey, out _);
+        DownloadProgressMetrics totals = default;
+        foreach (var (_, transfer) in _currentDownloads)
+            totals.Add(transfer.Progress.GetSnapshot().Metrics);
+        return totals;
     }
 
     public void RemoveUploadingPlayer(string uploadKey)
         => _uploadingPlayers.TryRemove(uploadKey, out _);
-
-    public bool TryGetSmoothedPosition(string downloadKey, out Vector2 position)
-        => _smoothed.TryGetValue(downloadKey, out position);
-
-    public void SetSmoothedPosition(string downloadKey, Vector2 position)
-        => _smoothed[downloadKey] = position;
-
-    public void ClearSmoothedPosition(string downloadKey)
-        => _smoothed.TryRemove(downloadKey, out _);
 
     public GameObjectHandler? ResolveCurrentHandler(string? ownerKey, GameObjectHandler? fallback)
         => !string.IsNullOrWhiteSpace(ownerKey)
@@ -112,10 +69,7 @@ internal sealed class DownloadUiState : DisposableMediatorSubscriberBase
     {
         if (disposing)
         {
-            _currentDownloads.Clear();
-            Interlocked.Increment(ref _downloadRevision);
-            _downloadSpeeds.Clear();
-            _smoothed.Clear();
+            ResetDownloads();
             _uploadingPlayers.Clear();
         }
 
@@ -124,39 +78,31 @@ internal sealed class DownloadUiState : DisposableMediatorSubscriberBase
 
     private void OnDownloadStarted(DownloadStartedMessage msg)
     {
-        _downloadSpeeds.TryRemove(msg.DownloadKey, out _);
-        _currentDownloads[msg.DownloadKey] = new DownloadUiTrackedEntry(msg.Handler, msg.OwnerKey, msg.DisplayName, msg.DownloadStatus, msg.Progress);
+        _currentDownloads[msg.DownloadKey] = new(msg.DownloadKey, msg.Handler, msg.OwnerKey, msg.DisplayName, msg.DownloadStatus, msg.Progress);
         Interlocked.Increment(ref _downloadRevision);
         _notificationController.MarkPending();
     }
 
     private void OnDownloadFinished(DownloadFinishedMessage msg)
     {
-        RemoveTransferTracking(msg.DownloadKey);
-
+        if (_currentDownloads.TryRemove(msg.DownloadKey, out _))
+            Interlocked.Increment(ref _downloadRevision);
         if (_currentDownloads.IsEmpty)
         {
             _notificationController.DismissIfNeeded();
         }
     }
 
-    private void OnDownloadCleared(DownloadClearedMessage message)
+    private void OnDownloadCleared(DownloadClearedMessage _)
     {
-        if (string.IsNullOrWhiteSpace(message.DownloadKey))
-        {
-            _currentDownloads.Clear();
-            Interlocked.Increment(ref _downloadRevision);
-            _downloadSpeeds.Clear();
-            _smoothed.Clear();
-            _notificationController.DismissIfNeeded();
-            return;
-        }
+        ResetDownloads();
+        _notificationController.DismissIfNeeded();
+    }
 
-        RemoveTransferTracking(message.DownloadKey);
-        if (_currentDownloads.IsEmpty)
-        {
-            _notificationController.DismissIfNeeded();
-        }
+    private void ResetDownloads()
+    {
+        _currentDownloads.Clear();
+        Interlocked.Increment(ref _downloadRevision);
     }
 
     private void OnPlayerUploading(PlayerUploadingMessage msg)
@@ -178,14 +124,12 @@ internal sealed class DownloadUiState : DisposableMediatorSubscriberBase
             return;
         }
 
-        foreach (var (downloadKey, entry) in _currentDownloads)
+        foreach (var entry in _currentDownloads)
         {
-            if (entry.Progress.GetSnapshot().StatusCount > 0)
-            {
+            if (entry.Value.Progress.GetSnapshot().StatusCount > 0 || !_currentDownloads.TryRemove(entry))
                 continue;
-            }
 
-            RemoveTransferTracking(downloadKey);
+            Interlocked.Increment(ref _downloadRevision);
         }
     }
 

@@ -21,9 +21,11 @@ internal readonly record struct DownloadPreparationResult(
     DownloadPreparationWaitReason WaitReason,
     IReadOnlyList<DownloadFileTransfer> Transfers,
     IReadOnlyList<DownloadFileTransfer> DiscoveredTransfers,
-    long ObservedStateVersion,
+    DownloadStateSignal.Observation ObservedState,
     FileTransferConnection? Connection)
 {
+    public long ObservedStateVersion => ObservedState.Version;
+
     public IReadOnlyDictionary<string, DownloadAssetRequest> Assets { get; init; }
         = ReadOnlyDictionary<string, DownloadAssetRequest>.Empty;
 }

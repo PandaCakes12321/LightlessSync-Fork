@@ -145,9 +145,11 @@ internal sealed class PairOwnedObjectHandler(
             reopened = !previous.CanObserveTarget && state.CanObserveTarget;
             if (state.InvalidatesBindingFrom(previous))
             {
+                bool hadWork = _currentBinding is not null || _requestedBinding is not null || _requestedResolution is not null;
                 _requestedResolution = null;
                 SetRequestedBindingUnsafe(null);
-                SignalTransitionUnsafe();
+                if (hadWork)
+                    SignalTransitionUnsafe();
             }
             else if (!previous.AdmitsOwnedObjectApply && state.AdmitsOwnedObjectApply)
             {
@@ -197,25 +199,6 @@ internal sealed class PairOwnedObjectHandler(
             "[{applicationId}] Queuing owned Penumbra redraw lookup for {objectKind} on {handler}",
             applicationId, objectKind, pairIdentity);
         QueueResolveCurrentBinding(redrawIfResolved: true);
-    }
-
-    /// <summary>
-    /// Redraws the currently rendered owned object during Penumbra cleanup.
-    /// Normal apply is blocked during cleanup, so this uses the cleanup path.
-    /// </summary>
-    internal async ValueTask RedrawCurrentTargetForStructuralCleanupAsync(Guid applicationId,
-        CancellationToken cancellationToken)
-    {
-        var binding = CurrentBinding;
-        if (binding is null)
-        {
-            return;
-        }
-
-        var cleanupTarget = binding.Target;
-        _ = await RunCleanupTargetAsync(cleanupTarget,
-                validated => _ = TryRequestImmediatePenumbraRedraw(validated.ObjectIndex, applicationId), cancellationToken)
-            .ConfigureAwait(false);
     }
 
     public void HandleSlotChanged(OwnedObjectSlotChangedMessage message)
@@ -286,8 +269,6 @@ internal sealed class PairOwnedObjectHandler(
         try
         {
             var resolved = await _resolveBinding(request.PlayerAddress, cancellationToken).ConfigureAwait(false);
-            Logger.LogTrace("Owned {objectKind} lookup for {handler}: retry={retry}, address={address:X}",
-                objectKind, pairIdentity, resolved.Retry, resolved.Descriptor?.Address ?? nint.Zero);
             return !resolved.Retry && CommitResolvedBinding(request, resolved.Descriptor);
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
@@ -597,20 +578,15 @@ internal sealed class PairOwnedObjectHandler(
                 continue;
             }
 
-            if (current is not null)
+            if (current is not null && _reconcileState.HasPendingWork)
             {
-                var work = _reconcileState.Capture();
-                if (work.HasWork)
+                if (!await RunTransitionStepAsync(token => ReconcileBindingAsync(current, token), cancellationToken)
+                        .ConfigureAwait(false))
                 {
-                    if (!await RunTransitionStepAsync(token => ReconcileBindingAsync(current, work, token),
-                                cancellationToken)
-                            .ConfigureAwait(false))
-                    {
-                        await WaitForRetryAsync().ConfigureAwait(false);
-                    }
-
-                    continue;
+                    await WaitForRetryAsync().ConfigureAwait(false);
                 }
+
+                continue;
             }
 
             lock (_stateGate)
@@ -779,8 +755,7 @@ internal sealed class PairOwnedObjectHandler(
         return !report.RequiresRetry;
     }
 
-    private async ValueTask<bool> ReconcileBindingAsync(Binding binding, PairOwnedObjectReconcileWork work,
-        CancellationToken cancellationToken)
+    private async ValueTask<bool> ReconcileBindingAsync(Binding binding, CancellationToken cancellationToken)
     {
         if (!IsStillRequested(binding))
         {
@@ -796,6 +771,10 @@ internal sealed class PairOwnedObjectHandler(
         {
             return true;
         }
+
+        var work = _reconcileState.Capture();
+        if (!work.HasWork)
+            return true;
 
         PairIntegrationApplyReport? report;
         bool softReapplySucceeded;
@@ -820,18 +799,13 @@ internal sealed class PairOwnedObjectHandler(
 
         _reconcileState.Complete(work, settledTypes, hardRedrawSucceeded);
 
-        var incompleteTypes = work.SelectedTypes & ~settledTypes;
-        var completed = incompleteTypes == PairChangeType.None && softReapplySucceeded && hardRedrawSucceeded;
-        if (!completed)
+        var pending = work.SelectedTypes & ~settledTypes;
+        var completed = pending == PairChangeType.None && softReapplySucceeded && hardRedrawSucceeded;
+        if (!completed && Logger.IsEnabled(LogLevel.Debug))
         {
-            var reasons = report is null
-                ? "none"
-                : string.Join("; ",
-                    report.Steps.Where(static step => !step.Result.AllowsCharacterCommit)
-                        .Select(static step => $"{step.Types}: {step.Result.Reason ?? "unspecified failure"}"));
-            Logger.LogDebug(
-                "Owned {objectKind} reconcile remains pending for {handler}: types={types}, softReapply={softReapply}, hardRedraw={hardRedraw}, reasons={reasons}",
-                objectKind, pairIdentity, incompleteTypes, softReapplySucceeded, hardRedrawSucceeded, reasons);
+            var blocked = report?.Steps.FirstOrDefault(static step => !step.Result.AllowsCharacterCommit);
+            Logger.LogDebug("Owned {objectKind} apply remains pending for {pair} (changes={changes}, softReapply={softReapply}, hardRedraw={hardRedraw}, reason={reason})",
+                objectKind, pairIdentity, pending, softReapplySucceeded, hardRedrawSucceeded, blocked?.Result.Reason);
         }
 
         return completed;
@@ -844,8 +818,7 @@ internal sealed class PairOwnedObjectHandler(
             ? ResolveTargetDisplayName(binding)
             : binding.TargetDisplayName;
 
-        var desired = characterSyncAlgebra.ApplyPatch(CharacterSyncAlgebra.Empty, work.Desired).Snapshot;
-        return new PairApplyTargetContext(Guid.NewGuid(), desired, work.SelectedTypes, binding.Target,
+        return new PairApplyTargetContext(Guid.NewGuid(), work.Desired, work.SelectedTypes, binding.Target,
             cancellationToken, this, _effectReceipts, targetDisplayName, penumbraSession);
     }
 
@@ -863,8 +836,7 @@ internal sealed class PairOwnedObjectHandler(
         var softReapplySucceeded = ExecuteRequestedTargetAction(context, wantsSoftReapply,
             _ => ipcManager.Glamourer.TryReapplyByObjectIndexOnFrameworkThread(Logger, context.Target.ObjectIndex,
                 context.ApplicationId));
-        var hardRedrawSucceeded = ExecuteRequestedTargetAction(context, wantsHardRedraw,
-            target => TryRequestImmediatePenumbraRedraw(target.ObjectIndex, context.ApplicationId));
+        var hardRedrawSucceeded = ExecuteRequestedTargetAction(context, wantsHardRedraw, TryRequestImmediatePenumbraRedraw);
 
         return (report, softReapplySucceeded, hardRedrawSucceeded);
     }
@@ -877,18 +849,13 @@ internal sealed class PairOwnedObjectHandler(
 
     private bool ExecuteHardRedrawOnFrameworkThread(Binding binding, CancellationToken cancellationToken)
     {
-        return ExecuteApplyTargetOnFrameworkThread(binding.Target,
-                   candidate => TryRequestImmediatePenumbraRedraw(candidate.ObjectIndex, Guid.NewGuid()), cancellationToken,
+        return ExecuteApplyTargetOnFrameworkThread(binding.Target, TryRequestImmediatePenumbraRedraw, cancellationToken,
                    out var succeeded) &&
                succeeded;
     }
 
-    private bool TryRequestImmediatePenumbraRedraw(int objectIndex, Guid applicationId)
-    {
-        Logger.LogDebug("[{applicationId}] Calling on IPC: PenumbraRedrawDirectOwnedBind {objectKind} for {handler}",
-            applicationId, objectKind, pairIdentity);
-        return ipcManager.Penumbra.TryRequestImmediateRedraw((ushort)objectIndex, RedrawType.Redraw);
-    }
+    private bool TryRequestImmediatePenumbraRedraw(PairTarget target)
+        => ipcManager.Penumbra.TryRequestImmediateRedraw(target.ObjectIndex, RedrawType.Redraw);
 
     private async Task<bool> WaitUntilReadyAsync(Binding binding, CancellationToken cancellationToken)
     {
@@ -1138,7 +1105,7 @@ internal sealed class PairOwnedObjectHandler(
     {
         return !ReferenceEquals(_currentBinding, _requestedBinding) ||
                _requestedResolution is not null ||
-               (_currentBinding is not null && _reconcileState.Capture().HasWork);
+               (_currentBinding is not null && _reconcileState.HasPendingWork);
     }
 
     private static bool RuntimeStateMatches(Binding binding,

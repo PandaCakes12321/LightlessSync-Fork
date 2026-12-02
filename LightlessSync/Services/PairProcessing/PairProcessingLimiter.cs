@@ -27,25 +27,15 @@ public sealed class PairProcessingLimiter : DisposableMediatorSubscriberBase
         Mediator.Subscribe<PairProcessingLimitChangedMessage>(this, _ => UpdateLimits());
     }
 
-    internal ValueTask<IAsyncDisposable> AcquirePreparationAsync(CancellationToken token)
-        => _queue.AcquireAsync(PairProcessingWorkKind.Download, token);
+    internal ValueTask<IPairProcessingLease> AcquirePreparationAsync(int missingFiles, CancellationToken token)
+        => _queue.AcquireAsync(PairProcessingWorkKind.Download, token,
+            shortDownload: missingFiles <= TransferConcurrencyLimits.GetDownloadDispatchWindow(_configService.Current.ParallelDownloads));
 
-    internal ValueTask<IAsyncDisposable> AcquireApplicationAsync(CancellationToken token)
+    internal ValueTask<IPairProcessingLease> AcquireApplicationAsync(CancellationToken token)
         => _queue.AcquireAsync(PairProcessingWorkKind.Application, token);
 
     public PairProcessingLimiterSnapshot GetSnapshot()
-    {
-        var snapshot = _queue.GetSnapshot();
-        return new PairProcessingLimiterSnapshot(
-            snapshot.IsEnabled,
-            snapshot.DownloadLimit,
-            snapshot.ApplicationLimit,
-            snapshot.CombinedLimit,
-            snapshot.ActiveDownloads,
-            snapshot.ActiveApplications,
-            snapshot.WaitingDownloads,
-            snapshot.WaitingApplications);
-    }
+        => _queue.GetSnapshot();
 
     private void UpdateLimits()
     {

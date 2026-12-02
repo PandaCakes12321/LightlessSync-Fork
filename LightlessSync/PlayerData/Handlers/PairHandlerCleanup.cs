@@ -1,3 +1,4 @@
+using LightlessSync.API.Data.Enum;
 using LightlessSync.PlayerData.Integrations;
 using LightlessSync.Services.ActorTracking;
 using LightlessSync.Services.Events;
@@ -38,7 +39,7 @@ internal sealed partial class PairHandler
         var name = PlayerName;
         var cleanupTarget = CaptureCleanupTarget();
         var user = _pair.UserData;
-        var alias = GetPrimaryAliasOrUid();
+        var alias = this.GetAliasOrIdent();
 
         try
         {
@@ -105,7 +106,10 @@ internal sealed partial class PairHandler
         try
         {
             var context = new PairCleanupContext(applicationId, reason, mode, cleanupTarget, this, _effectReceipts,
-                PairCleanupScope.Handler, _penumbraSession);
+                PairCleanupScope.Handler, _penumbraSession)
+            {
+                RedrawWork = cleanupTarget is { IsValid: true } ? new(CaptureOwnedCleanupDraws) : null,
+            };
             var run = _integrationCleanupRunner.CreateRun(context);
             var report = context.ReleasesStructuralSources
                 ? await _integrationCleanupRunner.RunUntilCompleteAsync(run, cancellationToken).ConfigureAwait(false)
@@ -134,48 +138,94 @@ internal sealed partial class PairHandler
             return PairCleanupStepResult.Retry("cleanup redraw target is unavailable");
         }
 
-        var handler = CurrentGameObjectHandler;
-        if (handler is null || handler.Address == nint.Zero || handler.Address != cleanupTarget.Address)
-        {
-            return PairCleanupStepResult.Retry("cleanup redraw handler is unavailable");
-        }
-
-        if (!_ipcManager.Penumbra.APIAvailable)
+        var penumbra = _ipcManager.Penumbra;
+        if (!penumbra.APIAvailable)
         {
             return PairCleanupStepResult.Retry("Penumbra is unavailable for the cleanup redraw barrier");
         }
 
-        await _ownedObjectSyncCoordinator.RedrawRenderedForStructuralCleanupAsync(context.ApplicationId, cancellationToken)
-            .ConfigureAwait(false);
+        using var redrawCancellation = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        redrawCancellation.CancelAfter(TimeSpan.FromSeconds(10));
+        var redrawToken = redrawCancellation.Token;
+        var work = context.RedrawWork;
+        Task<bool>[]? pending = null;
+        if (work is { PendingOwned.Count: > 0 })
+        {
+            pending = new Task<bool>[work.PendingOwned.Count + 1];
+            for (int i = 0; i < work.PendingOwned.Count; ++i)
+                pending[i] = _actorDrawReadiness.WaitForOwnedCleanupRedrawAsync(work.PendingOwned[i], RequestRedraw, redrawToken);
+        }
 
-        var redrawRequested = false;
-        var targetAdmitted = await context.ExecuteOnValidatedTargetAsync(target =>
+        var player = work?.PlayerSettled == true ? Task.FromResult(true) : RequestPlayerRedrawAsync();
+        if (pending is not null)
+            pending[^1] = player;
+        bool playerSettled;
+        try
+        {
+            await (pending is null ? player : Task.WhenAll((Task[])pending)).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (redrawCancellation.IsCancellationRequested && !cancellationToken.IsCancellationRequested)
+        {
+            // Keep the sources while a queued redraw may still be pending.
+        }
+        finally
+        {
+            playerSettled = player.IsCompletedSuccessfully && player.Result;
+            if (work is not null)
             {
-                if (_dalamudUtil.IsZoning)
-                {
-                    return;
-                }
-
-                Logger.LogDebug("[{ApplicationId}] Calling on IPC: PenumbraRedrawDirectCleanup", context.ApplicationId);
-                redrawRequested = _ipcManager.Penumbra.TryRequestImmediateRedraw(target.ObjectIndex, RedrawType.Redraw);
-            }, cancellationToken)
-            .ConfigureAwait(false);
-        if (!targetAdmitted)
-        {
-            return PairCleanupStepResult.Retry("cleanup redraw target changed before the redraw request");
+                work.PlayerSettled = playerSettled;
+                if (pending is not null)
+                    for (int i = pending.Length - 2; i >= 0; --i)
+                        if (pending[i].IsCompletedSuccessfully && pending[i].Result)
+                            work.PendingOwned.RemoveAt(i);
+            }
         }
 
-        if (!redrawRequested)
+        if (!playerSettled)
         {
-            return PairCleanupStepResult.Retry("Penumbra rejected the cleanup redraw request");
+            playerSettled = !await context.RevalidateTargetAsync(cancellationToken).ConfigureAwait(false);
+            if (work is not null)
+                work.PlayerSettled = playerSettled;
         }
 
-        var stable = await _actorDrawReadiness.WaitUntilNotDrawingAsync(Logger, handler, context.ApplicationId,
-                ActorDrawReadinessService.ActorDrawWaitOptions.AfterMutation(10000), cancellationToken)
-            .ConfigureAwait(false);
-        return stable
-            ? PairCleanupStepResult.Completed()
-            : PairCleanupStepResult.Retry("cleanup target did not become draw-stable");
+        if (!playerSettled)
+            return PairCleanupStepResult.Retry("player cleanup redraw did not complete");
+        return context.HasPendingOwnedRedraws
+            ? PairCleanupStepResult.Retry("owned cleanup redraw did not complete")
+            : PairCleanupStepResult.Completed();
+
+        bool RequestRedraw(ushort index)
+            => !_dalamudUtil.IsZoning && penumbra.TryRequestImmediateRedraw(index, RedrawType.Redraw);
+
+        Task<bool> RequestPlayerRedrawAsync()
+        {
+            var handler = CurrentGameObjectHandler;
+            if (handler is null || handler.Address == nint.Zero || handler.Address != cleanupTarget.Address)
+                return Task.FromResult(false);
+
+            return penumbra.RunApplicationBoundRedrawOperationAsync(Logger, handler, _ =>
+            {
+                bool requested = false;
+                bool admitted = ExecutePlayerTargetEffectOnFrameworkThread(cleanupTarget,
+                    target => requested = RequestRedraw((ushort)target.ObjectIndex), redrawToken, requireVisible: false);
+                return admitted && requested;
+            }, redrawToken);
+        }
+    }
+
+    private IEnumerable<ActorObjectService.ActorDescriptor> CaptureOwnedCleanupDraws(PairTarget target)
+    {
+        if (CurrentGameObjectHandler is not { } handler || handler.Address != target.Address)
+            yield break;
+
+        foreach (var actor in _actorObjectService.GetOwnedActorCandidates(handler.EntityId))
+        {
+            if (!actor.IsInGpose
+                && actor.OwnedKind is ObjectKind.MinionOrMount or ObjectKind.Pet or ObjectKind.Companion or ObjectKind.FashionAccessory
+                && _actorObjectService.TryReadRedrawRuntimeState(actor, out var state)
+                && state is { DrawObjectAddress: not 0 })
+                yield return actor;
+        }
     }
 
     bool IPairTargetEffectAdmission.IsHandlerLifetimeCurrent(PairHandlerRealizationLease handlerLease)

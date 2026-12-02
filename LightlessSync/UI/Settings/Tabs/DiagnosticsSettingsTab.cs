@@ -825,11 +825,8 @@ internal sealed class DiagnosticsSettingsTab : IDisposable
                     {
                         try
                         {
-                            var debugInfo = pair.GetDebugInfo();
-                            var penumbraDump = await SettingsHelper.BuildPenumbraCollectionDumpAsync(
-                                pair, debugInfo, _ctx.IpcManager, _ctx.Logger).ConfigureAwait(false);
-                            var pairText = SettingsHelper.BuildPairDiagnosticsText(
-                                pair, pairSnapshot, _ctx.EventAggregator, penumbraDump);
+                            var pairText = await SettingsHelper.BuildPairDiagnosticsTextAsync(_ctx, pair, pairSnapshot)
+                                .ConfigureAwait(false);
                             var pairDir = pair.IsVisible ? "pairs/visible" : "pairs/not-visible";
                             {
                                 var pairEntry = archive.CreateEntry($"{pairDir}/{uid}.txt");

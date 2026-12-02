@@ -1,4 +1,5 @@
 using LightlessSync.WebAPI.Files.Models;
+using System.Runtime.InteropServices;
 
 namespace LightlessSync.WebAPI.Files
 {
@@ -7,19 +8,45 @@ namespace LightlessSync.WebAPI.Files
         public static QueuedDownloadBatch[] Create(IReadOnlyList<DownloadFileTransfer> downloads, int maxBatchesPerHost)
         {
             ArgumentOutOfRangeException.ThrowIfLessThan(maxBatchesPerHost, 1);
-            List<QueuedDownloadBatch> result = [];
-            foreach (IGrouping<(string Host, int Port), DownloadFileTransfer> group in downloads.GroupBy(static download =>
-                     {
-                         Uri uri = download.DownloadUri;
-                         return (uri.Host, uri.Port);
-                     }))
+            if (downloads.Count == 0)
+                return [];
+
+            var groups = new OrderedDictionary<(string Host, int Port), List<DownloadFileTransfer>>();
+            (string? Url, List<DownloadFileTransfer>? Items) current = default, previous = default;
+            foreach (var download in downloads)
             {
-                List<DownloadFileTransfer> items = group.ToList();
+                string url = download.QueueDownloadUrl;
+                if (current.Items is null || !string.Equals(current.Url, url, StringComparison.Ordinal))
+                {
+                    if (previous.Items is not null && string.Equals(previous.Url, url, StringComparison.Ordinal))
+                    {
+                        (current, previous) = (previous, current);
+                    }
+                    else
+                    {
+                        Uri uri = download.DownloadUri;
+                        var key = (uri.Host, uri.Port);
+                        if (!groups.TryGetValue(key, out var items))
+                        {
+                            items = [];
+                            groups.Add(key, items);
+                        }
+                        if (!ReferenceEquals(items, current.Items))
+                            previous = current;
+                        current = (url, items);
+                    }
+                }
+                current.Items.Add(download);
+            }
+
+            List<QueuedDownloadBatch> result = [];
+            foreach (var (origin, items) in groups)
+            {
                 int chunkSize = (items.Count - 1) / Math.Min(maxBatchesPerHost, items.Count) + 1;
                 int batchCount = (items.Count - 1) / chunkSize + 1;
                 List<DownloadFileTransfer>[] batches = Balance(items, batchCount, chunkSize);
                 for (int index = 0; index < batches.Length; index++)
-                    result.Add(new QueuedDownloadBatch($"{group.Key.Host}:{group.Key.Port}#{index + 1}", batches[index]));
+                    result.Add(new QueuedDownloadBatch($"{origin.Host}:{origin.Port}#{index + 1}", batches[index]));
             }
 
             return result.ToArray();
@@ -50,38 +77,50 @@ namespace LightlessSync.WebAPI.Files
             }
 
             List<DownloadFileTransfer>[] batches = new List<DownloadFileTransfer>[batchCount];
-            if (originalMaximum > largestFile && (originalMaximum - 1) * (uint)batchCount >= totalSize)
-            {
-                UInt128[] sizes = new UInt128[batchCount];
-                for (int index = 0; index < batchCount; index++)
-                    batches[index] = new List<DownloadFileTransfer>(chunkSize);
+            if (originalMaximum > largestFile && (originalMaximum - 1) * (uint)batchCount >= totalSize
+                && TryImproveBalance(items, batches, chunkSize, originalMaximum))
+                return batches;
 
-                foreach (DownloadFileTransfer item in items.OrderByDescending(static item => item.Total)
-                             .ThenBy(static item => item.Hash, StringComparer.OrdinalIgnoreCase))
-                {
-                    int next = 0;
-                    for (int index = 1; index < batchCount; index++)
-                    {
-                        if (sizes[index] < sizes[next]
-                            || sizes[index] == sizes[next] && batches[index].Count < batches[next].Count)
-                            next = index;
-                    }
-
-                    batches[next].Add(item);
-                    sizes[next] += (ulong)Math.Max(0, item.Total);
-                }
-
-                if (sizes.Max() < originalMaximum)
-                    return batches;
-            }
-
+            var source = CollectionsMarshal.AsSpan(items);
             for (int index = 0; index < batchCount; index++)
             {
                 int start = index * chunkSize;
-                batches[index] = items.GetRange(start, Math.Min(chunkSize, items.Count - start));
+                var original = source.Slice(start, Math.Min(chunkSize, items.Count - start));
+                var batch = batches[index] ??= new(original.Length);
+                batch.Clear();
+                batch.AddRange(original);
             }
 
             return batches;
+        }
+
+        private static bool TryImproveBalance(List<DownloadFileTransfer> items, List<DownloadFileTransfer>[] batches,
+            int chunkSize, UInt128 originalMaximum)
+        {
+            Span<UInt128> sizes = batches.Length <= 64 ? stackalloc UInt128[batches.Length] : new UInt128[batches.Length];
+            sizes.Clear();
+            for (int index = 0; index < batches.Length; index++)
+                batches[index] = new List<DownloadFileTransfer>(chunkSize);
+
+            foreach (var item in items.OrderByDescending(static item => item.Total)
+                         .ThenBy(static item => item.Hash, StringComparer.OrdinalIgnoreCase))
+            {
+                int next = 0;
+                for (int index = 1; index < sizes.Length; index++)
+                {
+                    if (sizes[index] < sizes[next]
+                        || sizes[index] == sizes[next] && batches[index].Count < batches[next].Count)
+                        next = index;
+                }
+
+                sizes[next] += (ulong)Math.Max(0, item.Total);
+                if (sizes[next] >= originalMaximum)
+                    return false;
+
+                batches[next].Add(item);
+            }
+
+            return true;
         }
     }
 }

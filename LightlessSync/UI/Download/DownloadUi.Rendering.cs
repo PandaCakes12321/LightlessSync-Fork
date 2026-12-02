@@ -91,38 +91,11 @@ internal partial class DownloadUi
 
         foreach (var transfer in snapshot.Entries)
         {
-            var handler = _downloadUiState.ResolveCurrentHandler(transfer.OwnerKey, transfer.Handler);
-            if (handler is null)
-            {
-                _downloadUiState.ClearSmoothedPosition(transfer.DownloadKey);
+            var source = transfer.Transfer;
+            var gameObject = _downloadUiState.ResolveCurrentHandler(source.OwnerKey, source.Handler)?.GetGameObject();
+            var screenPos = source.UpdateScreenPosition(gameObject is null ? Vector2.Zero : _dalamudUtilService.WorldToScreen(gameObject));
+            if (screenPos == Vector2.Zero)
                 continue;
-            }
-
-            var gameObject = handler.GetGameObject();
-            if (gameObject == null)
-            {
-                _downloadUiState.ClearSmoothedPosition(transfer.DownloadKey);
-                continue;
-            }
-
-            var rawPos = _dalamudUtilService.WorldToScreen(gameObject);
-            if (rawPos == Vector2.Zero)
-            {
-                _downloadUiState.ClearSmoothedPosition(transfer.DownloadKey);
-                continue;
-            }
-
-            Vector2 screenPos;
-            if (_downloadUiState.TryGetSmoothedPosition(transfer.DownloadKey, out var lastPos) && (rawPos - lastPos).Length() < 4f)
-            {
-                screenPos = lastPos;
-            }
-            else
-            {
-                screenPos = rawPos;
-            }
-
-            _downloadUiState.SetSmoothedPosition(transfer.DownloadKey, screenPos);
 
             var downloadText = FormatCompactTransferText(transfer);
             var textSize = frame.TransferBarsShowText

@@ -7,17 +7,17 @@ namespace LightlessSync.PlayerData.Pairs
     {
         public static async Task<PairAssetResolutionProgress?> RefreshAsync(PairAssetResolutionSession session,
             PairAssetOptimizationScheduleResult optimization,
-            Func<IReadOnlyList<string>, CancellationToken, Task> waitForPendingJobs, Func<string, long> getOutputVersion,
+            Func<IEnumerable<string>, CancellationToken, Task> waitForPendingJobs, Func<string, long> getOutputVersion,
             Func<PairAssetResolutionSession, CancellationToken, Task<PairAssetResolutionProgress>> realize,
             CancellationToken token)
         {
-            await waitForPendingJobs(optimization.TextureHashes, token).ConfigureAwait(false);
+            await waitForPendingJobs(optimization.TextureWork.Select(static work => work.Hash), token).ConfigureAwait(false);
             token.ThrowIfCancellationRequested();
 
             List<string>? completedHashes = null;
             foreach (var work in optimization.TextureWork)
             {
-                if (getOutputVersion(work.Hash) > work.OutputVersion)
+                if (work.HasNewOutput(getOutputVersion(work.Hash)))
                 {
                     (completedHashes ??= []).Add(work.Hash);
                 }

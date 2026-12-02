@@ -1,6 +1,8 @@
+using LightlessSync.API.Routes;
 using Microsoft.Extensions.Logging;
 using System.Buffers;
 using System.Net;
+using System.Net.Http.Headers;
 using System.Net.Http.Json;
 using System.Text.Json;
 
@@ -10,18 +12,40 @@ internal static class FileHttpResponseReader
 {
     internal static readonly TimeSpan NoProgressTimeout = TimeSpan.FromSeconds(30);
 
+    internal static bool HasArchiveContentEncoding(HttpContentHeaders headers, bool allowWrappedLz4 = false)
+    {
+        var encodings = headers.ContentEncoding;
+        if (encodings.Count == 0)
+            return true;
+        if (encodings.Count != 1)
+            return false;
+
+        string encoding = encodings.First();
+        return string.Equals(encoding, "identity", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(encoding, LightlessFiles.FileFormatAscf, StringComparison.OrdinalIgnoreCase)
+            || (allowWrappedLz4 && string.Equals(encoding, LightlessFiles.FileFormatWrappedLz4, StringComparison.OrdinalIgnoreCase));
+    }
+
+    internal static ContentRangeHeaderValue? GetSinglePartByteRange(HttpContentHeaders headers)
+    {
+        return headers.ContentRange is { HasRange: true, HasLength: true } range
+            && string.Equals(range.Unit, "bytes", StringComparison.OrdinalIgnoreCase)
+            && !string.Equals(headers.ContentType?.MediaType, "multipart/byteranges", StringComparison.OrdinalIgnoreCase)
+            ? range : null;
+    }
+
     internal static async Task<BufferedContent> ReadAsync(HttpResponseMessage response, int maximumBytes, CancellationToken token)
     {
         token.ThrowIfCancellationRequested();
         response.EnsureSuccessStatusCode();
-        return await ReadContentAsync(response.Content, maximumBytes, token).ConfigureAwait(false);
+        return await ReadContentAsync(response.Content, maximumBytes, NoProgressTimeout, token).ConfigureAwait(false);
     }
 
     internal static async Task<BufferedContent> ReadBufferedAsync(HttpResponseMessage response, int maximumBytes, CancellationToken token)
     {
         try
         {
-            return await ReadContentAsync(response.Content, maximumBytes, token).ConfigureAwait(false);
+            return await ReadContentAsync(response.Content, maximumBytes, NoProgressTimeout, token).ConfigureAwait(false);
         }
         catch (Exception ex) when (ex is InvalidDataException or IOException)
         {
@@ -56,55 +80,86 @@ internal static class FileHttpResponseReader
         throw new HttpRequestException($"{operation} returned blank success body");
     }
 
-    private static async Task<BufferedContent> ReadContentAsync(HttpContent content, int maximumBytes, CancellationToken token)
+    internal static void ResetReadDeadline(ref CancellationTokenSource deadline, CancellationToken token)
+    {
+        if (!deadline.TryReset())
+        {
+            deadline.Dispose();
+            deadline = CancellationTokenSource.CreateLinkedTokenSource(token);
+        }
+    }
+
+    internal static async Task<BufferedContent> ReadContentAsync(HttpContent content, int maximumBytes, TimeSpan readTimeout,
+        CancellationToken token)
     {
         token.ThrowIfCancellationRequested();
         if (content.Headers.ContentLength > maximumBytes)
             throw new InvalidDataException("File service response exceeds the response limit.");
 
-        using CancellationTokenSource deadline = CancellationTokenSource.CreateLinkedTokenSource(token);
-        deadline.CancelAfter(NoProgressTimeout);
-        int initialSize = (int)Math.Min(maximumBytes, content.Headers.ContentLength ?? 64 * 1024);
-        byte[] buffer = ArrayPool<byte>.Shared.Rent(Math.Max(1, initialSize));
-        bool ownsBuffer = true;
+        byte[]? buffer = null;
         try
         {
+            CancellationTokenSource deadline = CancellationTokenSource.CreateLinkedTokenSource(token);
+            Stream? stream = null;
             int count = 0;
-            await using (Stream stream = await content.ReadAsStreamAsync(deadline.Token).ConfigureAwait(false))
+            try
             {
+                int initialSize = (int)Math.Min(maximumBytes, content.Headers.ContentLength ?? 64 * 1024);
+                buffer = ArrayPool<byte>.Shared.Rent(Math.Max(1, initialSize));
+                Task<Stream> opening = content.ReadAsStreamAsync(deadline.Token);
+                bool openingPending = !opening.IsCompleted;
+                if (openingPending)
+                    deadline.CancelAfter(readTimeout);
+                stream = await opening.ConfigureAwait(false);
+                if (openingPending)
+                    ResetReadDeadline(ref deadline, token);
+
                 while (true)
                 {
-                    deadline.CancelAfter(NoProgressTimeout);
-                    if (count == maximumBytes)
-                    {
-                        if (await stream.ReadAsync(new byte[1], deadline.Token).ConfigureAwait(false) != 0)
-                            throw new InvalidDataException("File service response exceeds the response limit.");
-                        break;
-                    }
-                    if (count == buffer.Length)
+                    token.ThrowIfCancellationRequested();
+                    bool atLimit = count == maximumBytes;
+                    if (!atLimit && count == buffer.Length)
                     {
                         byte[] expanded = ArrayPool<byte>.Shared.Rent((int)Math.Min(maximumBytes, buffer.Length * 2L));
                         buffer.AsSpan(0, count).CopyTo(expanded);
                         ArrayPool<byte>.Shared.Return(buffer);
                         buffer = expanded;
                     }
-                    int read = await stream.ReadAsync(buffer.AsMemory(count, Math.Min(buffer.Length - count, maximumBytes - count)), deadline.Token).ConfigureAwait(false);
+                    Memory<byte> destination = atLimit
+                        ? new byte[1]
+                        : buffer.AsMemory(count, Math.Min(buffer.Length - count, maximumBytes - count));
+                    ValueTask<int> pendingRead = stream.ReadAsync(destination, deadline.Token);
+                    bool readPending = !pendingRead.IsCompleted;
+                    if (readPending)
+                        deadline.CancelAfter(readTimeout);
+                    int read = await pendingRead.ConfigureAwait(false);
+                    if (readPending)
+                        ResetReadDeadline(ref deadline, token);
                     if (read == 0) break;
+                    if (atLimit)
+                        throw new InvalidDataException("File service response exceeds the response limit.");
                     count += read;
                 }
             }
-            deadline.Token.ThrowIfCancellationRequested();
+            catch (OperationCanceledException ex) when (deadline.IsCancellationRequested && !token.IsCancellationRequested)
+            {
+                throw new TimeoutException($"File service response stalled for {readTimeout}.", ex);
+            }
+            finally
+            {
+                deadline.Dispose();
+                if (stream is not null)
+                    await stream.DisposeAsync().ConfigureAwait(false);
+            }
+
+            token.ThrowIfCancellationRequested();
             BufferedContent payload = new(buffer, count) { Headers = { ContentType = content.Headers.ContentType } };
-            ownsBuffer = false;
+            buffer = null;
             return payload;
-        }
-        catch (OperationCanceledException ex) when (!token.IsCancellationRequested)
-        {
-            throw new TimeoutException($"File service response stalled for {NoProgressTimeout}.", ex);
         }
         finally
         {
-            if (ownsBuffer)
+            if (buffer is not null)
                 ArrayPool<byte>.Shared.Return(buffer);
         }
     }

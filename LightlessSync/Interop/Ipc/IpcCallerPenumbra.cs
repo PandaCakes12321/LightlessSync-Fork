@@ -198,30 +198,16 @@ public sealed class IpcCallerPenumbra : IpcServiceBase
         return _resources.ResolvePathsAsync(forward, reverse);
     }
 
-    public Task RedrawAsync(ILogger logger, GameObjectHandler handler, Guid applicationId, CancellationToken token)
+    public Task RedrawAsync(ILogger logger, GameObjectHandler handler, CancellationToken token)
     {
-        return _redraw.RedrawAsync(logger, handler, applicationId, token);
-    }
-
-    internal Task<bool> RunRedrawOperationAsync(ILogger logger, GameObjectHandler handler, Guid applicationId,
-        Func<ICharacter, bool> operation, CancellationToken token)
-    {
-        return _redraw.RunRedrawOperationAsync(logger, handler, applicationId, operation, token);
+        return _redraw.RedrawAsync(logger, handler, token);
     }
 
     internal Task<bool> RunApplicationBoundRedrawOperationAsync(
         ILogger logger,
-        GameObjectHandler handler, Guid applicationId, Func<ICharacter, bool> operation, CancellationToken token)
+        GameObjectHandler handler, Func<ICharacter, bool> operation, CancellationToken token)
     {
-        return _redraw.RunApplicationBoundRedrawOperationAsync(logger, handler, applicationId, operation, token);
-    }
-
-    internal Task<PenumbraRedrawOperationResult> RunApplicationBoundRedrawOperationAsync(
-        ILogger logger,
-        GameObjectHandler handler, Guid applicationId, Func<ICharacter, PenumbraRedrawOperationResult> operation,
-        CancellationToken token)
-    {
-        return _redraw.RunApplicationBoundRedrawOperationAsync(logger, handler, applicationId, operation, token);
+        return _redraw.RunApplicationBoundRedrawOperationAsync(logger, handler, operation, token);
     }
 
     /// <summary>

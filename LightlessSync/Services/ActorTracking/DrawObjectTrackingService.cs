@@ -108,6 +108,14 @@ public sealed unsafe class DrawObjectTrackingService : IHostedService, IDisposab
         return ValidateGameObjectLinkIfOnFramework(gameObject, link);
     }
 
+    internal bool TryGetDrawOwner(nint drawObject, out nint actor, out ushort objectIndex)
+    {
+        bool found = _drawObjectToGameObject.TryGetValue(drawObject, out var link);
+        actor = link.GameObject;
+        objectIndex = link.ObjectIndex;
+        return found;
+    }
+
     private bool ValidateGameObjectLinkIfOnFramework(nint gameObject, DrawObjectLink link)
     {
         if (!_framework.IsInFrameworkUpdateThread)
@@ -339,7 +347,7 @@ public sealed unsafe class DrawObjectTrackingService : IHostedService, IDisposab
             _logger.LogTrace("[Draw] link: gameObject={GameObject:X} drawObject={DrawObject:X}", gameObject, drawObject);
         }
         CompleteDrawLinkWaiters(gameObject, true);
-        PublishLinked(gameObject, drawObject, objectIndex);
+        PublishDrawLink(new DrawObjectLinkedMessage(gameObject, drawObject, objectIndex));
     }
 
     private void UnlinkDrawObject(nint drawObject)
@@ -364,21 +372,11 @@ public sealed unsafe class DrawObjectTrackingService : IHostedService, IDisposab
         _drawObjectToGameObject[drawObject] = new GameObjectLink(gameObject, objectIndex);
     }
 
-    private void PublishLinked(nint gameObject, nint drawObject, ushort objectIndex)
-    {
-        var message = new DrawObjectLinkedMessage(gameObject, drawObject, objectIndex);
-        if (_framework.IsInFrameworkUpdateThread)
-        {
-            _mediator.Publish(message);
-            return;
-        }
-
-        QueueTrackingWork(() => _mediator.Publish(message));
-    }
-
     private void PublishUnlinked(nint gameObject, nint drawObject)
+        => PublishDrawLink(new DrawObjectUnlinkedMessage(gameObject, drawObject));
+
+    private void PublishDrawLink<T>(T message) where T : SameThreadMessage
     {
-        var message = new DrawObjectUnlinkedMessage(gameObject, drawObject);
         if (_framework.IsInFrameworkUpdateThread)
         {
             _mediator.Publish(message);

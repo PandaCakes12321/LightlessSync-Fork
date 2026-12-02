@@ -72,7 +72,7 @@ internal sealed class PairIntegrationApplyRunner
     }
 
     private static PairIntegrationApplyReport Execute(PairApplyTargetContext context,
-        IEnumerable<IFrameworkCharacterApplyStep> executors)
+        IFrameworkCharacterApplyStep[] executors)
     {
         var reports = ExecuteSteps(context, executors);
         context.CancellationToken.ThrowIfCancellationRequested();
@@ -80,7 +80,7 @@ internal sealed class PairIntegrationApplyRunner
     }
 
     private PairIntegrationApplyReport ExecutePlayer(PairApplyTargetContext context,
-        IEnumerable<IFrameworkCharacterApplyStep> executors, PulsarPreparationResult pulsarPreparation)
+        IFrameworkCharacterApplyStep[] executors, PulsarPreparationResult pulsarPreparation)
     {
         var reports = ExecuteSteps(context, executors);
         if ((context.SelectedTypes & PairChangeType.Pulsar) != PairChangeType.None)
@@ -95,17 +95,18 @@ internal sealed class PairIntegrationApplyRunner
     }
 
     private static List<PairIntegrationApplyStepReport> ExecuteSteps(PairApplyTargetContext context,
-        IEnumerable<IFrameworkCharacterApplyStep> executors)
+        IFrameworkCharacterApplyStep[] executors)
     {
-        List<PairIntegrationApplyStepReport> reports =
-        [
-            .. from executor in executors
-            let field = executor.Field
-            let type = field.Type
-            where (context.SelectedTypes & type) != PairChangeType.None
-            select new PairIntegrationApplyStepReport(type,
-                ExecuteEntry(context, field, executor, executor.ApplyOnFrameworkThread))
-        ];
+        List<PairIntegrationApplyStepReport> reports = [];
+        foreach (var executor in executors)
+        {
+            var field = executor.Field;
+            if ((context.SelectedTypes & field.Type) != PairChangeType.None)
+            {
+                reports.Add(new PairIntegrationApplyStepReport(field.Type,
+                    ExecuteEntry(context, field, executor, executor.ApplyOnFrameworkThread)));
+            }
+        }
 
         return reports;
     }
@@ -131,7 +132,6 @@ internal sealed class PairIntegrationApplyRunner
                 var admitted = new AdmittedPairApplyContext(context.ApplicationId,
                     field.GetEncoded(context.DesiredSnapshot, target.ObjectKind), target, context.TargetDisplayName,
                     context.EffectReceipts);
-                context.CaptureRedrawBaseline(target, field.Type);
                 result = operation(admitted);
             }
             if (result.UnavailableState.HasValue || result.RecheckIpcState)

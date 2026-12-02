@@ -33,7 +33,6 @@ using LightlessSync.API.Routing;
 using Microsoft.Extensions.DependencyInjection;
 using LightlessSync.WebAPI.SignalR.Utils;
 using Microsoft.Extensions.Logging;
-using System.Collections.Concurrent;
 using System.Globalization;
 using System.Numerics;
 using System.Reflection;
@@ -41,7 +40,7 @@ using Environment = System.Environment;
 
 namespace LightlessSync.UI;
 
-public partial class SettingsUi : WindowMediatorSubscriberBase
+internal partial class SettingsUi : WindowMediatorSubscriberBase
 {
     private const string SettingsTitleLabel = "LIGHTLESS";
 
@@ -72,7 +71,6 @@ public partial class SettingsUi : WindowMediatorSubscriberBase
 
     private readonly ApiController _apiController;
     private readonly LightlessConfigService _configService;
-    private readonly ConcurrentDictionary<string, DownloadUiTrackedEntry> _currentDownloads = new(StringComparer.Ordinal);
     private readonly IpcManager _ipcManager;
     private readonly PairUiService _pairUiService;
     private readonly PlayerPerformanceConfigService _playerPerformanceConfigService;
@@ -224,6 +222,7 @@ public partial class SettingsUi : WindowMediatorSubscriberBase
         FileUploadManager fileTransferManager,
         FileTransferOrchestrator fileTransferOrchestrator,
         FileDownloadManager fileDownloadManager,
+        DownloadUiState downloadUiState,
         ShardHealthTracker shardHealthTracker,
         DownloadSessionStats downloadSessionStats,
         FileCacheManager fileCacheManager,
@@ -285,7 +284,7 @@ public partial class SettingsUi : WindowMediatorSubscriberBase
             NameplateService = nameplateService,
             ActorObjectService = actorObjectService,
             OptimizationSettingsPanel = _optimizationSettingsPanel,
-            CurrentDownloads = _currentDownloads,
+            DownloadUiState = downloadUiState,
             CharacterDataSnapshotProvider = localCharacterDataSnapshotProvider,
             XivDataAnalyzer = xivDataAnalyzer,
         };
@@ -336,19 +335,6 @@ public partial class SettingsUi : WindowMediatorSubscriberBase
         SubscribeUi<SwitchToIntroUiMessage>((_) => IsOpen = false);
         SubscribeUi<CutsceneStartMessage>((_) => UiSharedService_GposeStart());
         SubscribeUi<CutsceneEndMessage>((_) => UiSharedService_GposeEnd());
-        Mediator.Subscribe<DownloadStartedMessage>(this,
-            msg => _currentDownloads[msg.DownloadKey] = new DownloadUiTrackedEntry(msg.Handler, msg.OwnerKey, msg.DisplayName, msg.DownloadStatus, msg.Progress));
-        Mediator.Subscribe<DownloadFinishedMessage>(this, msg => _currentDownloads.TryRemove(msg.DownloadKey, out _));
-        Mediator.Subscribe<DownloadClearedMessage>(this, msg =>
-        {
-            if (string.IsNullOrWhiteSpace(msg.DownloadKey))
-            {
-                _currentDownloads.Clear();
-                return;
-            }
-
-            _currentDownloads.TryRemove(msg.DownloadKey, out _);
-        });
         shutdownParticipants.Register(_workTracker.ShutdownAsync);
     }
 

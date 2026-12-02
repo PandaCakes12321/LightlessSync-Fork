@@ -30,7 +30,7 @@ internal sealed class CharacterSyncBuilder(CharacterSyncSnapshot? snapshot = nul
 
     public CharacterSyncSnapshot Build()
     {
-        return _values.Count == 0 ? CharacterSyncSnapshot.Empty : new CharacterSyncSnapshot(_values);
+        return _values.Count == 0 ? CharacterSyncSnapshot.Empty : CharacterSyncSnapshot.FromValues(_values);
     }
 
     private void Set(CharacterFieldKey key, CharacterFieldValue value)
