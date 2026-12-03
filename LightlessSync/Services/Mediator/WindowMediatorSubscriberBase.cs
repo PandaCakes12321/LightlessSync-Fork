@@ -1,8 +1,10 @@
+using Dalamud.Bindings.ImGui;
 using Dalamud.Interface.Windowing;
 using LightlessSync.Services.Diagnostics.Profiling;
 using LightlessSync.UI.Style;
 using Microsoft.Extensions.Logging;
 using System.Collections.Concurrent;
+using System.Numerics;
 
 namespace LightlessSync.Services.Mediator;
 
@@ -14,6 +16,22 @@ public abstract class WindowMediatorSubscriberBase : Window, IMediatorSubscriber
     private readonly string _drawPerformanceCounterName;
     private ConcurrentQueue<(Action Action, IMediatorExecutionGuard? Guard)>? _pendingUiActions;
     private int _disposed;
+    private LayoutResetState _layoutResetState;
+    private LayoutOverrides _layoutBeforeReset;
+
+    private static readonly Vector2 _defaultWindowOffset = new(60f, 60f);
+
+    private enum LayoutResetState
+    {
+        None,
+        Pending,
+        Applied,
+    }
+
+    private readonly record struct LayoutOverrides(
+        Vector2? Position, ImGuiCond PositionCondition,
+        Vector2? Size, ImGuiCond SizeCondition,
+        bool? Collapsed, ImGuiCond CollapsedCondition);
 
     protected WindowMediatorSubscriberBase(ILogger logger, LightlessMediator mediator, string name,
         PerformanceCollectorService performanceCollectorService, bool subscribeToUiToggle = true) : base(name)
@@ -25,6 +43,13 @@ public abstract class WindowMediatorSubscriberBase : Window, IMediatorSubscriber
         _drawPerformanceCounterName = PerformanceCollectorService.BuildCounterName(this, "Draw");
         _logger.LogTrace("Creating {type}", GetType());
         AllowBackgroundBlur = false;
+
+        SubscribeUi<ResetUiLayoutMessage>(_ =>
+        {
+            RestoreLayoutAfterReset();
+            _layoutResetState = LayoutResetState.Pending;
+            OnLayoutResetRequested();
+        });
 
         if (subscribeToUiToggle)
         {
@@ -84,6 +109,60 @@ public abstract class WindowMediatorSubscriberBase : Window, IMediatorSubscriber
                 _logger.LogError(ex, "Failed to update {WindowType}", GetType().Name);
             }
         }
+    }
+
+    /// <summary>
+    /// Hook that lets a subclass execute code after `/light resetui`. Used by CompactUi to open itself
+    /// after reset, since that seems like good UX.
+    /// </summary>
+    protected virtual void OnLayoutResetRequested()
+    {
+    }
+
+    /// <summary>
+    /// Used to reset window position via `/light resetui`.
+    /// </summary>
+    public override void PreDraw()
+    {
+        base.PreDraw();
+        RestoreLayoutAfterReset();
+        ApplyPendingLayoutReset();
+    }
+
+    private void ApplyPendingLayoutReset()
+    {
+        if (_layoutResetState != LayoutResetState.Pending)
+            return;
+
+        _layoutBeforeReset = new(Position, PositionCondition, Size, SizeCondition, Collapsed, CollapsedCondition);
+
+        Position ??= ForceMainWindow
+            ? _defaultWindowOffset
+            : ImGui.GetMainViewport().Pos + _defaultWindowOffset;
+        PositionCondition = ImGuiCond.Always;
+        Size ??= Vector2.Zero;
+        SizeCondition = ImGuiCond.Always;
+        Collapsed = false;
+        CollapsedCondition = ImGuiCond.Always;
+
+        IsPinned = false;
+        IsClickthrough = false;
+
+        _layoutResetState = LayoutResetState.Applied;
+    }
+
+    private void RestoreLayoutAfterReset()
+    {
+        if (_layoutResetState != LayoutResetState.Applied)
+            return;
+
+        Position = _layoutBeforeReset.Position;
+        PositionCondition = _layoutBeforeReset.PositionCondition;
+        Size = _layoutBeforeReset.Size;
+        SizeCondition = _layoutBeforeReset.SizeCondition;
+        Collapsed = _layoutBeforeReset.Collapsed;
+        CollapsedCondition = _layoutBeforeReset.CollapsedCondition;
+        _layoutResetState = LayoutResetState.None;
     }
 
     public override bool DrawConditions()

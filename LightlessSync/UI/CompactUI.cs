@@ -540,6 +540,12 @@ internal partial class CompactUi : WindowMediatorSubscriberBase
 
     #region Content Drawing
 
+    protected override void OnLayoutResetRequested()
+    {
+        if (_configService.Current.HasValidSetup())
+            IsOpen = true;
+    }
+
     private CompactUiSidebarPosition GetCompactSidebarPosition()
         => _configService.Current.CompactUiSidebarPosition;
 
