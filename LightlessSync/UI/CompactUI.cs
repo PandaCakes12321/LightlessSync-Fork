@@ -1680,6 +1680,17 @@ internal partial class CompactUi : WindowMediatorSubscriberBase
             drewBanner = true;
         }
 
+        if (_configService.Current.GlobalVanillaMode)
+        {
+            if (drewBanner)
+            {
+                ImGuiHelpers.ScaledDummy(CompactWarningBannerSpacing);
+            }
+
+            DrawCompactWarningBanner(CreateCompactVanillaModeBannerContent());
+            drewBanner = true;
+        }
+
         var server = _serverManager.CurrentServer;
         if (_oauthState.GetPendingSignInConfirmation(server) is { } confirmation)
         {
@@ -1689,6 +1700,26 @@ internal partial class CompactUi : WindowMediatorSubscriberBase
         }
 
         return drewBanner;
+    }
+
+    private BannerContent CreateCompactVanillaModeBannerContent()
+    {
+        return new BannerContent(
+            "compact-warning-vanilla-mode",
+            "VANILLA MODE ON",
+            "Everyone can see your mods, but you can't see theirs.",
+            UIColors.Get("LightlessYellow"))
+        {
+            TitleIcon = FontAwesomeIcon.None,
+            Button = new BannerButton(
+                "compact-warning-vanilla-mode-off",
+                FontAwesomeIcon.PowerOff,
+                new Vector4(0f, 0f, 0f, 0.92f),
+                () => GlobalModFilterUi.SetVanillaMode(_configService, _lightlessMediator, false))
+            {
+                TooltipText = "Turn vanilla mode off and reapply everyone's mods",
+            },
+        };
     }
 
     private bool TryCreateCompactVersionBannerContent(out BannerContent content)
