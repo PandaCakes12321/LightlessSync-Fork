@@ -1592,8 +1592,8 @@ internal partial class CompactUi
             content.Text(temporarySources switch
             {
                 TemporarySyncSource.Party => "You are temporarily paired (Party Sync)",
-                TemporarySyncSource.Nearby => "You are temporarily paired (" + UiSharedService.CitySyncLabel + ")",
-                TemporarySyncSource.Party | TemporarySyncSource.Nearby => "You are temporarily paired (Party and " + UiSharedService.CitySyncLabel + ")",
+                TemporarySyncSource.Nearby => "You are temporarily paired (" + UiSharedService.WorldSyncLabel + ")",
+                TemporarySyncSource.Party | TemporarySyncSource.Nearby => "You are temporarily paired (Party and " + UiSharedService.WorldSyncLabel + ")",
                 _ => "You are temporarily paired",
             });
     }

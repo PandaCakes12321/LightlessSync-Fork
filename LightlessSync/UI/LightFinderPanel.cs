@@ -26,13 +26,13 @@ namespace LightlessSync.UI;
 
 public sealed class LightFinderPanel
 {
-    private const string CitySyncConfirmationId = "##city_sync_confirmation";
-    private const string CitySyncEnableLabel = "Enable " + UiSharedService.CitySyncLabel;
-    private const string CitySyncUnavailable = UiSharedService.CitySyncLabel + " is unavailable on the current connection.";
+    private const string NearbySyncConfirmationId = "##nearby_sync_confirmation";
+    private const string NearbySyncEnableLabel = "Enable " + UiSharedService.WorldSyncLabel;
+    private const string NearbySyncUnavailable = UiSharedService.WorldSyncLabel + " is unavailable on the current connection.";
     private const string SettingsPopupId = "Lightfinder Settings##lightfinder_settings";
     private const string InformationTooltipId = "lightfinder_information";
 
-    private static readonly string[] CitySyncWarning =
+    private static readonly string[] NearbySyncWarning =
         ["Severe, repeated, or intentional violations will lead to a permanent ban from the service."];
 
     private const ImGuiHoveredFlags RowInputHoverFlags =
@@ -174,59 +174,59 @@ public sealed class LightFinderPanel
         bool partyClicked = DrawFeatureButton("party_sync", FontAwesomeIcon.Users, "Party Sync", config.PartySyncEnabled, false, buttonSize);
         UiSharedService.AttachToolTip("Enable or disable Party Sync.");
 
-        bool serverSupportsCitySync = _sessions.Current?.GetTemporarySyncCapability(TemporarySyncSource.Nearby) is not null;
-        bool cityEnabled = config.NearbySyncEnabled;
+        bool serverSupportsNearbySync = _sessions.Current?.GetTemporarySyncCapability(TemporarySyncSource.Nearby) is not null;
+        bool nearbyEnabled = config.NearbySyncEnabled;
         ImGui.SameLine();
-        bool cityClicked = DrawFeatureButton("nearby_sync", FontAwesomeIcon.MapMarkerAlt, UiSharedService.CitySyncLabel,
-            cityEnabled && serverSupportsCitySync, !serverSupportsCitySync && !cityEnabled, buttonSize,
-            serverSupportsCitySync ? null : "--");
+        bool nearbyClicked = DrawFeatureButton("nearby_sync", FontAwesomeIcon.MapMarkerAlt, UiSharedService.WorldSyncLabel,
+            nearbyEnabled && serverSupportsNearbySync, !serverSupportsNearbySync && !nearbyEnabled, buttonSize,
+            serverSupportsNearbySync ? null : "--");
         if (ImGui.IsItemHovered(ImGuiHoveredFlags.AllowWhenDisabled))
-            UiSharedService.DrawLightlessTooltipText(GetCitySyncTooltip(serverSupportsCitySync, cityEnabled));
+            UiSharedService.DrawLightlessTooltipText(GetNearbySyncTooltip(serverSupportsNearbySync, nearbyEnabled));
 
-        if (cityClicked && !cityEnabled)
-            ImGui.OpenPopup(CitySyncConfirmationId);
+        if (nearbyClicked && !nearbyEnabled)
+            ImGui.OpenPopup(NearbySyncConfirmationId);
 
-        bool enableConfirmed = DrawCitySyncConfirmation(serverSupportsCitySync);
-        if (enableConfirmed || (cityClicked && cityEnabled))
+        bool enableConfirmed = DrawNearbySyncConfirmation(serverSupportsNearbySync);
+        if (enableConfirmed || (nearbyClicked && nearbyEnabled))
             config.NearbySyncEnabled = enableConfirmed;
         if (partyClicked)
             config.PartySyncEnabled = !config.PartySyncEnabled;
-        if (partyClicked || config.NearbySyncEnabled != cityEnabled)
+        if (partyClicked || config.NearbySyncEnabled != nearbyEnabled)
             _configService.Save();
     }
 
-    private string GetCitySyncTooltip(bool serverSupportsCitySync, bool cityEnabled)
+    private string GetNearbySyncTooltip(bool serverSupportsNearbySync, bool nearbyEnabled)
     {
-        if (!serverSupportsCitySync)
-            return cityEnabled ? CitySyncUnavailable + " Click to turn it off." : CitySyncUnavailable;
+        if (!serverSupportsNearbySync)
+            return nearbyEnabled ? NearbySyncUnavailable + " Click to turn it off." : NearbySyncUnavailable;
 
-        if (!cityEnabled)
-            return "Click to enable City Sync. It works in supported cities when both players have it on and can see each other.";
+        if (!nearbyEnabled)
+            return $"Click to enable {UiSharedService.WorldSyncLabel}.";
 
         uint territory = _clientState.TerritoryType;
-        return territory <= ushort.MaxValue && NearbySyncLocation.IsPublicCity((ushort)territory)
-            ? "City Sync is on. You can sync with other players who have it on when you can see each other."
-            : "City Sync is on. Pairing is paused outside supported cities.";
+        return NearbySyncTerritories.IsSupported(territory)
+            ? $"{UiSharedService.WorldSyncLabel} is on. You can sync with other players who have it on when you can see each other."
+            : $"{UiSharedService.WorldSyncLabel} is on. Pairing is paused in this area.";
     }
 
-    private static bool DrawCitySyncConfirmation(bool available)
+    private static bool DrawNearbySyncConfirmation(bool available)
     {
-        if (!ImGui.IsPopupOpen(CitySyncConfirmationId))
+        if (!ImGui.IsPopupOpen(NearbySyncConfirmationId))
             return false;
 
         float scale = ImGuiHelpers.GlobalScale;
         ImGui.SetNextWindowPos(ImGui.GetMainViewport().GetCenter(), ImGuiCond.Appearing, new Vector2(0.5f));
         ImGui.SetNextWindowSize(new Vector2(380f * scale, 0f));
         using var style = new PopupStyle(PopupLayout.Form);
-        using var popup = ImRaii.PopupModal(CitySyncConfirmationId,
+        using var popup = ImRaii.PopupModal(NearbySyncConfirmationId,
             UiSharedService.PopupWindowFlags | ImGuiWindowFlags.AlwaysAutoResize | ImGuiWindowFlags.NoTitleBar);
         if (!popup)
             return false;
 
-        PopupRenderer.DrawHeader(FontAwesomeIcon.MapMarkerAlt, CitySyncEnableLabel + "?");
-        UiSharedService.TextWrapped("Follow the Lightless Guidelines when using City Sync.");
+        PopupRenderer.DrawHeader(FontAwesomeIcon.MapMarkerAlt, NearbySyncEnableLabel + "?");
+        UiSharedService.TextWrapped($"Follow the Lightless Guidelines when using {UiSharedService.WorldSyncLabel}.");
         var warning = UIColors.Get("LightlessYellow");
-        InfoCallout.Draw(CitySyncWarning, warning,
+        InfoCallout.Draw(NearbySyncWarning, warning,
             styleOverride: new InfoCalloutStyle { TextColor = warning, BorderAlpha = 0.24f });
         if (PopupRenderer.ActionButton(FontAwesomeIcon.BookOpen, "Read the Guidelines here", ImGui.GetContentRegionAvail().X))
             Util.OpenLink(UiSharedService.SyncGuidelinesUrl);
@@ -238,9 +238,9 @@ public sealed class LightFinderPanel
         ImGui.SameLine();
         bool confirmed;
         using (ImRaii.Disabled(!available))
-            confirmed = PopupRenderer.ActionButton(FontAwesomeIcon.Check, CitySyncEnableLabel, actionWidth, primary: true);
+            confirmed = PopupRenderer.ActionButton(FontAwesomeIcon.Check, NearbySyncEnableLabel, actionWidth, primary: true);
         if (!available)
-            UiSharedService.AttachToolTip(CitySyncUnavailable);
+            UiSharedService.AttachToolTip(NearbySyncUnavailable);
         if (cancelled || confirmed)
             ImGui.CloseCurrentPopup();
 
@@ -568,9 +568,9 @@ public sealed class LightFinderPanel
             "Party Sync is separate from Lightfinder. It temporarily syncs party or alliance members who also opt in, uses the normal individual permission controls, and ends when the shared party no longer applies.");
 
         DrawInformationSection(
-            UiSharedService.CitySyncLabel,
+            UiSharedService.WorldSyncLabel,
             "Turn this on to temporarily sync with nearby players who have it on as well. "
-            + "It works in supported cities and hubs across expansions. You'll pair when you can see each other's characters in the same city area, World, and instance. "
+            + "It works across the open world and in duties. Housing wards and interiors are excluded. You'll pair when you can see each other's characters in the same area, World, and instance. "
             + "The pairing expires if either of you drops out of view, leaves the area, or turns this off.",
             bottomSpacing: false);
     }

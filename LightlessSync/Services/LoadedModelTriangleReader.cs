@@ -88,9 +88,7 @@ namespace LightlessSync.Services
         private unsafe bool TryAddModels(CharacterBase* character, IReadOnlyDictionary<string, ModelTriangleSource> sources,
             LoadedModelTriangleMetadata metadata, ref long active, ref long? original)
         {
-            if (character->SlotCount is <= 0 or > 64
-                || (character->SlotCount > 0 && character->Models == null)
-                || character->HasModelInSlotLoaded != 0 || character->HasModelFilesInSlotLoaded != 0)
+            if (character->SlotCount is < 0 or > 64 || (character->SlotCount > 0 && character->Models == null))
                 return false;
 
             for (int slot = 0; slot < character->SlotCount; ++slot)

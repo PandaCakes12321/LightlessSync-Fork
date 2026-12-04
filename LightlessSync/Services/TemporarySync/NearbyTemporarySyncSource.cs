@@ -22,7 +22,7 @@ internal sealed class NearbyTemporarySyncSource(
     {
         uint territory = clientState.TerritoryType;
         if (!config.Current.NearbySyncEnabled || !game.IsLoggedIn || game.IsZoning || clientState.IsGPosing
-            || territory > ushort.MaxValue || !NearbySyncLocation.IsPublicCity((ushort)territory))
+            || !NearbySyncTerritories.IsSupported(territory))
         {
             _lastVisible = null;
             _lastRendered = null;

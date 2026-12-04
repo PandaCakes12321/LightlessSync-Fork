@@ -3,7 +3,6 @@ using LightlessSync.PlayerData.Integrations;
 using LightlessSync.Services;
 using Microsoft.Extensions.Logging;
 using System.Collections.Immutable;
-using GameObject = FFXIVClientStructs.FFXIV.Client.Game.Object.GameObject;
 
 namespace LightlessSync.PlayerData.Pairs
 {
@@ -50,11 +49,11 @@ namespace LightlessSync.PlayerData.Pairs
                     && CanExecutePlayerTargetEffectUnsafe(target, requireVisible: true)
                     && _penumbraSession.Current is { IsQuiesced: false } session && session.IsAssignedTo(target)
                     && _actorObjectService.TryGetObjectRuntimeStateOnFrameworkThread(target.Address, out var state)
-                    && state.IsReady)
+                    && state.CanSamplePublishedModels)
                 {
                     sampled = true;
                     Volatile.Write(ref _nextTriangleSample, now + 1000);
-                    counts = ReadTriangles(target.Address, session, metadata);
+                    counts = ReadTriangles(state.DrawObjectAddress, session, metadata);
                     if (!ReferenceEquals(session, _penumbraSession.Current))
                         counts = null;
                 }
@@ -66,7 +65,7 @@ namespace LightlessSync.PlayerData.Pairs
             return sampled;
         }
 
-        private unsafe PairTriangleMetrics? ReadTriangles(nint address, PairPenumbraSessionSnapshot session,
+        private unsafe PairTriangleMetrics? ReadTriangles(nint drawObjectAddress, PairPenumbraSessionSnapshot session,
             LoadedModelTriangleMetadata metadata)
         {
             if (!ReferenceEquals(_triangleSourceState, session.ModState))
@@ -96,11 +95,11 @@ namespace LightlessSync.PlayerData.Pairs
                 _triangleReader.UpdateSources(_triangleModelSources);
             }
 
-            GameObject* actor = (GameObject*)address;
-            if (actor->DrawObject == null || actor->DrawObject->Object.GetObjectType() != ObjectType.CharacterBase)
+            DrawObject* drawObject = (DrawObject*)drawObjectAddress;
+            if (drawObject->Object.GetObjectType() != ObjectType.CharacterBase)
                 return null;
 
-            return _triangleReader.TryRead((CharacterBase*)actor->DrawObject, _triangleModelSources, metadata, out PairTriangleMetrics? counts)
+            return _triangleReader.TryRead((CharacterBase*)drawObject, _triangleModelSources, metadata, out PairTriangleMetrics? counts)
                 ? counts
                 : null;
         }

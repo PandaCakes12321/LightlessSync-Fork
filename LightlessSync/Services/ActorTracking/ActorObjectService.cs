@@ -57,6 +57,8 @@ public sealed partial class ActorObjectService : IHostedService, IDisposable, IM
     {
         public nint DrawObjectAddress { get; init; }
         public bool IsReady => Address != nint.Zero && DrawCondition == NativeObjectDrawCondition.None;
+        internal bool CanSamplePublishedModels => DrawObjectAddress != nint.Zero && DrawCondition is
+            NativeObjectDrawCondition.None or NativeObjectDrawCondition.ModelInSlotLoaded or NativeObjectDrawCondition.ModelFilesInSlotLoaded;
     }
 
     private readonly ILogger<ActorObjectService> _logger;
