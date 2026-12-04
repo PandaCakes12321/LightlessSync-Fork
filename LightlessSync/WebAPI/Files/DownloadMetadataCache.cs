@@ -1,4 +1,5 @@
 using LightlessSync.API.Dto.Files;
+using LightlessSync.API.Routes;
 using LightlessSync.WebAPI.Files.Models;
 
 namespace LightlessSync.WebAPI.Files
@@ -21,6 +22,8 @@ namespace LightlessSync.WebAPI.Files
                 derivedProfile is null ? 0 : StringComparer.OrdinalIgnoreCase.GetHashCode(derivedProfile), requestMipRanges);
 
             internal string Hash => _hash;
+            internal bool RequestedPreservedTexture => string.Equals(_derivedProfile, LightlessFiles.DerivedXubc7PreservedProfile, StringComparison.OrdinalIgnoreCase);
+            internal bool RequestedMipRanges => _requestMipRanges;
 
             public bool Equals(Key other)
                 => _connectionId == other._connectionId
@@ -123,11 +126,8 @@ namespace LightlessSync.WebAPI.Files
             }
         }
 
-        private DownloadMetadata? Complete(Request request, DownloadFileDto? dto, DownloadRoutingContext? routing = null,
-            Task<DownloadDerivedRoute?>? pendingRoute = null)
+        private DownloadMetadata? Complete(Request request, DownloadMetadata? metadata)
         {
-            DownloadMetadata? metadata = dto is null ? null : new(dto, routing, pendingRoute,
-                pendingRoute is null ? null : request.Interest);
             lock (_lock)
             {
                 RegionCache region = request.RegionCache;
@@ -173,9 +173,11 @@ namespace LightlessSync.WebAPI.Files
 
             public DownloadMetadata? Complete(DownloadFileDto? dto, DownloadRoutingContext? routing = null,
                 Task<DownloadDerivedRoute?>? pendingRoute = null)
-            {
-                return _cache.Complete(this, dto, routing, dto is { FileExists: true, IsForbidden: false, Size: > 0 } ? pendingRoute : null);
-            }
+                => CompleteOwned(dto is null ? null : DownloadFileTransfer.CloneDto(dto), routing, pendingRoute);
+
+            internal DownloadMetadata? CompleteOwned(DownloadFileDto? dto, DownloadRoutingContext? routing,
+                Task<DownloadDerivedRoute?>? pendingRoute)
+                => _cache.Complete(this, dto is null ? null : new(this, dto, routing, pendingRoute));
 
             public void Dispose()
             {
@@ -192,14 +194,18 @@ namespace LightlessSync.WebAPI.Files
         private readonly DownloadRoutingContext? _routing;
         private readonly Task<DownloadDerivedRoute?>? _pendingRoute;
         private readonly DownloadFileInterest? _interest;
+        private readonly bool _requestedPreservedTexture;
+        private readonly bool _requestedMipRanges;
 
-        public DownloadMetadata(DownloadFileDto dto, DownloadRoutingContext? routing = null,
-            Task<DownloadDerivedRoute?>? pendingRoute = null, DownloadFileInterest? interest = null)
+        internal DownloadMetadata(DownloadMetadataCache.Request request, DownloadFileDto dto, DownloadRoutingContext? routing,
+            Task<DownloadDerivedRoute?>? pendingRoute)
         {
-            _dto = DownloadFileTransfer.CloneDto(dto);
+            _dto = dto;
             _routing = routing;
-            _pendingRoute = pendingRoute;
-            _interest = interest;
+            _pendingRoute = dto is { FileExists: true, IsForbidden: false, Size: > 0 } ? pendingRoute : null;
+            _interest = _pendingRoute is null ? null : request.Interest;
+            _requestedPreservedTexture = request.CacheKey.RequestedPreservedTexture;
+            _requestedMipRanges = request.CacheKey.RequestedMipRanges;
         }
 
         public string Hash => _dto.Hash;
@@ -215,10 +221,13 @@ namespace LightlessSync.WebAPI.Files
 
         public DownloadFileTransfer CreateTransfer()
         {
-            if (_pendingRoute is { IsCompleted: false } pending)
-                return new(_dto, _routing, pending);
-
-            return new(_dto, _routing, readyRoute: _pendingRoute is { IsCompletedSuccessfully: true } route ? route.Result : null);
+            var pending = _pendingRoute is { IsCompleted: false } ? _pendingRoute : null;
+            var ready = pending is null && _pendingRoute is { IsCompletedSuccessfully: true } route ? route.Result : null;
+            return new(_dto, _routing, pending, ready)
+            {
+                RequestedPreservedTexture = _requestedPreservedTexture,
+                RequestedMipRanges = _requestedMipRanges,
+            };
         }
     }
 }

@@ -113,18 +113,19 @@ public sealed partial class TextureDownscaleService
     }
 
     internal static bool TryReadTexHeader(string path, out TexHeaderInfo header)
+        => TryReadTexHeader(path, out header, out _);
+
+    private static bool TryReadTexHeader(string path, out TexHeaderInfo header, out bool missing)
     {
         header = default;
+        missing = false;
 
         try
         {
+            using var file = CachePathUtils.OpenExistingForRead(path, out missing);
             Span<byte> buffer = stackalloc byte[16];
-            using var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete, bufferSize: 1);
-            var read = stream.ReadAtLeast(buffer, buffer.Length, throwOnEndOfStream: false);
-            if (read < buffer.Length)
-            {
+            if (file is null || !TexFileHelper.TryReadHeaderBytes(file, buffer))
                 return false;
-            }
 
             var type = (TexFile.Attribute)BinaryPrimitives.ReadUInt32LittleEndian(buffer[..4]);
             var formatValue = BinaryPrimitives.ReadInt32LittleEndian(buffer[4..8]);
@@ -137,8 +138,9 @@ public sealed partial class TextureDownscaleService
             header = new TexHeaderInfo(type, width, height, depth, mipLevels, arraySize, format);
             return true;
         }
-        catch
+        catch (Exception ex)
         {
+            missing = ex is FileNotFoundException or DirectoryNotFoundException;
             return false;
         }
     }

@@ -87,7 +87,6 @@ namespace LightlessSync.PlayerData.Pairs
 
             var resolutionSession = assetResolver.CreateResolutionSession(applicationBase, plan.DesiredSnapshot,
                 originalAssets, optimizationPolicy.OptimizeTextures, performanceSubject.PreferXubc7Downloads);
-            var cachedTransfers = new Dictionary<string, DownloadFileTransfer>(StringComparer.OrdinalIgnoreCase);
             List<FileReplacementData> pendingReplacements;
             var resolveAttempts = 0;
             var noProgressAttempts = 0;
@@ -148,20 +147,15 @@ namespace LightlessSync.PlayerData.Pairs
                     using (OperationTimingProfile.MeasureCurrent("download.prepare"))
                     {
                         preparation = await downloadManager
-                            .PrepareDownloadsAsync(downloadHandler, pendingReplacements, cachedTransfers, cancellationToken, ownerKey,
-                                optimizationPolicy.OptimizeTextures, hash => resolutionSession.Groups[hash].RequiresOriginal,
-                                resolutionSession.PreferXubc7, downloadState)
+                            .PreparePairDownloadsAsync(downloadHandler, resolutionSession, pendingReplacements,
+                                cancellationToken, ownerKey, downloadState)
                             .ConfigureAwait(false);
                     }
 
                     foreach (var transfer in preparation.DiscoveredTransfers)
                     {
-                        if (!string.IsNullOrWhiteSpace(transfer.Hash))
-                        {
-                            cachedTransfers[transfer.Hash] = transfer;
-                            if (transfer.CanBeTransferred && transfer.TotalRaw > 0)
-                                fileCacheManager.UpdateSizeInfo(transfer.Hash, original: transfer.TotalRaw);
-                        }
+                        if (transfer.CanBeTransferred && transfer.TotalRaw > 0)
+                            fileCacheManager.UpdateSizeInfo(transfer.Hash, original: transfer.TotalRaw);
                     }
 
                     if (preparation.Disposition == DownloadPreparationDisposition.ExecuteTransfers
@@ -248,7 +242,7 @@ namespace LightlessSync.PlayerData.Pairs
 
             var moddedPaths = resolutionSession.CreateResolvedModdedPathSnapshot();
             var preparedSnapshot = ProjectRealizedFiles(plan.DesiredSnapshot, moddedPaths);
-            var scheduled = ScheduleAssetOptimization(preparedSnapshot, optimizationPolicy, originalAssets);
+            var scheduled = ScheduleAssetOptimization(preparedSnapshot, optimizationPolicy, resolutionSession);
             if (scheduled.TextureWork.Count > 0 && optimizationPolicy.WaitForTexturesBeforeApply)
             {
                 PairAssetResolutionProgress? refreshed;
@@ -338,7 +332,7 @@ namespace LightlessSync.PlayerData.Pairs
         }
 
         private PairAssetOptimizationScheduleResult ScheduleAssetOptimization(CharacterSyncSnapshot snapshot,
-            AssetOptimizationPolicy policy, PairOriginalAssetOverrides originalAssets)
+            AssetOptimizationPolicy policy, PairAssetResolutionSession resolutionSession)
         {
             if (!policy.OptimizeTextures && !policy.OptimizeModels)
             {
@@ -346,8 +340,8 @@ namespace LightlessSync.PlayerData.Pairs
             }
 
             var targets = PairAssetOptimizationTargets.Collect(snapshot, policy.OptimizeTextures, policy.OptimizeModels);
-            return assetOptimizationScheduler.Schedule(targets, forceRebuild: false, originalAssets,
-                AssetProcessingPriority.Foreground, pairLifetimeToken);
+            return assetOptimizationScheduler.Schedule(targets, forceRebuild: false, resolutionSession.OriginalAssets,
+                AssetProcessingPriority.Foreground, pairLifetimeToken, resolutionSession.GetDownloadAssetSource);
         }
 
         private AssetOptimizationPolicy CaptureOptimizationPolicy()

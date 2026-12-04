@@ -1036,7 +1036,7 @@ internal sealed partial class PairHandler : DisposableMediatorSubscriberBase, IP
             _playerRealizationTarget = new PairTarget(ObjectKind.Player, address, objectIndex, Ident,
                 new PairTargetIncarnationLease(_realizationHandlerLease.SessionId, ObjectKind.Player,
                     checked(++_nextPlayerTargetIncarnation)));
-            InvalidateTriangles();
+            InvalidateTriangles(discardLastMeasurement: true);
             _playerReconciler.ClearAcknowledged();
             if (previous is { } retired)
             {
@@ -1260,7 +1260,7 @@ internal sealed partial class PairHandler : DisposableMediatorSubscriberBase, IP
             }
 
             _playerRealizationTarget = null;
-            InvalidateTriangles();
+            InvalidateTriangles(discardLastMeasurement: true);
             _playerReconciler.ClearAcknowledged();
             _ = ReleasePulsarTargetAsync(current.Lease);
         }
@@ -1443,7 +1443,7 @@ internal sealed partial class PairHandler : DisposableMediatorSubscriberBase, IP
         }
 
         _isVisible = isVisible;
-        InvalidateTriangles();
+        InvalidateTriangles(discardLastMeasurement: true);
 
         if (Logger.IsEnabled(LogLevel.Debug))
         {

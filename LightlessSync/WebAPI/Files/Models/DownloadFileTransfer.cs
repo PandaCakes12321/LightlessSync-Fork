@@ -1,4 +1,5 @@
 using LightlessSync.API.Dto.Files;
+using LightlessSync.API.Routes;
 using System.Runtime.InteropServices;
 
 namespace LightlessSync.WebAPI.Files.Models;
@@ -21,6 +22,8 @@ public class DownloadFileTransfer : FileTransfer
     internal DownloadRoutingContext? Routing { get; private set; }
     internal DownloadRoutingContext? DerivedRouting { get; private set; }
     internal Task<DownloadDerivedRoute?>? PendingDerivedRoute { get; private set; }
+    internal bool RequestedPreservedTexture { get; init; }
+    internal bool RequestedMipRanges { get; set; }
 
     public override bool CanBeTransferred => Dto.FileExists && !Dto.IsForbidden && Dto.Size > 0;
     internal string QueueDownloadUrl => Dto.Url;
@@ -37,7 +40,8 @@ public class DownloadFileTransfer : FileTransfer
     public IReadOnlyList<string> HasFileDirectUrls => Dto.HasFileDirectUrls;
     public IReadOnlyList<string> PullThroughDirectUrls => Dto.PullThroughDirectUrls;
     public IReadOnlyList<string> QueueRouteHashes => Dto.QueueRouteHashes;
-    public IReadOnlyList<DownloadFileDerivedDto> DerivedFiles => Dto.DerivedFiles ?? [];
+    public IReadOnlyList<DownloadFileDerivedDto> DerivedFiles
+        => Dto.DerivedFiles is { } files ? files : Array.Empty<DownloadFileDerivedDto>();
 
     public long TotalRaw => Dto.RawSize;
     private DownloadFileDto Dto => (DownloadFileDto)TransferDto;
@@ -48,6 +52,7 @@ public class DownloadFileTransfer : FileTransfer
         Routing = null;
         DerivedRouting = null;
         PendingDerivedRoute = null;
+        RequestedMipRanges = false;
     }
 
     internal DownloadDerivedRoute? GetCompletedDerivedRoute(out Task<DownloadDerivedRoute?>? pendingRoute)
@@ -60,26 +65,33 @@ public class DownloadFileTransfer : FileTransfer
         return completed.Result;
     }
 
-    internal DownloadFileTransfer WithDerivedRoute(DownloadDerivedRoute? route)
-        => route?.File is not null ? new(Dto, Routing, readyRoute: route) : this;
-
     public DownloadFileDerivedDto? FindDerivedFile(string kind, string profile)
         => FindDerivedFile(kind, profile, null);
 
-    internal DownloadFileDerivedDto? FindDerivedFile(string kind, string profile, DownloadFileDerivedDto? completedFile)
+    internal DownloadFileDerivedDto? FindDerivedFile(string kind, string profile, DownloadFileDerivedDto? completedFile,
+        Xubc7DecoderCapabilities xubc7Capabilities = Xubc7DecoderCapabilities.None, bool allowUnprofiled = false)
     {
         var requestedProfile = profile.AsSpan().Trim();
+        DownloadFileDerivedDto? alternate = null;
+        DownloadFileDerivedDto? unprofiled = null;
         ReadOnlySpan<DownloadFileDerivedDto> candidates = completedFile is null
             ? CollectionsMarshal.AsSpan(Dto.DerivedFiles)
             : [completedFile];
         foreach (var derived in candidates)
         {
-            if (string.Equals(derived.Kind, kind, StringComparison.OrdinalIgnoreCase)
-                && derived.Profile.AsSpan().Trim().Equals(requestedProfile, StringComparison.OrdinalIgnoreCase))
+            if (!string.Equals(derived.Kind, kind, StringComparison.OrdinalIgnoreCase))
+                continue;
+
+            var candidateProfile = derived.Profile.AsSpan().Trim();
+            if (candidateProfile.Equals(requestedProfile, StringComparison.OrdinalIgnoreCase))
                 return derived;
+            if (alternate is null && LightlessFiles.SupportsXubc7AlternateProfile(candidateProfile, xubc7Capabilities))
+                alternate = derived;
+            if (allowUnprofiled && candidateProfile.IsEmpty)
+                unprofiled ??= derived;
         }
 
-        return null;
+        return alternate ?? unprofiled;
     }
 
     internal static DownloadFileDto CloneDto(DownloadFileDto dto, DownloadFileDerivedDto? derived = null)

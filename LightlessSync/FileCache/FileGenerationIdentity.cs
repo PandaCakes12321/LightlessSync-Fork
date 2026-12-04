@@ -24,6 +24,10 @@ internal readonly record struct FileGenerationSnapshot(
     public static FileGenerationSnapshot Read(SafeFileHandle handle)
         => FileGenerationIdentityReader.TryRead(handle, out var snapshot) ? snapshot : ReadMetadata(handle);
 
+    public static FileGenerationSnapshot Read(string path, bool preferAttributeAccess = false)
+        => FileGenerationIdentityReader.TryRead(path, out var snapshot, preferAttributeAccess: preferAttributeAccess)
+            ? snapshot : ReadMetadata(new FileInfo(path));
+
     public static FileGenerationSnapshot ReadMetadata(SafeFileHandle handle)
         => new(null, File.GetLastWriteTimeUtc(handle).Ticks, RandomAccess.GetLength(handle));
 
@@ -43,6 +47,11 @@ internal readonly record struct FileGenerationSnapshot(
             : FileGenerationIdentityReader.TryRead(path, out current, Identity, preferAttributeAccess);
         return found && this == current;
     }
+
+    public bool IsCurrent(SafeFileHandle handle)
+        => Identity is null
+            ? this == ReadMetadata(handle)
+            : FileGenerationIdentityReader.TryRead(handle, out var current, Identity) && this == current;
 }
 
 internal static partial class FileGenerationIdentityReader

@@ -1,4 +1,3 @@
-using LightlessSync.FileCache;
 using LightlessSync.Utils;
 using Lumina.Data.Files;
 using Microsoft.Extensions.Logging;
@@ -7,15 +6,19 @@ using System.Threading.Channels;
 
 namespace LightlessSync.Services.TextureCompression;
 
+using EncoderLease = TextureNativeLibrary<Bc7FNativeModule.Bc7FNativeBindings>.Lease;
+
 public sealed partial class TextureDownscaleService
 {
     internal DownloadCompression? TryBeginDownloadCompression(string hash, string gamePath, TextureMapKind mapKind, CancellationToken token)
     {
         if (!_playerPerformanceConfigService.Current.EnableUncompressedTextureCompression
-            || _suppressedHashes.ContainsKey(hash) || token.IsCancellationRequested
-            || !Bc7FNativeModule.TryGetBindings(out var bindings, out _))
+            || _suppressedHashes.ContainsKey(hash) || token.IsCancellationRequested)
             return null;
-        return new DownloadCompression(this, bindings, gamePath, mapKind, Crypto.DetectAlgo(hash), token);
+
+        var hashAlgorithm = Crypto.DetectAlgo(hash);
+        var encoder = Bc7FNativeModule.TryAcquireEncoder(out _);
+        return encoder is null ? null : new DownloadCompression(this, encoder, gamePath, mapKind, hashAlgorithm, token);
     }
 
     private bool CanCompressDownload(TexHeaderInfo header, string? gamePath, TextureMapKind mapKind)
@@ -39,7 +42,7 @@ public sealed partial class TextureDownscaleService
         private const int HelperRepeatCacheBytes = 88 * 1024;
 
         private readonly TextureDownscaleService _owner;
-        private readonly Bc7FNativeModule.Bc7FNativeBindings _bindings;
+        private readonly EncoderLease _encoder;
         private readonly string _gamePath;
         private readonly TextureMapKind _mapKind;
         private readonly Crypto.HashAlgo _hashAlgorithm;
@@ -59,7 +62,6 @@ public sealed partial class TextureDownscaleService
         private bool _declined, _started, _allowEncodingHelper;
         private string? _preparedPath;
         private string? _preparedHash;
-        private FileGenerationSnapshot _preparedGeneration;
         private IDisposable? _preparedWrite;
 
         private sealed class MipWork(int mip, int width, int height, int bytes)
@@ -69,11 +71,13 @@ public sealed partial class TextureDownscaleService
             internal readonly TaskCompletionSource Completion = new(TaskCreationOptions.RunContinuationsAsynchronously);
         }
 
-        internal DownloadCompression(TextureDownscaleService owner, Bc7FNativeModule.Bc7FNativeBindings bindings,
+        private Bc7FNativeModule.Bc7FNativeBindings Bindings => _encoder.Bindings;
+
+        internal DownloadCompression(TextureDownscaleService owner, EncoderLease encoder,
             string gamePath, TextureMapKind mapKind, Crypto.HashAlgo hashAlgorithm, CancellationToken token)
         {
             _owner = owner;
-            _bindings = bindings;
+            _encoder = encoder;
             _gamePath = gamePath;
             _mapKind = mapKind;
             _hashAlgorithm = hashAlgorithm;
@@ -116,6 +120,7 @@ public sealed partial class TextureDownscaleService
                     if (!TryInitialize(rawSize, bytes.Length))
                     {
                         _declined = true;
+                        _encoder.Dispose();
                         return;
                     }
                 }
@@ -186,7 +191,7 @@ public sealed partial class TextureDownscaleService
             long bytes = _sourceBytes + (long)_outputOffsets[^1];
             long qualityBytes = ((_outputOffsets[1] + 1023L) / 1024) * sizeof(ulong);
             long reservedBytes = bytes + qualityBytes + 128 * 1024;
-            _allowEncodingHelper = _sourceBytes >= AssistedPrefixMinBytes && _bindings.EncodeAssisted is not null
+            _allowEncodingHelper = _sourceBytes >= AssistedPrefixMinBytes && Bindings.EncodeAssisted is not null
                 && _owner._memoryLimiter.TryAcquire(reservedBytes + HelperRepeatCacheBytes, out _memory);
             if (!_allowEncodingHelper && !_owner._memoryLimiter.TryAcquire(reservedBytes, out _memory))
                 return false;
@@ -222,7 +227,7 @@ public sealed partial class TextureDownscaleService
                             int available = Volatile.Read(ref current.Available);
                             int ready = available == current.Bytes ? available : available / bandBytes * bandBytes;
                             if (encoder == 0)
-                                encoder = _bindings.CreateBgra((uint)current.Width, (uint)current.Height);
+                                encoder = Bindings.CreateBgra((uint)current.Width, (uint)current.Height);
                             if (encoder == 0)
                                 throw new InvalidOperationException("Could not create BC7 encoder.");
                             EncodePrefix(encoder, ready, current.Mip, _allowEncodingHelper && ready - consumed >= AssistedPrefixMinBytes);
@@ -232,7 +237,7 @@ public sealed partial class TextureDownscaleService
                     finally
                     {
                         if (encoder != 0)
-                            _bindings.FreeBgra(encoder);
+                            Bindings.FreeBgra(encoder);
                     }
                     current.Completion.TrySetResult();
                 }
@@ -251,7 +256,7 @@ public sealed partial class TextureDownscaleService
 
         private void EncodePrefix(nint encoder, int bytes, int mip, bool allowHelper)
         {
-            if (!_owner._textureCompressionService.Bc7fScheduler.EncodePrefix(_bindings, encoder, _pixels, (ulong)bytes,
+            if (!_owner._textureCompressionService.Bc7fScheduler.EncodePrefix(Bindings, encoder, _pixels, (ulong)bytes,
                 _pixels + _sourceBytes + _outputOffsets[mip], (ulong)(_outputOffsets[mip + 1] - _outputOffsets[mip]), allowHelper))
                 throw new InvalidDataException("BC7 encoder rejected the texture prefix.");
         }
@@ -261,7 +266,7 @@ public sealed partial class TextureDownscaleService
         {
             fixed (byte* source = bytes)
             {
-                if (_bindings.EncodeImage2D((uint)width, (uint)height, (nint)source, (uint)width * 4, 1,
+                if (Bindings.EncodeImage2D((uint)width, (uint)height, (nint)source, (uint)width * 4, TextureDirectColorLayout.Bgra32,
                     _pixels + _sourceBytes + _outputOffsets[mip], (uint)Math.Max(1, (width + 3) / 4) * 16,
                     (uint)(_outputOffsets[mip + 1] - _outputOffsets[mip])) == 0)
                     throw new InvalidDataException("BC7 encoder rejected the texture.");
@@ -303,8 +308,6 @@ public sealed partial class TextureDownscaleService
                     _preparedHash = TexFileHelper.SaveBc7(output, _layout.Meta, OutputPixels,
                         _owner._playerPerformanceConfigService.Current.KeepOriginalTextureFiles ? null : _hashAlgorithm);
                 }
-                _preparedGeneration = FileGenerationIdentityReader.TryRead(preparedPath, out var generation)
-                    ? generation : FileGenerationSnapshot.ReadMetadata(new FileInfo(preparedPath));
                 await ReleaseEncoderAsync().ConfigureAwait(false);
             }
             catch (OperationCanceledException) when (token.IsCancellationRequested)
@@ -351,8 +354,10 @@ public sealed partial class TextureDownscaleService
             => !_declined && !_owner._playerPerformanceConfigService.Current.KeepOriginalTextureFiles;
 
         internal bool CanReplaceOriginal(string hash)
-            => _preparedPath is not null && !_owner._playerPerformanceConfigService.Current.KeepOriginalTextureFiles
+            => _preparedPath is not null && _preparedHash is not null && !_owner._playerPerformanceConfigService.Current.KeepOriginalTextureFiles
                 && !_owner._suppressedHashes.ContainsKey(hash) && _owner.CanCompressDownload(_info, _gamePath, _mapKind);
+
+        internal string? PreparedPath => _preparedPath;
 
         internal async Task<(string Path, string ContentHash)?> TryPrepareReplacementAsync(string hash, CancellationToken token)
         {
@@ -361,16 +366,15 @@ public sealed partial class TextureDownscaleService
             try
             {
                 string path = _preparedPath!;
-                if (!_preparedGeneration.IsCurrent(path) || !TexFileHelper.IsValidBc7TexFile(path))
+                using var input = File.OpenHandle(path, FileMode.Open, FileAccess.Read, FileShare.Read,
+                    FileOptions.Asynchronous | FileOptions.SequentialScan);
+                long length = RandomAccess.GetLength(input);
+                if (!TexFileHelper.IsValidBc7TexFile(input, length))
                     throw new InvalidDataException("Invalid prepared BC7 texture.");
-                token.ThrowIfCancellationRequested();
-                string? contentHash = _preparedGeneration.Identity is not null ? _preparedHash : null;
-                if (contentHash is null)
-                {
-                    contentHash = await Crypto.ComputeFileHashAsync(path, _hashAlgorithm, token).ConfigureAwait(false);
-                    if (_preparedHash is { } expected && !string.Equals(contentHash, expected, StringComparison.OrdinalIgnoreCase))
-                        throw new InvalidDataException("Prepared BC7 texture changed before publication.");
-                }
+                using var stream = new FileStream(input, FileAccess.Read, bufferSize: 1, isAsync: true);
+                string contentHash = await Crypto.ComputeStreamHashAsync(stream, _hashAlgorithm, length, token).ConfigureAwait(false);
+                if (!string.Equals(contentHash, _preparedHash, StringComparison.OrdinalIgnoreCase))
+                    throw new InvalidDataException("Prepared BC7 texture changed before publication.");
                 return (path, contentHash);
             }
             catch (OperationCanceledException) when (token.IsCancellationRequested)
@@ -386,7 +390,7 @@ public sealed partial class TextureDownscaleService
 
         internal void Schedule(string hash, string path, string gamePath, TextureMapKind kind,
             AssetProcessingPriority priority, CancellationToken token)
-            => _owner.ScheduleDownscale(hash, path, gamePath, () => kind,
+            => _owner.ScheduleDownscaleCore(hash, path, gamePath, new(kind),
                 _owner._playerPerformanceConfigService.Current.KeepOriginalTextureFiles, token, priority, this);
 
         private async ValueTask ReleaseEncoderAsync()
@@ -396,6 +400,7 @@ public sealed partial class TextureDownscaleService
             catch (Exception) { /* The producer observes worker failures before falling back. */ }
             // A canceled producer may no longer be awaiting this mip's completion.
             _ = _work?.Completion.Task.Exception;
+            _encoder.Dispose();
             FreePixels();
             if (_memory is not null)
             {

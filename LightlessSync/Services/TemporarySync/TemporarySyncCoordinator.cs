@@ -255,15 +255,8 @@ internal sealed class TemporarySyncCoordinator : MediatorSubscriberBase, IHosted
         try
         {
             var sentAt = _timeProvider.GetUtcNow();
-            TemporarySyncClaimUpdateResultDto result = claim.ObservedHashedCids.Count == 0
-                ? await _apiController.TemporarySyncClearOrConfirmEmptyClaims(
-                    session,
-                    claim,
-                    hostCancellationToken).ConfigureAwait(false)
-                : await _apiController.TemporarySyncUpdateClaimsV2(
-                    session,
-                    claim,
-                    hostCancellationToken).ConfigureAwait(false);
+            var result = await _apiController.SubmitTemporarySyncClaimAsync(session, claim, hostCancellationToken)
+                .ConfigureAwait(false);
 
             if (result.Status == TemporarySyncClaimUpdateStatus.RateLimited)
             {
@@ -301,7 +294,7 @@ internal sealed class TemporarySyncCoordinator : MediatorSubscriberBase, IHosted
         }
         catch (HubException ex) when (HubExceptionClassifier.IsMissingMethod(ex))
         {
-            source.MarkUnsupportedForSession();
+            source.ResetForSession(null);
             Logger.LogWarning(
                 "Temporary sync {Source} is disabled for this session because the server does not implement the required claim API",
                 claim.Source);

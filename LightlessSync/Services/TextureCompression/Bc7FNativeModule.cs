@@ -1,142 +1,78 @@
+using OtterTex;
 using System.Runtime.InteropServices;
 
 namespace LightlessSync.Services.TextureCompression;
 
+using Library = TextureNativeLibrary<Bc7FNativeModule.Bc7FNativeBindings>;
+
 internal static class Bc7FNativeModule
 {
-    private static readonly Lock _stateLock = new();
-    private static Bc7FNativeBindings? _bindings;
-    private static string? _failureReason;
-    private static string? _candidatePath;
-    private static nint _libraryHandle;
-    private static bool _initialized;
+    private static readonly Library _library = new("bc7f.dll", static exports => new Bc7FNativeBindings(exports));
 
-    public static void Initialize(string? pluginBaseDirectory)
+    public static void Initialize(string? pluginBaseDirectory) => _library.Initialize(pluginBaseDirectory);
+    public static void Unload() => _library.Unload();
+    public static bool IsAvailable(out string? failureReason) => _library.IsAvailable(out failureReason);
+    public static Library.Lease? TryAcquireEncoder(out string? failureReason) => _library.TryAcquire(out failureReason);
+
+    public static ScratchImage? TryDecodeBc7(ScratchImage source, CancellationToken token)
     {
-        lock (_stateLock)
-        {
-            if (_initialized)
-            {
-                return;
-            }
+        var meta = source.Meta;
+        using var decoder = TryOpenDecoder(meta);
+        if (decoder is not { } activeDecoder)
+            return null;
 
-            _initialized = true;
-            _candidatePath = ResolveCandidatePath(pluginBaseDirectory);
-            TryLoadBindings(_candidatePath, out _bindings, out _failureReason);
-        }
-    }
-
-    public static bool TryGetBindings(out Bc7FNativeBindings bindings, out string? failureReason)
-    {
-        lock (_stateLock)
-        {
-            if (!_initialized)
-            {
-                _initialized = true;
-                _candidatePath = ResolveCandidatePath(null);
-                TryLoadBindings(_candidatePath, out _bindings, out _failureReason);
-            }
-
-            if (_bindings is null)
-            {
-                bindings = null!;
-                failureReason = _failureReason;
-                return false;
-            }
-
-            bindings = _bindings;
-            failureReason = null;
-            return true;
-        }
-    }
-
-    public static void Unload()
-    {
-        lock (_stateLock)
-        {
-            _bindings = null;
-            _failureReason = null;
-            _candidatePath = null;
-            _initialized = false;
-
-            if (_libraryHandle == 0)
-            {
-                return;
-            }
-
-            NativeLibrary.Free(_libraryHandle);
-            _libraryHandle = 0;
-        }
-    }
-
-    private static string ResolveCandidatePath(string? pluginBaseDirectory)
-    {
-        var baseDirectory = !string.IsNullOrWhiteSpace(pluginBaseDirectory)
-            ? pluginBaseDirectory
-            : Path.GetDirectoryName(typeof(TextureCompressionService).Assembly.Location);
-
-        if (string.IsNullOrWhiteSpace(baseDirectory))
-        {
-            baseDirectory = AppContext.BaseDirectory;
-        }
-
-        return Path.Combine(baseDirectory!, "bc7f.dll");
-    }
-
-    private static bool TryLoadBindings(
-        string candidatePath,
-        out Bc7FNativeBindings? bindings,
-        out string? failureReason)
-    {
-        if (!File.Exists(candidatePath))
-        {
-            bindings = null;
-            failureReason = $"Unable to load bc7f.dll. Checked: {candidatePath}";
-            return false;
-        }
-
-        nint libraryHandle;
+        token.ThrowIfCancellationRequested();
+        meta.Format = DXGIFormat.R8G8B8A8UNorm;
+        var output = ScratchImage.Initialize(meta);
         try
         {
-            libraryHandle = NativeLibrary.Load(candidatePath);
-        }
-        catch (Exception ex) when (ex is DllNotFoundException or BadImageFormatException)
-        {
-            bindings = null;
-            failureReason = $"Unable to load bc7f.dll. Checked: {candidatePath}. Failure: {ex.Message}";
-            return false;
-        }
+            for (int mip = 0; mip < meta.MipLevels; ++mip)
+            {
+                var input = source.GetImage(mip, 0, 0);
+                activeDecoder.Decode(input, (0, input.Height), new ImageBuffer(output.GetImage(mip, 0, 0)), token);
+            }
 
-        try
-        {
-            var getVersion = Marshal.GetDelegateForFunctionPointer<LightlessBc7fGetVersionDelegate>(
-                NativeLibrary.GetExport(libraryHandle, "LightlessBc7f_GetVersion"));
-            var encodeImage2D = Marshal.GetDelegateForFunctionPointer<LightlessBc7fEncodeImage2DDelegate>(
-                NativeLibrary.GetExport(libraryHandle, "LightlessBc7f_EncodeImage2D"));
-
-            _ = getVersion();
-            bindings = new Bc7FNativeBindings(encodeImage2D,
-                Marshal.GetDelegateForFunctionPointer<CreateBgraEncoderDelegate>(NativeLibrary.GetExport(libraryHandle, "LightlessBc7f_CreateBgraEncoder")),
-                Marshal.GetDelegateForFunctionPointer<EncodeBgraPrefixDelegate>(NativeLibrary.GetExport(libraryHandle, "LightlessBc7f_EncodeBgraPrefix")),
-                Marshal.GetDelegateForFunctionPointer<FreeBgraEncoderDelegate>(NativeLibrary.GetExport(libraryHandle, "LightlessBc7f_FreeBgraEncoder")),
-                NativeLibrary.TryGetExport(libraryHandle, "LightlessBc7f_EncodeAssistedBgraPrefix", out nint assisted)
-                    ? Marshal.GetDelegateForFunctionPointer<EncodeBgraPrefixDelegate>(assisted) : null);
-            _libraryHandle = libraryHandle;
-            failureReason = null;
-            return true;
-        }
-        catch (EntryPointNotFoundException ex)
-        {
-            NativeLibrary.Free(libraryHandle);
-            bindings = null;
-            failureReason = $"Unable to bind bc7f.dll exports. Checked: {candidatePath}. Failure: {ex.Message}";
-            return false;
+            return output;
         }
         catch
         {
-            NativeLibrary.Free(libraryHandle);
+            output.Dispose();
             throw;
         }
+        finally
+        {
+            GC.KeepAlive(source);
+        }
+    }
+
+    internal static Decoder? TryOpenDecoder(in TexMeta meta)
+    {
+        if (meta.Format != DXGIFormat.BC7UNorm || !TextureCompressionCapabilities.IsSingleTexture2D(meta))
+            return null;
+
+        var library = _library.TryAcquire(out _, static bindings => bindings.DecodeImage2D is not null);
+        return library is null ? null : new Decoder(library);
+    }
+
+    internal readonly struct Decoder(Library.Lease library) : IDisposable
+    {
+        internal void Decode(Image image, (int First, int Count) rows, in ImageBuffer destination, CancellationToken token)
+        {
+            var decode = library.Bindings.DecodeImage2D!;
+            token.ThrowIfCancellationRequested();
+            if (rows.First < 0 || rows.First % 4 != 0 || rows.Count <= 0 || rows.First > image.Height - rows.Count)
+                throw new ArgumentOutOfRangeException(nameof(rows));
+
+            var source = new ImageBuffer(image);
+            int offset = checked(rows.First / 4 * image.RowPitch);
+            source = source with { Pixels = source.Pixels + offset, SlicePitch = checked(source.SlicePitch - (uint)offset) };
+            if (decode(checked((uint)image.Width), (uint)rows.Count, source, destination) == 0)
+                throw new InvalidDataException("BC7 decoder rejected the texture dimensions or pixel buffer.");
+
+            token.ThrowIfCancellationRequested();
+        }
+
+        public void Dispose() => library.Dispose();
     }
 
     [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
@@ -148,25 +84,22 @@ internal static class Bc7FNativeModule
         uint height,
         nint sourcePixels,
         uint sourceRowPitch,
-        int sourceLayout,
+        TextureDirectColorLayout sourceLayout,
         nint destinationPixels,
         uint destinationRowPitch,
         uint destinationSlicePitch);
 
     internal sealed class Bc7FNativeBindings
     {
-        internal Bc7FNativeBindings(
-            LightlessBc7fEncodeImage2DDelegate encodeImage2D,
-            CreateBgraEncoderDelegate createBgra,
-            EncodeBgraPrefixDelegate encodePrefix,
-            FreeBgraEncoderDelegate freeBgra,
-            EncodeBgraPrefixDelegate? encodeAssisted)
+        internal Bc7FNativeBindings(NativeTextureExports exports)
         {
-            EncodeImage2D = encodeImage2D;
-            CreateBgra = createBgra;
-            EncodePrefix = encodePrefix;
-            FreeBgra = freeBgra;
-            EncodeAssisted = encodeAssisted;
+            _ = exports.Get<LightlessBc7fGetVersionDelegate>("LightlessBc7f_GetVersion")();
+            EncodeImage2D = exports.Get<LightlessBc7fEncodeImage2DDelegate>("LightlessBc7f_EncodeImage2D");
+            CreateBgra = exports.Get<CreateBgraEncoderDelegate>("LightlessBc7f_CreateBgraEncoder");
+            EncodePrefix = exports.Get<EncodeBgraPrefixDelegate>("LightlessBc7f_EncodeBgraPrefix");
+            FreeBgra = exports.Get<FreeBgraEncoderDelegate>("LightlessBc7f_FreeBgraEncoder");
+            EncodeAssisted = exports.GetOptional<EncodeBgraPrefixDelegate>("LightlessBc7f_EncodeAssistedBgraPrefix");
+            DecodeImage2D = exports.GetOptional<DecodeImage2DDelegate>("LightlessBc7f_DecodeImage2D");
         }
 
         internal LightlessBc7fEncodeImage2DDelegate EncodeImage2D { get; }
@@ -174,7 +107,18 @@ internal static class Bc7FNativeModule
         internal EncodeBgraPrefixDelegate EncodePrefix { get; }
         internal EncodeBgraPrefixDelegate? EncodeAssisted { get; }
         internal FreeBgraEncoderDelegate FreeBgra { get; }
+        internal DecodeImage2DDelegate? DecodeImage2D { get; }
     }
+
+    [StructLayout(LayoutKind.Sequential)]
+    internal readonly record struct ImageBuffer(nint Pixels, uint RowPitch, uint SlicePitch)
+    {
+        internal ImageBuffer(Image image)
+            : this(image.Pixels, checked((uint)image.RowPitch), checked((uint)image.SlicePitch)) { }
+    }
+
+    [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+    internal delegate int DecodeImage2DDelegate(uint width, uint height, in ImageBuffer source, in ImageBuffer destination);
 
     [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
     internal delegate nint CreateBgraEncoderDelegate(uint width, uint height);

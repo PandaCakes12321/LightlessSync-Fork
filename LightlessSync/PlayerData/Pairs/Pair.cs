@@ -403,7 +403,7 @@ public class Pair : IPairRuntimeOwner
         return HasPersistentConnection || HasTemporaryConnection;
     }
 
-    internal PairDisplayRuntimeState GetDisplayRuntimeState(bool includePerformanceMetrics, bool includeSoundActivity)
+    internal PairDisplayRuntimeState GetDisplayRuntimeState(PairDisplayDetails details)
     {
         if (!_runtime.TryLeaseCachedPlayer(out var lease))
         {
@@ -413,17 +413,23 @@ public class Pair : IPairRuntimeOwner
         using (lease)
         {
             var handler = lease.Handler;
-            var soundActivity = includeSoundActivity && handler is PairHandler pairHandler
+            var pairHandler = handler as PairHandler;
+            var soundActivity = (details & PairDisplayDetails.SoundActivity) != 0 && pairHandler is not null
                 ? pairHandler.GetRecentSoundActivity()
                 : null;
+            bool includePerformance = (details & PairDisplayDetails.Performance) != 0;
+            PairTriangleMetrics? triangles = null;
+            if (includePerformance)
+                triangles = (details & PairDisplayDetails.LastTriangleSample) != 0 && pairHandler is not null
+                    ? pairHandler.DisplayTriangles : handler.Triangles;
 
             return new PairDisplayRuntimeState(
                 handler.IsVisible,
                 handler.PlayerName ?? string.Empty,
-                includePerformanceMetrics ? ReadCompletedFileSize(handler.GetLastAppliedDataBytesAsync()) : -1L,
-                includePerformanceMetrics ? handler.LastAppliedVram : PlayerPerformanceMeasurement.Unavailable,
+                (details & PairDisplayDetails.FileSize) != 0 ? ReadCompletedFileSize(handler.GetLastAppliedDataBytesAsync()) : -1L,
+                includePerformance ? handler.LastAppliedVram : PlayerPerformanceMeasurement.Unavailable,
                 soundActivity,
-                includePerformanceMetrics ? handler.Triangles : null);
+                triangles);
         }
     }
 
@@ -592,6 +598,17 @@ public class Pair : IPairRuntimeOwner
     }
 }
 
+[Flags]
+internal enum PairDisplayDetails : byte
+{
+    None = 0,
+    Performance = 1,
+    SoundActivity = 2,
+    FileSize = 4,
+    LastTriangleSample = 8,
+    RowPerformance = Performance | LastTriangleSample,
+}
+
 internal readonly record struct PairDisplayRuntimeState(
     bool IsVisible,
     string PlayerName,
@@ -600,5 +617,7 @@ internal readonly record struct PairDisplayRuntimeState(
     PairSoundActivityInfo? RecentSoundActivity,
     PairTriangleMetrics? Triangles)
 {
+    internal long ActiveTriangleCount => Triangles?.Active ?? -1;
+
     public static PairDisplayRuntimeState Empty { get; } = new(false, string.Empty, -1L, PlayerPerformanceMeasurement.Unavailable, null, null);
 }

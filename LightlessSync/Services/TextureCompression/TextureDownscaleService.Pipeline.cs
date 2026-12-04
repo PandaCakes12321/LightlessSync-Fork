@@ -53,14 +53,7 @@ public sealed partial class TextureDownscaleService
                     sourcePath);
             }
 
-            var mutableSourcePath = await ManagedAssetPathUtils.ResolveMutableManagedPathAsync(
-                    _fileCacheManager,
-                    hash,
-                    sourcePath,
-                    "tex",
-                    cancellationToken,
-                    attempts: 1)
-                .ConfigureAwait(false);
+            var mutableSourcePath = ResolveManagedTexturePath(hash, sourcePath, cancellationToken);
             if (string.IsNullOrWhiteSpace(mutableSourcePath))
             {
                 _logger.LogDebug(
@@ -71,6 +64,7 @@ public sealed partial class TextureDownscaleService
             }
 
             sourcePath = mutableSourcePath;
+            bool preserved = capturedOutput is { SourcePolicy.PreserveFormat: true };
             if (capturedOutput.HasValue
                 && (!TextureDerivedCacheService.TryGetOutputPolicy(hash, sourcePath, _configService.Current.CacheFolder, out var sourcePolicy)
                     || sourcePolicy != capturedOutput.Value.SourcePolicy))
@@ -148,7 +142,8 @@ public sealed partial class TextureDownscaleService
 
                 if (reuse)
                 {
-                    await TryAutoCompressAsync(hash, destination, gamePath, mapKind, null, cancellationToken, preserveOriginal).ConfigureAwait(false);
+                    if (!preserved)
+                        await TryAutoCompressAsync(hash, destination, gamePath, mapKind, null, cancellationToken, preserveOriginal).ConfigureAwait(false);
                     return;
                 }
 
@@ -171,44 +166,54 @@ public sealed partial class TextureDownscaleService
             if (!(capturedOutput?.EnableDownscale ?? performanceConfig.EnableTextureDownscale))
             {
                 _logger.LogTrace("Skipping texture downscale for {Hash}; feature disabled.", hash);
-                await TryAutoCompressAsync(hash, sourcePath, gamePath, mapKind, headerInfo, cancellationToken, preserveOriginal).ConfigureAwait(false);
+                if (!preserved)
+                    await TryAutoCompressAsync(hash, sourcePath, gamePath, mapKind, headerInfo, cancellationToken, preserveOriginal).ConfigureAwait(false);
                 return;
             }
 
             if (mapKind == TextureMapKind.Unknown)
             {
                 _logger.LogTrace("Skipping downscale for texture {Hash}; texture map kind is unknown.", hash);
-                await TryAutoCompressAsync(hash, sourcePath, gamePath, mapKind, headerInfo, cancellationToken, preserveOriginal).ConfigureAwait(false);
+                if (!preserved)
+                    await TryAutoCompressAsync(hash, sourcePath, gamePath, mapKind, headerInfo, cancellationToken, preserveOriginal).ConfigureAwait(false);
                 return;
             }
 
             var indexTexture = IsIndexMap(mapKind);
             isIndexTexture = indexTexture;
+            int firstMip;
+            if (preserved)
+                firstMip = headerInfo is { } authored ? SelectAuthoredMip(capturedOutput!.Value, authored) : 0;
+            else if (indexTexture || !TryGetDirectMipTrim(headerInfo, targetMaxDimension, onlyDownscaleUncompressed, out firstMip))
+                firstMip = 0;
+
+            if (firstMip > 0)
+            {
+                var expectedSource = headerInfo!.Value;
+                var copied = await _textureCompressionService.TrySaveMipChainToFileAsync(
+                    sourcePath, destination, firstMip,
+                    (expectedSource.Width, expectedSource.Height, expectedSource.MipLevels, expectedSource.Format),
+                    cancellationToken).ConfigureAwait(false);
+                if (copied == true)
+                {
+                    RegisterDownscaledTexture(hash, sourcePath, destination, preserveOriginal);
+                    return;
+                }
+                if (preserved)
+                    return;
+                if (copied == false)
+                {
+                    await TryAutoCompressAsync(hash, sourcePath, gamePath, mapKind, headerInfo,
+                        cancellationToken, preserveOriginal).ConfigureAwait(false);
+                    return;
+                }
+                headerInfo = null;
+            }
+
+            if (preserved)
+                return;
             if (!indexTexture)
             {
-                if (TryGetDirectMipTrim(headerInfo, targetMaxDimension, onlyDownscaleUncompressed, out var firstMip))
-                {
-                    var expectedSource = headerInfo!.Value;
-                    var copied = await _textureCompressionService.TrySaveMipChainToFileAsync(
-                        sourcePath, destination, firstMip,
-                        (expectedSource.Width, expectedSource.Height, expectedSource.MipLevels, expectedSource.Format),
-                        cancellationToken).ConfigureAwait(false);
-                    if (copied.HasValue)
-                    {
-                        if (copied.Value)
-                        {
-                            RegisterDownscaledTexture(hash, sourcePath, destination, preserveOriginal);
-                        }
-                        else
-                        {
-                            await TryAutoCompressAsync(hash, sourcePath, gamePath, mapKind, headerInfo,
-                                cancellationToken, preserveOriginal).ConfigureAwait(false);
-                        }
-                        return;
-                    }
-                    headerInfo = null;
-                }
-
                 var trimmedScratch = TryCreateTrimmedScratch(
                         hash,
                         sourcePath,
@@ -272,110 +277,38 @@ public sealed partial class TextureDownscaleService
                 return;
             }
 
-            var usedTopMipOnlySource = TexFileHelper.TryLoadTopMip(sourcePath, out var topMipScratch);
-            using var sourceScratch = usedTopMipOnlySource
-                ? topMipScratch!
-                : TexFileHelper.Load(sourcePath);
-            var sourceFormat = sourceScratch.Meta.Format;
-            var width = sourceScratch.Meta.Width;
-            var height = sourceScratch.Meta.Height;
-            var targetSize = CalculateTargetSize(width, height, targetMaxDimension);
-            if (targetSize.width == width && targetSize.height == height)
+            var (resized, sourceMeta, downscaleTicks) = ResizeIndexTexture(sourcePath, targetMaxDimension, cancellationToken);
+            using (resized)
             {
-                _logger.LogTrace("Skipping downscale for index texture {Hash}; already within bounds.", hash);
-                await TryAutoCompressAsync(hash, sourcePath, gamePath, mapKind, headerInfo, cancellationToken, preserveOriginal).ConfigureAwait(false);
-                return;
-            }
-
-            var hasReencodeTarget = TryResolveCompressionTarget(headerInfo, sourceFormat, out var reencodeTarget);
-            var cpuDownscaleTelemetry = default(TextureTelemetryData);
-            TextureProcessingTelemetry.SetDimensions(
-                ref cpuDownscaleTelemetry,
-                width,
-                height,
-                targetSize.width,
-                targetSize.height,
-                mipLevels: 1,
-                DXGIFormat.R8G8B8A8UNorm);
-            var downscaleStart = TextureProcessingTelemetry.BeginStage();
-            var usedDirectCpuSource = false;
-            ScratchImage resizedScratch;
-            if (TextureDirectColorHelper.IsDirect32BitFormat(sourceFormat))
-            {
-                var sourceImage = sourceScratch.GetImage(0, 0, 0);
-                resizedScratch = IndexDownscaler.DownscaleToScratch(
-                    sourceImage.Pixels,
-                    sourceImage.RowPitch,
-                    sourceFormat,
-                    width,
-                    height,
-                    targetSize.width,
-                    targetSize.height,
-                    BlockMultiple);
-                usedDirectCpuSource = true;
-            }
-            else
-            {
-                using var rgbaScratch = sourceScratch.GetRGBA(out var rgbaInfo).ThrowIfError(rgbaInfo);
-                var bytesPerPixel = rgbaInfo.Meta.Format.BitsPerPixel() / 8;
-                var requiredLength = checked(width * height * bytesPerPixel);
-                var rgbaPixels = rgbaScratch.Pixels.Slice(0, requiredLength);
-                resizedScratch = IndexDownscaler.DownscaleToScratch(
-                    rgbaPixels,
-                    width,
-                    height,
-                    targetSize.width,
-                    targetSize.height,
-                    BlockMultiple);
-            }
-
-            TextureProcessingTelemetry.EndStage(ref cpuDownscaleTelemetry, TextureTelemetryStage.Downscale, downscaleStart);
-            TextureProcessingTelemetry.Log(_logger, LogLevel.Debug, "index downscale", cpuDownscaleTelemetry, sourcePath);
-            if (usedDirectCpuSource)
-            {
-                _logger.LogDebug(
-                    "CPU index downscale for {Hash} used direct 32 bit source format {SourceFormat}.",
-                    hash,
-                    sourceFormat);
-            }
-            if (usedTopMipOnlySource)
-            {
-                _logger.LogDebug(
-                    "Index downscale for {Hash} loaded only mip 0 before the CPU path.",
-                    hash);
-            }
-            _logger.LogDebug(
-                "CPU downscaled index texture {Hash} from {SourceWidth}x{SourceHeight} to {TargetWidth}x{TargetHeight}.",
-                hash,
-                width,
-                height,
-                targetSize.width,
-                targetSize.height);
-
-            using (resizedScratch)
-            {
-                if (await TryFinalizeDownscaledScratchAsync(
-                        hash,
-                        sourcePath,
-                        destination,
-                        mapKind,
-                        gamePath,
-                        preserveOriginal,
-                        headerInfo,
-                        sourceFormat,
-                        resizedScratch,
-                        cancellationToken,
-                        hasReencodeTarget ? reencodeTarget : null,
-                        preferredCompressionIncludeMipMaps: true).ConfigureAwait(false))
+                if (resized is null)
                 {
-                    return;
+                    _logger.LogTrace("Skipping downscale for index texture {Hash}; already within bounds.", hash);
                 }
+                else
+                {
+                    var target = resized.Meta;
+                    var telemetry = new TextureTelemetryData { DownscaleTicks = downscaleTicks };
+                    TextureProcessingTelemetry.SetDimensions(ref telemetry, sourceMeta.Width, sourceMeta.Height,
+                        target.Width, target.Height, target.MipLevels, target.Format);
+                    TextureProcessingTelemetry.Log(_logger, LogLevel.Debug, "index downscale", telemetry, sourcePath);
+                    _logger.LogDebug(
+                        "CPU downscaled index texture {Hash} from {SourceWidth}x{SourceHeight} {SourceFormat} ({SourceMipCount} loaded mips) to {TargetWidth}x{TargetHeight}.",
+                        hash, sourceMeta.Width, sourceMeta.Height, sourceMeta.Format, sourceMeta.MipLevels, target.Width, target.Height);
 
-                _logger.LogTrace(
-                    "Skipping downscale for index texture {Hash}; failed to finalize output.",
-                    hash);
-                await TryAutoCompressAsync(hash, sourcePath, gamePath, mapKind, headerInfo, cancellationToken, preserveOriginal).ConfigureAwait(false);
+                    var reencode = TryResolveCompressionTarget(headerInfo, sourceMeta.Format, out var reencodeTarget)
+                        ? reencodeTarget : (TextureCompressionTarget?)null;
+                    if (await TryFinalizeDownscaledScratchAsync(
+                            hash, sourcePath, destination, mapKind, gamePath, preserveOriginal, headerInfo, sourceMeta.Format,
+                            resized, cancellationToken, reencode).ConfigureAwait(false))
+                    {
+                        return;
+                    }
+
+                    _logger.LogTrace("Skipping downscale for index texture {Hash}; failed to finalize output.", hash);
+                }
             }
+
+            await TryAutoCompressAsync(hash, sourcePath, gamePath, mapKind, headerInfo, cancellationToken, preserveOriginal).ConfigureAwait(false);
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
         {
@@ -396,6 +329,20 @@ public sealed partial class TextureDownscaleService
                 isIndexTexture,
                 headerInfo?.Format);
         }
+    }
+
+    private static (ScratchImage? Image, TexMeta Source, long DownscaleTicks) ResizeIndexTexture(
+        string sourcePath, int targetMaxDimension, CancellationToken token)
+    {
+        using var source = TexFileHelper.Load(sourcePath, topMipOnly: true);
+        var metadata = source.Meta;
+        var target = CalculateTargetSize(metadata.Width, metadata.Height, targetMaxDimension);
+        if (target == (metadata.Width, metadata.Height))
+            return (null, metadata, 0);
+
+        long started = TextureProcessingTelemetry.BeginStage();
+        var output = IndexDownscaler.DownscaleToScratch(source, target, BlockMultiple, token);
+        return (output, metadata, TextureProcessingTelemetry.GetElapsedTicks(started));
     }
 
     internal async Task ReuseDownscaledDestinationAsync(

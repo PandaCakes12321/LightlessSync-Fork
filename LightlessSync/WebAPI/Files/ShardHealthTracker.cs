@@ -189,7 +189,7 @@ public sealed class ShardHealthTracker
         double headers = IsRecent(sample.HeaderAt, now) ? sample.HeaderSeconds
             : request.Context?.HasContinentHint(candidate.Origin) == true ? 0.075 : 0.1;
         double rate = IsRecent(sample.BandwidthAt, now) ? sample.BytesPerSecond : 20 * 1024 * 1024;
-        long bytes = candidate.Xubc7Range?.Cutoff.EncodedBytes ?? request.Bytes;
+        long bytes = candidate.Xubc7Range?.Prefix.EncodedBytes ?? request.Bytes;
         return headers + Math.Max(0, bytes) * (double)(host.ActiveRequests + 1) / rate;
     }
 

@@ -37,28 +37,16 @@ internal sealed class DownloadBandwidthLimiter(Func<long> calculateLimit) : IDis
         previous.CancelDispose();
     }
 
-    public async Task WaitAsync(int delay, Rate rate, CancellationToken token)
+    /// <summary>Links a response's cancellation to the current rate until that rate changes.</summary>
+    public CancellationTokenSource? CreatePacingCancellation(Rate rate, CancellationToken token)
     {
-        CancellationTokenSource linked;
         lock (_lock)
         {
             if (!ReferenceEquals(_current, rate))
-                return;
+                return null;
 
             _limitChanged ??= new();
-            linked = CancellationTokenSource.CreateLinkedTokenSource(token, _limitChanged.Token);
-        }
-
-        using (linked)
-        {
-            try
-            {
-                await Task.Delay(delay, linked.Token).ConfigureAwait(false);
-            }
-            catch (OperationCanceledException) when (!token.IsCancellationRequested)
-            {
-                // A different rate applies on the next read.
-            }
+            return CancellationTokenSource.CreateLinkedTokenSource(token, _limitChanged.Token);
         }
     }
 

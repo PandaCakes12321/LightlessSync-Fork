@@ -1,4 +1,5 @@
 using LightlessSync.API.Routes;
+using LightlessSync.Utils;
 using Microsoft.Extensions.Logging;
 using System.Buffers;
 using System.Net;
@@ -11,6 +12,7 @@ namespace LightlessSync.WebAPI.Files;
 internal static class FileHttpResponseReader
 {
     internal static readonly TimeSpan NoProgressTimeout = TimeSpan.FromSeconds(30);
+    private const string WireBlake3TagPrefix = "\"wire-blake3-";
 
     internal static bool HasArchiveContentEncoding(HttpContentHeaders headers, bool allowWrappedLz4 = false)
     {
@@ -32,6 +34,26 @@ internal static class FileHttpResponseReader
             && string.Equals(range.Unit, "bytes", StringComparison.OrdinalIgnoreCase)
             && !string.Equals(headers.ContentType?.MediaType, "multipart/byteranges", StringComparison.OrdinalIgnoreCase)
             ? range : null;
+    }
+
+    internal static bool HasStrongWireBlake3Tag(EntityTagHeaderValue? tag)
+    {
+        if (tag is not { IsWeak: false })
+            return false;
+
+        var digest = ReadWireBlake3Tag(tag);
+        return !digest.IsEmpty && Crypto.HasOnlyHexDigits(digest);
+    }
+
+    internal static bool MatchesWireBlake3Tag(EntityTagHeaderValue tag, ReadOnlySpan<char> expectedHash)
+        => expectedHash.Length == Crypto.Blake3HexLength && ReadWireBlake3Tag(tag).SequenceEqual(expectedHash);
+
+    private static ReadOnlySpan<char> ReadWireBlake3Tag(EntityTagHeaderValue tag)
+    {
+        var text = tag.Tag.AsSpan();
+        return text.Length == WireBlake3TagPrefix.Length + Crypto.Blake3HexLength + 1
+            && text[^1] == '"' && text.StartsWith(WireBlake3TagPrefix, StringComparison.Ordinal)
+            ? text.Slice(WireBlake3TagPrefix.Length, Crypto.Blake3HexLength) : default;
     }
 
     internal static async Task<BufferedContent> ReadAsync(HttpResponseMessage response, int maximumBytes, CancellationToken token)

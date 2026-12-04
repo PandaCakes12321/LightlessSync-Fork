@@ -35,19 +35,8 @@ public sealed class TextureDownloadOptimizationService
     internal bool HasEnabledTextureProcessing
         => _downscaleService.HasEnabledTextureProcessing;
 
-    internal Func<IEnumerable<string>, Xubc7TextureOutputPolicy> CaptureOutputPolicy(bool allowDownscale)
-    {
-        var settings = _downscaleService.CaptureXubc7OutputSettings(allowDownscale);
-        return settings.AllowPartial ? paths => _downscaleService.ResolveXubc7OutputPolicy(settings, paths)
-            : static _ => Xubc7TextureOutputPolicy.Full;
-    }
-
-    internal string? ResolveCachedTexture(string hash, Xubc7TextureOutputPolicy policy)
-    {
-        if (_fileCacheManager.ResolveDownloadSourcePath(hash, DownloadAssetKind.Texture, null) is { } source)
-            return _derivedCacheService.GetPreferredPath(hash, source, policy);
-        return _derivedCacheService.TryGetExistingXubc7Path(hash, policy, out var path) ? path : null;
-    }
+    internal Func<IReadOnlyList<string>, Xubc7TextureOutputPolicy?> CaptureOutputPolicy(bool allowDownscale)
+        => _downscaleService.CaptureXubc7OutputPolicy(allowDownscale);
 
     internal IReadOnlyList<string> TrackStoredMaterial(string gamePath, string filePath)
         => _downscaleService.TrackStoredMaterial(gamePath, filePath);
@@ -112,22 +101,23 @@ public sealed class TextureDownloadOptimizationService
         return false;
     }
 
-    internal bool TryResolveTextureSourcePath(string hash, Xubc7TextureOutputPolicy policy, out string path)
+    internal bool TryResolveTextureSourcePath(string hash, Xubc7TextureOutputPolicy? policy, out string path)
     {
         path = string.Empty;
-        if (string.IsNullOrWhiteSpace(hash))
+        if (policy is not { } requested || string.IsNullOrWhiteSpace(hash))
             return false;
 
-        var cachePath = _fileCacheManager.GetCacheFilePath(hash, "tex");
-        var preferredPath = _derivedCacheService.GetPreferredPath(hash, cachePath, policy);
-        if (!string.IsNullOrWhiteSpace(preferredPath)
-            && _derivedCacheService.IsCompatibleSourcePath(hash, preferredPath, policy) && File.Exists(preferredPath))
+        if (_derivedCacheService.FindPreferredXubc7Path(hash, requested) is { } derivedPath)
         {
-            path = preferredPath;
+            path = derivedPath;
             return true;
         }
 
-        if (CachePathUtils.LocalPathComparer.Equals(cachePath, preferredPath) || !File.Exists(cachePath))
+        if (requested.PreserveFormat)
+            return false;
+
+        var cachePath = _fileCacheManager.GetCacheFilePath(hash, "tex");
+        if (!_derivedCacheService.IsCompatibleSourcePath(hash, cachePath, policy) || !File.Exists(cachePath))
             return false;
 
         path = cachePath;
@@ -142,7 +132,7 @@ public sealed class TextureDownloadOptimizationService
         foreach (var replacement in replacements)
         {
             if (replacement is null || string.IsNullOrWhiteSpace(replacement.Hash)
-                || !assets.TryGetValue(replacement.Hash, out var asset) || !asset.CanUseXubc7)
+                || !assets.TryGetValue(replacement.Hash, out var asset) || !asset.CanOptimizeTexture)
                 continue;
 
             ref var paths = ref CollectionsMarshal.GetValueRefOrAddDefault(pathsByHash, replacement.Hash, out _);
@@ -174,13 +164,18 @@ public sealed class TextureDownloadOptimizationService
 
     internal void SchedulePendingTexture(
         PendingTextureReference pending,
-        Xubc7TextureOutputPolicy policy,
+        Xubc7TextureOutputPolicy? policy,
         AssetProcessingPriority priority,
         CancellationToken token,
         TextureDownscaleService.DownloadCompression? download = null)
     {
+        if (policy is not { } requested)
+            return;
+
         if (!TryResolveTextureSourcePath(pending.Hash, policy, out var sourcePath))
         {
+            if (requested.PreserveFormat && !TextureDerivedCacheService.IsXubc7Path(pending.FilePath, _fileCacheManager.CacheFolder))
+                return;
             sourcePath = pending.FilePath;
             if (!_derivedCacheService.IsCompatibleSourcePath(pending.Hash, sourcePath, policy))
                 return;
@@ -304,6 +299,7 @@ public sealed class TextureDownloadOptimizationSession
 
     internal TextureDownscaleService.DownloadCompression? TryBeginDownload(string hash, CancellationToken token)
         => IsActive && !HasPendingMaterials && _texturePathsByHash.TryGetValue(hash, out var paths)
+            && _assets[hash].OutputPolicy is { PreserveFormat: false }
             ? _service.TryBeginDownload(hash, paths, token) : null;
 
     internal bool CanReplaceOriginal(string hash, TextureDownscaleService.DownloadCompression download)
@@ -338,8 +334,7 @@ public sealed class TextureDownloadOptimizationSession
 
             foreach (string textureHash in references)
             {
-                Xubc7TextureOutputPolicy policy = _assets[textureHash].OutputPolicy;
-                if (_service.TryResolveTextureSourcePath(textureHash, policy, out string sourcePath))
+                if (_service.TryResolveTextureSourcePath(textureHash, _assets[textureHash].OutputPolicy, out string sourcePath))
                     AddPendingTexture(textureHash, sourcePath, "material index");
             }
         }

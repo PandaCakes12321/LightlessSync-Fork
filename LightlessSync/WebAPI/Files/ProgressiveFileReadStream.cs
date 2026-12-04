@@ -5,7 +5,6 @@ namespace LightlessSync.WebAPI.Files;
 
 internal sealed class ProgressiveFileReadStream : Stream
 {
-    internal const int MaxRecentByteCapacity = 2 * 1024 * 1024;
     private readonly string _path;
     private readonly RecentSpoolBytes? _recent;
     private FileStream? _stream;
@@ -22,7 +21,7 @@ internal sealed class ProgressiveFileReadStream : Stream
     public ProgressiveFileReadStream(string path, long availableLength, int recentByteCapacity = 0)
     {
         ArgumentOutOfRangeException.ThrowIfNegative(availableLength);
-        ArgumentOutOfRangeException.ThrowIfGreaterThan(recentByteCapacity, MaxRecentByteCapacity);
+        ArgumentOutOfRangeException.ThrowIfGreaterThan(recentByteCapacity, RecentSpoolBytes.MaxCapacity);
 
         _path = path;
         _availableLength = availableLength;
@@ -84,6 +83,15 @@ internal sealed class ProgressiveFileReadStream : Stream
 
     internal void OwnReadContext(IAsyncDisposable context) => _readContext = context;
 
+    /// <summary> Opens a finished spool and publishes its length before starting the reader. </summary>
+    internal long OpenCompletedFile()
+    {
+        long length = OpenStream().Length;
+        AdvanceTo(length);
+        Complete();
+        return length;
+    }
+
     internal ProgressiveFileReadStream OpenReplay()
     {
         ObjectDisposedException.ThrowIf(IsDisposed, this);
@@ -114,6 +122,25 @@ internal sealed class ProgressiveFileReadStream : Stream
             }
             await WaitForPublicationAsync(requiredLength, token).ConfigureAwait(false);
         }
+    }
+
+    internal async ValueTask<bool> TryFinishAtAsync(long expectedLength, CancellationToken token)
+    {
+        if (_position != expectedLength)
+            return false;
+
+        while (GetReadableCount(1) == 0)
+        {
+            if (TryFinishRead())
+            {
+                await CloseInputAsync().ConfigureAwait(false);
+                return true;
+            }
+
+            await WaitForPublicationAsync(checked(expectedLength + 1), token).ConfigureAwait(false);
+        }
+
+        return false;
     }
 
     public override int Read(byte[] buffer, int offset, int count)
@@ -267,113 +294,4 @@ internal sealed class ProgressiveFileReadStream : Stream
 
     public override void Write(byte[] buffer, int offset, int count)
         => throw new NotSupportedException();
-
-    private sealed class RecentSpoolBytes(int slot, byte[] buffer, long initialLength) : IDisposable
-    {
-        private const int MaxBuffers = 4;
-        private const int BufferAlignment = 64 * 1024;
-        private static readonly Lock BufferLock = new();
-        private static readonly BufferSlot[] Buffers = new BufferSlot[MaxBuffers];
-
-        private readonly Lock _sync = new();
-        private readonly long _initialLength = initialLength;
-        private byte[]? _buffer = buffer;
-        private long _start = initialLength;
-        private long _end = initialLength;
-
-        private struct BufferSlot
-        {
-            internal byte[]? Buffer;
-            internal bool InUse;
-        }
-
-        internal static RecentSpoolBytes? TryCreate(long initialLength, int capacity)
-        {
-            int index;
-            byte[]? retained;
-            lock (BufferLock)
-            {
-                index = FindBuffer(capacity);
-                if (index < 0) return null;
-                retained = Buffers[index].Buffer;
-                Buffers[index] = new BufferSlot { InUse = true };
-            }
-
-            try
-            {
-                int size = (capacity + BufferAlignment - 1) & ~(BufferAlignment - 1);
-                byte[] data = retained is not null && retained.Length >= capacity
-                    ? retained : GC.AllocateUninitializedArray<byte>(size);
-                return new RecentSpoolBytes(index, data, initialLength);
-            }
-            catch
-            {
-                ReturnBuffer(index, retained);
-                throw;
-            }
-        }
-
-        private static int FindBuffer(int capacity)
-        {
-            int smallest = -1;
-            int bestFit = -1;
-            for (int i = 0; i < Buffers.Length; ++i)
-            {
-                ref BufferSlot entry = ref Buffers[i];
-                if (entry.InUse) continue;
-                int length = entry.Buffer?.Length ?? 0;
-                if (length >= capacity)
-                {
-                    if (bestFit < 0 || length < Buffers[bestFit].Buffer!.Length)
-                        bestFit = i;
-                }
-                else if (smallest < 0 || length < (Buffers[smallest].Buffer?.Length ?? 0))
-                {
-                    smallest = i;
-                }
-            }
-            return bestFit >= 0 ? bestFit : smallest;
-        }
-
-        private static void ReturnBuffer(int index, byte[]? data)
-        {
-            lock (BufferLock)
-                Buffers[index] = new BufferSlot { Buffer = data };
-        }
-
-        internal void Remember(long end, ReadOnlySpan<byte> bytes)
-        {
-            if (bytes.IsEmpty) return;
-            lock (_sync)
-            {
-                if (_buffer is not { } data) return;
-                long start = end - bytes.Length;
-                bytes.CopyTo(data.AsSpan(checked((int)(start - _initialLength))));
-                if (_end != start)
-                    _start = start;
-                _end = end;
-            }
-        }
-
-        internal int Read(long position, Span<byte> destination)
-        {
-            lock (_sync)
-            {
-                if (_buffer is not { } data || position < _start || position >= _end) return 0;
-                int count = (int)Math.Min(destination.Length, _end - position);
-                data.AsSpan((int)(position - _initialLength), count).CopyTo(destination);
-                return count;
-            }
-        }
-
-        public void Dispose()
-        {
-            lock (_sync)
-            {
-                if (_buffer is not { } data) return;
-                _buffer = null;
-                ReturnBuffer(slot, data);
-            }
-        }
-    }
 }

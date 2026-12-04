@@ -17,7 +17,8 @@ internal sealed class ProgressiveDownloadPipeline
         Func<ProgressiveFileReadStream, CancellationToken, Task> consumer,
         Func<CancellationToken, ValueTask<IAsyncDisposable>> acquireContext,
         CancellationToken token,
-        int recentByteCapacity = 0)
+        int recentByteCapacity = 0,
+        Task<bool>? shouldConsume = null)
     {
         ArgumentNullException.ThrowIfNull(consumer);
         ArgumentNullException.ThrowIfNull(acquireContext);
@@ -28,7 +29,7 @@ internal sealed class ProgressiveDownloadPipeline
             _cancellationTokenSource = CancellationTokenSource.CreateLinkedTokenSource(token);
             _stream = stream;
             TransferToken = _cancellationTokenSource.Token;
-            _consumerTask = ConsumeAsync(consumer, acquireContext);
+            _consumerTask = ConsumeAsync(consumer, acquireContext, shouldConsume);
         }
         catch
         {
@@ -44,9 +45,6 @@ internal sealed class ProgressiveDownloadPipeline
     public void Publish(long availableLength, ReadOnlySpan<byte> appended = default)
     {
         Volatile.Read(ref _consumerFailure)?.Throw();
-        if (_consumerTask.IsFaulted || _consumerTask.IsCanceled)
-            _consumerTask.GetAwaiter().GetResult();
-
         _stream.AdvanceTo(availableLength, appended);
     }
 
@@ -70,18 +68,18 @@ internal sealed class ProgressiveDownloadPipeline
 
     private async Task ConsumeAsync(
         Func<ProgressiveFileReadStream, CancellationToken, Task> consumer,
-        Func<CancellationToken, ValueTask<IAsyncDisposable>> acquireContext)
+        Func<CancellationToken, ValueTask<IAsyncDisposable>> acquireContext,
+        Task<bool>? shouldConsume)
     {
         try
         {
-            try
+            await using (_stream.ConfigureAwait(false))
             {
+                if (shouldConsume is not null && !await shouldConsume.WaitAsync(TransferToken).ConfigureAwait(false))
+                    return;
+
                 _stream.OwnReadContext(await acquireContext(TransferToken).ConfigureAwait(false));
                 await consumer(_stream, TransferToken).ConfigureAwait(false);
-            }
-            finally
-            {
-                await _stream.DisposeAsync().ConfigureAwait(false);
             }
         }
         catch (Exception ex)

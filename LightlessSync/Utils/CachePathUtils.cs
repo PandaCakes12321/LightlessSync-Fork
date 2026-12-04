@@ -223,7 +223,7 @@ public static partial class CachePathUtils
             uint attributes = GetFileAttributesW(WindowsFilePath.EnsureExtendedPrefix(current));
             if (attributes == uint.MaxValue)
             {
-                if (Marshal.GetLastPInvokeError() is 2 or 3)
+                if (Marshal.GetLastPInvokeError() is ErrorFileNotFound or ErrorPathNotFound)
                 {
                     break;
                 }
@@ -350,21 +350,43 @@ public static partial class CachePathUtils
     }
 
     internal static SafeFileHandle? OpenExistingForRead(string path)
+        => OpenExistingForRead(path, out _);
+
+    internal static SafeFileHandle? OpenExistingForRead(string path, out bool missing)
     {
         if (!OperatingSystem.IsWindows())
-            return File.Exists(path) ? File.OpenHandle(path, FileMode.Open, FileAccess.Read, SharedFileAccess) : null;
+        {
+            try
+            {
+                var existing = File.OpenHandle(path, FileMode.Open, FileAccess.Read, SharedFileAccess);
+                missing = false;
+                return existing;
+            }
+            catch (Exception ex) when (ex is FileNotFoundException or DirectoryNotFoundException)
+            {
+                missing = true;
+                return null;
+            }
+        }
 
         const uint genericRead = 0x80000000;
         const uint securitySqosPresent = 0x00100000;
         var fullPath = WindowsFilePath.EnsureExtendedPrefix(Path.GetFullPath(path));
         var handle = CreateFileW(fullPath, genericRead, SharedFileAccess, 0, FileMode.Open, securitySqosPresent, 0);
         if (!handle.IsInvalid)
+        {
+            missing = false;
             return handle;
+        }
+
+        missing = Marshal.GetLastPInvokeError() is ErrorFileNotFound or ErrorPathNotFound;
         handle.Dispose();
         return null;
     }
 
     private const uint FileReadAttributes = 0x0080;
+    private const int ErrorFileNotFound = 2;
+    private const int ErrorPathNotFound = 3;
     private const FileShare SharedFileAccess = FileShare.ReadWrite | FileShare.Delete;
     private const uint FileFlagBackupSemantics = 0x02000000;
 

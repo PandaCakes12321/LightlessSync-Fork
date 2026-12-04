@@ -1567,7 +1567,7 @@ internal partial class CompactUi
         AppendPairRelationshipInfo(content, pair.IndividualPairStatus, pair.TemporarySources);
 
         AppendCompactPairModInfo(content, pair.IsPaired,
-            pair.GetDisplayRuntimeState(includePerformanceMetrics: true, includeSoundActivity: false));
+            pair.GetDisplayRuntimeState(PairDisplayDetails.RowPerformance | PairDisplayDetails.FileSize));
         if (entry.Groups.Count > 0)
         {
             content.Section("Paired through");
@@ -1601,7 +1601,8 @@ internal partial class CompactUi
     internal static void AppendCompactPairModInfo(TooltipContent content, bool isPaired, PairDisplayRuntimeState metrics)
     {
         var vram = metrics.Vram;
-        if (metrics.LastAppliedDataBytes < 0 && !vram.HasVramData && metrics.Triangles is null)
+        PairTriangleMetrics? triangles = metrics.Triangles;
+        if (metrics.LastAppliedDataBytes < 0 && !vram.HasVramData && triangles is null)
             return;
 
         content.Section(isPaired ? "Mods Info" : "(Last) Mods Info");
@@ -1613,7 +1614,6 @@ internal partial class CompactUi
             if (vram.ApproximateEffectiveVramBytes >= 0)
                 content.Row("Effective VRAM", UiSharedService.ByteToString(vram.ApproximateEffectiveVramBytes), secondary: true);
         }
-        PairTriangleMetrics? triangles = metrics.Triangles;
         content.Row("Active triangles", triangles is null ? "n/a" : FormatCompactPairTooltipTriangles(triangles.Active));
         if (triangles?.Saved is { } saved)
         {

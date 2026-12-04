@@ -51,7 +51,7 @@ internal static class FileCacheCsv
             return false;
         }
 
-        var path = FileCacheKey.NormalizePath(line[fields[1]].ToString());
+        var path = line[fields[1]].ToString();
         var size = ParseNullableInt64(line, fields, fieldCount, 3);
         var compressedSize = ParseNullableInt64(line, fields, fieldCount, 4);
         var contentHash = hash;

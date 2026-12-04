@@ -5,17 +5,14 @@ namespace LightlessSync.FileFormats.Ascf;
 
 internal sealed class AscfDownloadBufferPool : ArrayPool<byte>
 {
-    private const int MinimumSize = 256 * 1024;
+    private const int MinimumSize = 128 * 1024;
     private const int MaximumSize = AscfFileFormat.DefaultRawChunkBytes;
     private const int SizeIncrement = 64 * 1024;
+    private const int RetainedBuffers = 8;
     private static readonly AscfDownloadBufferPool _pool = new();
 
     private readonly Lock _lock = new();
-    private readonly byte[]?[] _idle = new byte[]?[4];
-
-    private AscfDownloadBufferPool()
-    {
-    }
+    private readonly byte[]?[] _idle = new byte[]?[RetainedBuffers];
 
     public static ArrayPool<byte> ForSize(int minimumLength)
         => minimumLength is >= MinimumSize and <= MaximumSize ? _pool : ArrayPool<byte>.Shared;

@@ -6,7 +6,8 @@ namespace LightlessSync.FileCache;
 
 internal static class FileCacheKey
 {
-    private static readonly SearchValues<char> HexDigits = SearchValues.Create("0123456789ABCDEFabcdef");
+    private static readonly SearchValues<string> RepeatedSeparators = SearchValues.Create(
+        ["\\\\", "//", "\\/", "/\\"], StringComparison.Ordinal);
 
     internal static IEqualityComparer<string> LookupPathComparer { get; } = OperatingSystem.IsWindows()
         ? StringComparer.OrdinalIgnoreCase
@@ -109,7 +110,7 @@ internal static class FileCacheKey
     }
 
     internal static bool IsValidHash(ReadOnlySpan<char> hash)
-        => hash.Length is 40 or 64 && char.IsAsciiHexDigit(hash[0]) && !hash.ContainsAnyExcept(HexDigits);
+        => hash.Length is 40 or Crypto.Blake3HexLength && char.IsAsciiHexDigit(hash[0]) && Crypto.HasOnlyHexDigits(hash);
 
     public static string NormalizePath(string? path)
         => NormalizePath(path, '\\');
@@ -150,36 +151,31 @@ internal static class FileCacheKey
 
     private static string NormalizePath(string? path, char separator)
     {
-        if (string.IsNullOrEmpty(path)
-            || (!path.Contains(separator == '\\' ? '/' : '\\')
-                && !path.Contains(separator == '\\' ? "\\\\" : "//", StringComparison.Ordinal)))
-        {
+        if (string.IsNullOrEmpty(path))
             return path ?? string.Empty;
+
+        var alternate = separator == '\\' ? '/' : '\\';
+        var afterFirst = path.AsSpan(1);
+        if (path.Contains(alternate))
+        {
+            if (!afterFirst.ContainsAny(RepeatedSeparators))
+                return path.Replace(alternate, separator);
+        }
+        else if (!afterFirst.Contains(separator == '\\' ? "\\\\" : "//", StringComparison.Ordinal))
+        {
+            return path;
         }
 
         StringBuilder normalized = new(path.Length);
-        var preserveLeadingPair = path.Length > 1
-            && IsSeparator(path[0])
-            && IsSeparator(path[1]);
         var previousWasSeparator = false;
         for (var index = 0; index < path.Length; index++)
         {
             var character = path[index];
-            var isSeparator = IsSeparator(character);
-            if (isSeparator
-                && previousWasSeparator
-                && !(preserveLeadingPair && index == 1))
-            {
-                continue;
-            }
-
-            normalized.Append(isSeparator ? separator : character);
+            var isSeparator = character is '\\' or '/';
+            if (!isSeparator || !previousWasSeparator || index == 1)
+                normalized.Append(isSeparator ? separator : character);
             previousWasSeparator = isSeparator;
         }
-
         return normalized.ToString();
     }
-
-    private static bool IsSeparator(char character)
-        => character is '/' or '\\';
 }

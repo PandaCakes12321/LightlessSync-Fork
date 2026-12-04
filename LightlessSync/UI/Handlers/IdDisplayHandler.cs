@@ -434,7 +434,7 @@ public class IdDisplayHandler
 
         PairDisplayRuntimeState state = _pairUiEntryFactory.GetPerformance(entry).State;
         var (vram, isPartial) = state.Vram.GetVramUsage(preferEffectiveVram);
-        metrics = new UiPerformanceTextMetrics(vram, state.Triangles?.Active ?? -1, isPartial);
+        metrics = new UiPerformanceTextMetrics(vram, state.ActiveTriangleCount, isPartial);
         return metrics.HasData;
     }
 

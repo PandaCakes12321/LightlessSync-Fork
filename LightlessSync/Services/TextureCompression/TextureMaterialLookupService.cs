@@ -1,6 +1,7 @@
 using Dalamud.Plugin.Services;
 using Microsoft.Extensions.Logging;
 using Penumbra.GameData.Files.Materials;
+using System.Collections.Immutable;
 
 namespace LightlessSync.Services.TextureCompression;
 
@@ -9,14 +10,16 @@ public sealed class TextureMaterialLookupService
     private readonly ILogger<TextureMaterialLookupService> _logger;
     private readonly IDataManager _dataManager;
     private readonly Lock _sync = new();
-    private readonly OrderedDictionary<string, CachedMaterialMap> _materialMapCache = new(StringComparer.OrdinalIgnoreCase);
+    private readonly OrderedDictionary<MaterialCandidate, CachedMaterialMap> _materialMapCache = new();
     private readonly OrderedDictionary<string, CachedDirectoryMaterials> _directoryMaterialCache = new(StringComparer.OrdinalIgnoreCase);
     private readonly OrderedDictionary<string, TrackedMaterialSource> _trackedMaterialSources = new(StringComparer.OrdinalIgnoreCase);
     private readonly Dictionary<string, Dictionary<string, TextureMapKind>> _trackedTextureKinds = new(StringComparer.OrdinalIgnoreCase);
+    private long _trackedMaterialRemovalRevision;
 
     private const int MaterialMapCacheLimit = 512;
     private const int DirectoryMaterialCacheLimit = 128;
     private const int TrackedMaterialSourceLimit = 512;
+    private static readonly long MissingDirectoryWriteTicks = DateTime.FromFileTimeUtc(0).Ticks;
 
     public TextureMaterialLookupService(ILogger<TextureMaterialLookupService> logger, IDataManager dataManager)
     {
@@ -25,40 +28,51 @@ public sealed class TextureMaterialLookupService
     }
 
     public IReadOnlyList<string> TrackStoredMaterial(string? gamePath, string? localMaterialPath)
-    {
-        if (!IsMaterialPath(gamePath) && !IsMaterialPath(localMaterialPath))
-            return [];
+        => TrackMaterialSource(gamePath, localMaterialPath)?.TexturePaths ?? [];
 
-        if (string.IsNullOrWhiteSpace(localMaterialPath))
-            return [];
+    private TrackedMaterialSource? TrackMaterialSource(string? gamePath, string? localMaterialPath)
+    {
+        if (string.IsNullOrWhiteSpace(localMaterialPath)
+            || (!IsMaterialPath(gamePath) && !IsMaterialPath(localMaterialPath)))
+            return null;
 
         var candidate = MaterialCandidate.Local(localMaterialPath);
-        var sourceKey = GetMaterialCacheKey(candidate);
-        if (string.IsNullOrEmpty(sourceKey))
-            return [];
-
-        if (!TryGetMaterialVersion(candidate, out var versionTicks, out var length, out _))
+        long removalRevision = Volatile.Read(ref _trackedMaterialRemovalRevision);
+        bool wasPresent = TryGetMaterialVersion(candidate, out var version);
+        if (wasPresent)
         {
-            RemoveTrackedMaterialSource(sourceKey);
-            return [];
+            lock (_sync)
+            {
+                if (_trackedMaterialSources.TryGetValue(candidate.Path, out var tracked) && tracked.Version == version)
+                    return tracked;
+            }
         }
 
+        var entries = wasPresent ? GetMaterialMap(candidate, version) : [];
         lock (_sync)
         {
-            if (_trackedMaterialSources.TryGetValue(sourceKey, out var tracked)
-                && tracked.VersionTicks == versionTicks
-                && tracked.Length == length)
-                return GetKnownTexturePaths(tracked.Entries);
-        }
+            bool isTracked = _trackedMaterialSources.TryGetValue(candidate.Path, out var tracked);
+            if (wasPresent && isTracked && tracked.Version == version)
+                return tracked;
 
-        if (!TryGetMaterialMap(candidate, out var entries))
-        {
-            RemoveTrackedMaterialSource(sourceKey);
-            return [];
-        }
+            if (isTracked || removalRevision != _trackedMaterialRemovalRevision)
+            {
+                // A competing registration can replace the source or remove it from the index.
+                if (!TryGetMaterialVersion(candidate, out var currentVersion))
+                {
+                    entries = [];
+                }
+                else
+                {
+                    if (isTracked && tracked.Version == currentVersion)
+                        return tracked;
+                    if (!wasPresent || version != currentVersion)
+                        return null;
+                }
+            }
 
-        StoreTrackedMaterialSource(sourceKey, versionTicks, length, entries);
-        return GetKnownTexturePaths(entries);
+            return StoreTrackedMaterialSourceLocked(candidate.Path, version, entries);
+        }
     }
 
     internal bool TryGetTrackedKind(string normalizedGamePath, out TextureMapKind kind)
@@ -91,12 +105,14 @@ public sealed class TextureMaterialLookupService
         }
     }
 
-    internal string[] GetDirectoryMaterialCandidates(string textureDirectory)
+    internal MaterialCandidate[] GetDirectoryMaterialCandidates(string textureDirectory)
     {
         long versionTicks;
         try
         {
             versionTicks = Directory.GetLastWriteTimeUtc(textureDirectory).Ticks;
+            if (versionTicks == MissingDirectoryWriteTicks && !Directory.Exists(textureDirectory))
+                return [];
         }
         catch (Exception ex)
         {
@@ -111,10 +127,10 @@ public sealed class TextureMaterialLookupService
                 return cached.Candidates;
         }
 
-        string[] candidates;
+        MaterialCandidate[] candidates;
         try
         {
-            candidates = Directory.GetFiles(textureDirectory, "*.mtrl", SearchOption.TopDirectoryOnly);
+            candidates = Directory.EnumerateFiles(textureDirectory, "*.mtrl").Select(MaterialCandidate.Local).ToArray();
         }
         catch (Exception ex)
         {
@@ -131,157 +147,129 @@ public sealed class TextureMaterialLookupService
         return candidates;
     }
 
-    internal bool TryInferKind(MaterialCandidate candidate, string normalizedGamePath, string? fileName, out TextureMapKind kind)
+    internal bool TryInferKind(MaterialCandidate candidate, string normalizedGamePath, ReadOnlySpan<char> fileName, out TextureMapKind kind)
+        => TryInferKind(GetMaterialMap(candidate), normalizedGamePath, fileName, out kind);
+
+    internal static bool TryInferKind(
+        ImmutableArray<MaterialMapEntry> entries, string normalizedGamePath, ReadOnlySpan<char> fileName, out TextureMapKind kind)
     {
         kind = TextureMapKind.Unknown;
-        if (!TryGetMaterialMap(candidate, out var entries))
-            return false;
-
-        var targetName = fileName ?? string.Empty;
-        var hasGamePath = !string.IsNullOrEmpty(normalizedGamePath);
-        var hasTargetName = !string.IsNullOrEmpty(targetName);
+        bool matchFileName = !fileName.IsEmpty;
 
         foreach (var entry in entries)
         {
-            if (hasGamePath && string.Equals(entry.TexturePath, normalizedGamePath, StringComparison.OrdinalIgnoreCase))
+            if (string.Equals(entry.TexturePath, normalizedGamePath, StringComparison.OrdinalIgnoreCase))
             {
                 kind = entry.Kind;
                 return true;
             }
 
-            if (hasTargetName && string.Equals(entry.FileName, targetName, StringComparison.OrdinalIgnoreCase))
+            if (matchFileName && fileName.Equals(entry.FileName.AsSpan(), StringComparison.OrdinalIgnoreCase))
             {
                 kind = entry.Kind;
-                return true;
+                matchFileName = false;
             }
         }
 
-        return false;
+        return kind != TextureMapKind.Unknown;
     }
 
-    private bool TryGetMaterialMap(MaterialCandidate candidate, out MaterialMapEntry[] entries)
+    internal ImmutableArray<MaterialMapEntry> GetMaterialMap(MaterialCandidate candidate)
     {
-        entries = [];
-        var cacheKey = GetMaterialCacheKey(candidate);
-        if (string.IsNullOrEmpty(cacheKey))
-            return false;
-
-        if (!TryGetMaterialVersion(candidate, out var versionTicks, out var length, out var localPath))
-        {
-            RemoveCachedMaterial(cacheKey);
-            return false;
-        }
+        if (TryGetMaterialVersion(candidate, out var version))
+            return GetMaterialMap(candidate, version);
 
         lock (_sync)
+            _materialMapCache.Remove(candidate);
+        return [];
+    }
+
+    private ImmutableArray<MaterialMapEntry> GetMaterialMap(MaterialCandidate candidate, MaterialVersion version)
+    {
+        lock (_sync)
         {
-            if (_materialMapCache.TryGetValue(cacheKey, out var cached)
-                && cached.VersionTicks == versionTicks
-                && cached.Length == length)
-            {
-                entries = cached.Entries;
-                return cached.Valid;
-            }
+            if (_materialMapCache.TryGetValue(candidate, out var cached) && cached.Version == version)
+                return cached.Entries;
         }
 
+        ImmutableArray<MaterialMapEntry> entries = [];
         try
         {
-            byte[] data;
-            if (candidate.Source == MaterialSource.Game)
+            byte[]? data = candidate.Source == MaterialSource.Game
+                ? _dataManager.GetFile(candidate.Path)?.Data
+                : File.ReadAllBytes(candidate.Path);
+            if (data is { Length: > 0 })
             {
-                var gameFile = _dataManager.GetFile(candidate.Path);
-                if (gameFile == null || gameFile.Data.Length <= 0)
-                    return StoreCachedMaterial(cacheKey, versionTicks, length, [], valid: false);
-
-                data = gameFile.Data;
+                var material = new MtrlFile(data);
+                if (material.Valid)
+                    entries = ExtractMaterialMap(material);
             }
-            else
-            {
-                data = File.ReadAllBytes(localPath);
-                if (data.Length <= 0)
-                    return StoreCachedMaterial(cacheKey, versionTicks, length, [], valid: false);
-            }
-
-            var material = new MtrlFile(data);
-            if (!material.Valid)
-                return StoreCachedMaterial(cacheKey, versionTicks, length, [], valid: false);
-
-            entries = ExtractMaterialMap(material);
-            return StoreCachedMaterial(cacheKey, versionTicks, length, entries, valid: entries.Length > 0);
         }
         catch (Exception ex)
         {
             _logger.LogDebug(ex, "Failed to load material {Path}", candidate.Path);
-            return StoreCachedMaterial(cacheKey, versionTicks, length, [], valid: false);
+            return [];
         }
-    }
 
-    private bool StoreCachedMaterial(string cacheKey, long versionTicks, long length, MaterialMapEntry[] entries, bool valid)
-    {
         lock (_sync)
         {
-            _materialMapCache[cacheKey] = new CachedMaterialMap(versionTicks, length, entries, valid);
+            _materialMapCache[candidate] = new CachedMaterialMap(version, entries);
             TrimOldest(_materialMapCache, MaterialMapCacheLimit);
         }
 
-        return valid;
+        return entries;
     }
 
-    private void RemoveCachedMaterial(string cacheKey)
+    private TrackedMaterialSource? StoreTrackedMaterialSourceLocked(
+        string sourcePath, MaterialVersion version, ImmutableArray<MaterialMapEntry> entries)
     {
-        lock (_sync)
-            _materialMapCache.Remove(cacheKey);
-    }
-
-    private void StoreTrackedMaterialSource(string sourceKey, long versionTicks, long length, MaterialMapEntry[] entries)
-    {
-        lock (_sync)
+        bool removed = RemoveTrackedMaterialSourceLocked(sourcePath);
+        if (entries.IsEmpty)
         {
-            RemoveTrackedMaterialSourceLocked(sourceKey);
-            _trackedMaterialSources[sourceKey] = new TrackedMaterialSource(versionTicks, length, entries);
-            TrimOldestTrackedMaterialSourcesLocked();
-
-            foreach (var entry in entries)
-            {
-                if (entry.Kind == TextureMapKind.Unknown || string.IsNullOrEmpty(entry.TexturePath))
-                    continue;
-
-                if (!_trackedTextureKinds.TryGetValue(entry.TexturePath, out var sources))
-                    _trackedTextureKinds[entry.TexturePath] = sources = new Dictionary<string, TextureMapKind>(StringComparer.OrdinalIgnoreCase);
-
-                sources[sourceKey] = entry.Kind;
-            }
+            // A read may still be in progress even if this source was never registered.
+            if (!removed)
+                Interlocked.Increment(ref _trackedMaterialRemovalRevision);
+            return null;
         }
-    }
 
-    private void TrimOldestTrackedMaterialSourcesLocked()
-    {
-        while (_trackedMaterialSources.Count > TrackedMaterialSourceLimit)
-            RemoveTrackedMaterialSourceLocked(_trackedMaterialSources.GetAt(0).Key);
-    }
-
-    private void RemoveTrackedMaterialSource(string sourceKey)
-    {
-        lock (_sync)
-            RemoveTrackedMaterialSourceLocked(sourceKey);
-    }
-
-    private void RemoveTrackedMaterialSourceLocked(string sourceKey)
-    {
-        if (!_trackedMaterialSources.Remove(sourceKey, out var tracked))
-            return;
-
-        foreach (var entry in tracked.Entries)
+        var texturePaths = ImmutableArray.CreateBuilder<string>(entries.Length);
+        foreach (var entry in entries)
         {
             if (!_trackedTextureKinds.TryGetValue(entry.TexturePath, out var sources))
-                continue;
+                _trackedTextureKinds[entry.TexturePath] = sources = new Dictionary<string, TextureMapKind>(StringComparer.OrdinalIgnoreCase);
 
-            sources.Remove(sourceKey);
-            if (sources.Count == 0)
-                _trackedTextureKinds.Remove(entry.TexturePath);
+            if (sources.TryAdd(sourcePath, entry.Kind))
+                texturePaths.Add(entry.TexturePath);
+            else
+                sources[sourcePath] = entry.Kind;
         }
+
+        var tracked = new TrackedMaterialSource(version, texturePaths.DrainToImmutable());
+        _trackedMaterialSources[sourcePath] = tracked;
+        while (_trackedMaterialSources.Count > TrackedMaterialSourceLimit)
+            RemoveTrackedMaterialSourceLocked(_trackedMaterialSources.GetAt(0).Key);
+        return tracked;
     }
 
-    private static MaterialMapEntry[] ExtractMaterialMap(MtrlFile material)
+    private bool RemoveTrackedMaterialSourceLocked(string sourcePath)
+    {
+        if (!_trackedMaterialSources.Remove(sourcePath, out var tracked))
+            return false;
+
+        Interlocked.Increment(ref _trackedMaterialRemovalRevision);
+        foreach (var texturePath in tracked.TexturePaths)
+        {
+            if (!_trackedTextureKinds.TryGetValue(texturePath, out var sources))
+                continue;
+
+            sources.Remove(sourcePath);
+            if (sources.Count == 0)
+                _trackedTextureKinds.Remove(texturePath);
+        }
+        return true;
+    }
+
+    private static ImmutableArray<MaterialMapEntry> ExtractMaterialMap(MtrlFile material)
     {
         List<MaterialMapEntry> entries = [];
         foreach (var sampler in material.ShaderPackage.Samplers)
@@ -302,13 +290,6 @@ public sealed class TextureMaterialLookupService
         return [.. entries];
     }
 
-    private static string[] GetKnownTexturePaths(MaterialMapEntry[] entries)
-        => entries
-            .Where(static entry => entry.Kind != TextureMapKind.Unknown && !string.IsNullOrEmpty(entry.TexturePath))
-            .Select(static entry => entry.TexturePath)
-            .Distinct(StringComparer.OrdinalIgnoreCase)
-            .ToArray();
-
     private static void TrimOldest<TKey, TValue>(OrderedDictionary<TKey, TValue> cache, int limit)
         where TKey : notnull
     {
@@ -316,17 +297,9 @@ public sealed class TextureMaterialLookupService
             cache.RemoveAt(0);
     }
 
-    private static string GetMaterialCacheKey(MaterialCandidate candidate)
-        => candidate.Source == MaterialSource.Game
-            ? $"game:{candidate.Path}"
-            : $"local:{GetFullPathOrSelf(candidate.Path)}";
-
-    private static bool TryGetMaterialVersion(MaterialCandidate candidate, out long versionTicks, out long length, out string localPath)
+    private static bool TryGetMaterialVersion(MaterialCandidate candidate, out MaterialVersion version)
     {
-        versionTicks = 0;
-        length = 0;
-        localPath = candidate.Path;
-
+        version = default;
         if (candidate.Source == MaterialSource.Game)
             return true;
 
@@ -336,9 +309,7 @@ public sealed class TextureMaterialLookupService
             if (!info.Exists || info.Length <= 0)
                 return false;
 
-            localPath = info.FullName;
-            versionTicks = info.LastWriteTimeUtc.Ticks;
-            length = info.Length;
+            version = new MaterialVersion(info.LastWriteTimeUtc.Ticks, info.Length);
             return true;
         }
         catch
@@ -366,7 +337,14 @@ public sealed class TextureMaterialLookupService
     internal readonly record struct MaterialCandidate(string Path, MaterialSource Source)
     {
         public static MaterialCandidate Game(string path) => new(path, MaterialSource.Game);
-        public static MaterialCandidate Local(string path) => new(path, MaterialSource.Local);
+        public static MaterialCandidate Local(string path) => new(GetFullPathOrSelf(path), MaterialSource.Local);
+
+        public bool Equals(MaterialCandidate other)
+            => Source == other.Source
+                && string.Equals(Path ?? string.Empty, other.Path ?? string.Empty, StringComparison.OrdinalIgnoreCase);
+
+        public override int GetHashCode()
+            => HashCode.Combine(Source, StringComparer.OrdinalIgnoreCase.GetHashCode(Path ?? string.Empty));
     }
 
     internal enum MaterialSource
@@ -375,8 +353,9 @@ public sealed class TextureMaterialLookupService
         Local
     }
 
-    private readonly record struct MaterialMapEntry(string TexturePath, string FileName, TextureMapKind Kind);
-    private readonly record struct CachedMaterialMap(long VersionTicks, long Length, MaterialMapEntry[] Entries, bool Valid);
-    private readonly record struct CachedDirectoryMaterials(long VersionTicks, string[] Candidates);
-    private readonly record struct TrackedMaterialSource(long VersionTicks, long Length, MaterialMapEntry[] Entries);
+    internal readonly record struct MaterialMapEntry(string TexturePath, string FileName, TextureMapKind Kind);
+    private readonly record struct MaterialVersion(long LastWriteTicks, long Length);
+    private readonly record struct CachedMaterialMap(MaterialVersion Version, ImmutableArray<MaterialMapEntry> Entries);
+    private readonly record struct CachedDirectoryMaterials(long VersionTicks, MaterialCandidate[] Candidates);
+    private readonly record struct TrackedMaterialSource(MaterialVersion Version, IReadOnlyList<string> TexturePaths);
 }

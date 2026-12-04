@@ -2,6 +2,8 @@ using LightlessSync.API.Data;
 using LightlessSync.FileCache;
 using LightlessSync.Services.TextureCompression;
 using LightlessSync.Utils;
+using LightlessSync.WebAPI.Files;
+using LightlessSync.WebAPI.Files.Models;
 using ObjectKind = LightlessSync.API.Data.Enum.ObjectKind;
 
 namespace LightlessSync.PlayerData.Pairs;
@@ -20,6 +22,9 @@ internal readonly record struct DownloadCacheSources((string Path, FileGeneratio
 internal sealed class PairAssetResolutionGroup(string hash)
 {
     private DownloadAssetKind _kind;
+    private string? _representativeGamePath;
+    private string _storageExtension = string.Empty;
+    private int _originalItemIndex = -1;
     private int _missingCount;
     private int _forbiddenCount;
     private FileReplacementData? _downloadRequest;
@@ -32,15 +37,18 @@ internal sealed class PairAssetResolutionGroup(string hash)
     public bool HasForbiddenPaths => _forbiddenCount > 0;
     public DownloadCacheSources? CachedSources { get; set; }
     public bool HasEffectTexture => _kind == DownloadAssetKind.EffectTexture;
-    public DownloadAssetKind SourceKind => _kind.SourceKind(RequiresOriginal);
-    public bool RequiresOriginal { get; private set; }
+    public DownloadAssetKind SourceKind => _kind.SourceKind(HasOriginalOverride);
+    public bool HasOriginalOverride => _originalItemIndex >= 0;
+    public string? DownloadAliasExtension => HasEffectTexture ? ".atex"
+        : HasOriginalOverride ? Items[_originalItemIndex].GamePathExtension : null;
 
-    public string StorageExtension { get; private set; } = string.Empty;
+    public string StorageExtension => _storageExtension;
 
     public void Add(PairAssetResolutionWorkItem item, bool useOriginal)
     {
+        if (useOriginal && !HasOriginalOverride)
+            _originalItemIndex = Items.Count;
         Items.Add(item);
-        RequiresOriginal |= useOriginal;
         CountStatus(item.Status, 1);
     }
 
@@ -60,17 +68,26 @@ internal sealed class PairAssetResolutionGroup(string hash)
         for (int i = 0; i < paths.Length; i++)
             paths[i] = Items[i].GamePath;
         GamePaths = paths;
-        _kind = AssetPathClassifier.GetDownloadKind(paths, out _);
-        StorageExtension = Items[0].GamePathExtension;
-        var fixedExtension = _kind.FixedStorageExtension(RequiresOriginal);
-        if (fixedExtension is not null && !StorageExtension.AsSpan().TrimStart('.').SequenceEqual(fixedExtension))
-            StorageExtension = "." + fixedExtension;
-        else if (StorageExtension.Length == 0)
-            StorageExtension = ".bin";
+        _kind = AssetPathClassifier.GetDownloadKind(paths, out _representativeGamePath);
+        _storageExtension = Items[0].GamePathExtension;
+        var fixedExtension = _kind.FixedStorageExtension(HasOriginalOverride);
+        if (fixedExtension is not null && !_storageExtension.AsSpan().TrimStart('.').SequenceEqual(fixedExtension))
+            _storageExtension = "." + fixedExtension;
+        else if (_storageExtension.Length == 0)
+            _storageExtension = ".bin";
     }
 
     public FileReplacementData GetDownloadRequest()
         => _downloadRequest ??= new FileReplacementData { Hash = Hash, GamePaths = GamePaths };
+
+    public DownloadAssetSource GetDownloadSource()
+        => new(HasOriginalOverride, State.TexturePolicy);
+
+    public DownloadAssetRequest CreateDownloadAsset(Func<string, bool> allowModel, bool preferXubc7)
+    {
+        var request = DownloadAssetRequest.CreateForPaths(GamePaths, _kind, _representativeGamePath, allowModel, GetDownloadSource());
+        return request with { PreferXubc7 = preferXubc7 && request.OutputPolicy.HasValue };
+    }
 
     private void CountStatus(PairAssetResolutionStatus status, int delta)
     {
@@ -92,9 +109,9 @@ internal sealed class PairAssetHashResolutionState
     public string? DerivedTexturePath { get; set; }
     private (string Path, string Extension)? _pendingRecovery;
     public string? PendingRecoveryPath => _pendingRecovery?.Path;
-    public Xubc7TextureOutputPolicy TexturePolicy { get; private set; }
+    public Xubc7TextureOutputPolicy? TexturePolicy { get; private set; } = Xubc7TextureOutputPolicy.Full;
 
-    public void BeginResolutionPass(Xubc7TextureOutputPolicy texturePolicy)
+    public void BeginResolutionPass(Xubc7TextureOutputPolicy? texturePolicy)
     {
         TexturePolicy = texturePolicy;
         SourcePath = null;
@@ -215,7 +232,8 @@ internal sealed class PairAssetResolutionWorkItem
     public string FileSwapPath { get; }
     public PairAssetResolutionStatus Status { get; private set; }
     public string ResolvedPath { get; private set; }
-    public bool HasResolvedPath => Status == PairAssetResolutionStatus.Resolved && !string.IsNullOrWhiteSpace(ResolvedPath);
+    public bool HasResolvedPath => Status == PairAssetResolutionStatus.Resolved
+        && !string.IsNullOrWhiteSpace(ResolvedPath);
     public bool IsFileSwap => !string.IsNullOrWhiteSpace(FileSwapPath);
     public bool NeedsResolution => !IsFileSwap && (Status == PairAssetResolutionStatus.Pending || Status == PairAssetResolutionStatus.Missing);
 
@@ -230,6 +248,7 @@ internal sealed class PairAssetResolutionSession
 {
     private readonly Dictionary<string, PairAssetResolutionGroup> _groups = new(StringComparer.OrdinalIgnoreCase);
     private readonly List<PairAssetResolutionWorkItem> _workItems;
+    private (FileTransferConnection Connection, Dictionary<string, DownloadFileTransfer> Transfers)? _downloadMetadata;
     private string? _cacheFolder;
 
     public PairAssetResolutionSession(Guid applicationBase, List<PairAssetResolutionWorkItem> workItems,
@@ -268,6 +287,32 @@ internal sealed class PairAssetResolutionSession
     public bool AllowTextureDownscale { get; init; } = true;
     public bool PreferXubc7 { get; init; }
 
+    public DownloadAssetSource? GetDownloadAssetSource(string hash)
+        => _groups[hash].GetDownloadSource();
+
+    public Dictionary<string, DownloadFileTransfer> GetKnownDownloadTransfers(FileTransferConnection connection)
+    {
+        if (_downloadMetadata is { } known && ReferenceEquals(known.Connection, connection))
+            return known.Transfers;
+
+        var transfers = new Dictionary<string, DownloadFileTransfer>(StringComparer.OrdinalIgnoreCase);
+        _downloadMetadata = (connection, transfers);
+        return transfers;
+    }
+
+    public Dictionary<string, DownloadAssetRequest> CreateDownloadAssets(IReadOnlyList<FileReplacementData> pending,
+        Func<string, bool> allowModel, CancellationToken token)
+    {
+        Dictionary<string, DownloadAssetRequest> assets = new(pending.Count, StringComparer.OrdinalIgnoreCase);
+        foreach (var file in pending)
+        {
+            token.ThrowIfCancellationRequested();
+            var group = _groups[file.Hash];
+            assets.Add(group.Hash, group.CreateDownloadAsset(allowModel, PreferXubc7));
+        }
+        return assets;
+    }
+
     public void SetCacheFolder(string cacheFolder)
     {
         var previous = _cacheFolder;
@@ -279,7 +324,7 @@ internal sealed class PairAssetResolutionSession
         {
             group.CachedSources = null;
             foreach (var item in group.Items)
-                if (item.Status == PairAssetResolutionStatus.Resolved && CachePathUtils.IsCacheManagedPath(item.ResolvedPath, previous))
+                if (item.HasResolvedPath && CachePathUtils.IsCacheManagedPath(item.ResolvedPath, previous))
                     group.SetItemState(item, PairAssetResolutionStatus.Pending, string.Empty);
         }
     }

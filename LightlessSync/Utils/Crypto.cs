@@ -9,9 +9,11 @@ namespace LightlessSync.Utils;
 
 public static class Crypto
 {
-    //This buffersize seems to be the best sweetpoint for Linux and Windows
     private const int _bufferSize = 65536;
+    private const int LargeFileHashBufferSize = 256 * 1024;
     internal const int Blake3HashSize = 32;
+    internal const int Blake3HexLength = Blake3HashSize * 2;
+    private static readonly SearchValues<char> HexDigits = SearchValues.Create("0123456789ABCDEFabcdef");
     private static readonly ConcurrentDictionary<(string, ushort), string> _hashListPlayersSHA256 = new();
     private static readonly ConcurrentDictionary<string, string> _hashListSHA256 = new(StringComparer.Ordinal);
 
@@ -84,6 +86,8 @@ public static class Crypto
     internal static Hasher CreateBlake3Hasher()
         => AscfBlake3.CreateHasher();
 
+    internal static bool HasOnlyHexDigits(ReadOnlySpan<char> text) => !text.ContainsAnyExcept(HexDigits);
+
     /// <summary>
     /// Compute file hash with given algorithm, supports BLAKE3 and Sha1 for file hashing
     /// </summary>
@@ -97,49 +101,26 @@ public static class Crypto
         return ComputeStreamHash(stream, algo);
     }
 
-    internal static FileHashes ComputeFileHashes(string filePath)
+    internal static string ComputeStreamHash(Stream stream, HashAlgo algo, CancellationToken cancellationToken = default, long? lengthHint = null)
     {
-        using var stream = OpenFileForHashing(filePath);
-        return ComputeStreamHashes(stream);
+        var compute = GetStreamHasher(algo);
+        long length = lengthHint ?? (stream is FileStream { CanSeek: true } file ? file.Length : 0);
+        return compute(stream, length, cancellationToken);
     }
 
-    internal static string ComputeStreamHash(Stream stream, HashAlgo algo, CancellationToken cancellationToken = default)
+    internal static Func<Stream, long, CancellationToken, string> GetStreamHasher(HashAlgo algo)
         => algo switch
         {
-            HashAlgo.Blake3 => ComputeStreamHashBlake3(stream, cancellationToken),
-            HashAlgo.Sha1 => ComputeStreamHashSha1(stream, cancellationToken),
+            HashAlgo.Blake3 => ComputeStreamHashBlake3,
+            HashAlgo.Sha1 => ComputeStreamHashSha1,
             _ => throw new ArgumentOutOfRangeException(nameof(algo), algo, null),
         };
 
-    internal static FileHashes ComputeStreamHashes(Stream stream, CancellationToken cancellationToken = default)
+    internal static FileHashes ComputeStreamHashes(Stream stream, long lengthHint, CancellationToken cancellationToken)
     {
-        using var sha1 = IncrementalHash.CreateHash(HashAlgorithmName.SHA1);
-        using var blake3 = CreateBlake3Hasher();
-        var buffer = ArrayPool<byte>.Shared.Rent(_bufferSize);
-
-        try
-        {
-            int bytesRead;
-            while ((bytesRead = stream.Read(buffer, 0, buffer.Length)) > 0)
-            {
-                cancellationToken.ThrowIfCancellationRequested();
-                var data = buffer.AsSpan(0, bytesRead);
-                sha1.AppendData(data);
-                blake3.Update(data);
-            }
-
-            Span<byte> sha1Hash = stackalloc byte[20];
-            if (!sha1.TryGetHashAndReset(sha1Hash, out var written) || written != sha1Hash.Length)
-            {
-                throw new CryptographicException("Could not compute the SHA-1 file hash.");
-            }
-
-            return new FileHashes(Convert.ToHexString(sha1Hash), blake3.Finalize().ToString());
-        }
-        finally
-        {
-            ArrayPool<byte>.Shared.Return(buffer);
-        }
+        using var hasher = new AscfRawContentHasher(AscfRawHashAlgorithms.Sha1 | AscfRawHashAlgorithms.Blake3, preferNativeBlake3: true);
+        AppendStreamHashData(stream, lengthHint, cancellationToken, hasher);
+        return new FileHashes(GetHashHex(hasher, AscfRawHashAlgorithms.Sha1), GetHashHex(hasher, AscfRawHashAlgorithms.Blake3));
     }
 
     /// <summary>
@@ -149,32 +130,39 @@ public static class Crypto
     /// <param name="algo">BLAKE3 or Sha1</param>
     /// <returns>Hashed file hash</returns>
     /// <exception cref="ArgumentOutOfRangeException">Not a valid HashAlgo or Filepath</exception>
-    public static async Task<string> ComputeFileHashAsync(string filePath, HashAlgo algo, CancellationToken cancellationToken = default)
+    public static Task<string> ComputeFileHashAsync(string filePath, HashAlgo algo, CancellationToken cancellationToken = default)
+        => ComputeFileHashAsync(filePath, algo, 0, cancellationToken);
+
+    internal static async Task<string> ComputeFileHashAsync(string filePath, HashAlgo algo, long lengthHint, CancellationToken cancellationToken)
     {
+        if (algo is not (HashAlgo.Blake3 or HashAlgo.Sha1))
+            throw new ArgumentOutOfRangeException(nameof(algo), algo, message: null);
+        var stream = OpenFileForHashing(filePath, asynchronous: true);
+        await using (stream.ConfigureAwait(false))
+            return await ComputeStreamHashAsync(stream, algo, lengthHint, cancellationToken).ConfigureAwait(false);
+    }
+
+    internal static Task<string> ComputeStreamHashAsync(Stream stream, HashAlgo algo, long lengthHint, CancellationToken cancellationToken)
+    {
+        int bufferSize = GetHashBufferSize(lengthHint);
         return algo switch
         {
-            HashAlgo.Blake3 => await ComputeFileHashBlake3Async(filePath, cancellationToken).ConfigureAwait(false),
-            HashAlgo.Sha1 => await ComputeFileHashSha1Async(filePath, cancellationToken).ConfigureAwait(false),
-            _ => throw new ArgumentOutOfRangeException(nameof(algo), algo, message: null)
+            HashAlgo.Blake3 => ComputeStreamHashBlake3Async(stream, bufferSize, cancellationToken),
+            HashAlgo.Sha1 => ComputeStreamHashSha1Async(stream, bufferSize, cancellationToken),
+            _ => throw new ArgumentOutOfRangeException(nameof(algo), algo, null)
         };
     }
 
-    /// <summary>
-    /// Computes an file hash with SHA1
-    /// </summary>
-    /// <param name="filePath">Filepath that has to be computed</param>
-    /// <returns>Hashed file in hex string</returns>
-    private static string ComputeStreamHashSha1(Stream stream, CancellationToken cancellationToken)
+    private static async Task<string> ComputeStreamHashSha1Async(Stream stream, int bufferSize, CancellationToken cancellationToken)
     {
         using var sha1 = IncrementalHash.CreateHash(HashAlgorithmName.SHA1);
-        var buffer = RentHashBuffer(stream);
+        var buffer = ArrayPool<byte>.Shared.Rent(bufferSize);
 
         try
         {
             int bytesRead;
-            while ((bytesRead = stream.Read(buffer, 0, buffer.Length)) > 0)
+            while ((bytesRead = await stream.ReadAsync(buffer.AsMemory(0, buffer.Length), cancellationToken).ConfigureAwait(false)) > 0)
             {
-                cancellationToken.ThrowIfCancellationRequested();
                 sha1.AppendData(buffer, 0, bytesRead);
             }
 
@@ -186,57 +174,20 @@ public static class Crypto
         }
     }
 
-    /// <summary>
-    /// Computes an file hash with SHA1 asynchronously
-    /// </summary>
-    /// <param name="filePath">Filepath that has to be computed</param>
-    /// <param name="cancellationToken">Cancellation token</param>
-    /// <returns>Hashed file in hex string hashed in SHA1</returns>
-    private static async Task<string> ComputeFileHashSha1Async(string filePath, CancellationToken cancellationToken)
+    private static async Task<string> ComputeStreamHashBlake3Async(Stream stream, int bufferSize, CancellationToken cancellationToken)
     {
-        var stream = OpenFileForHashing(filePath, asynchronous: true);
-        await using (stream.ConfigureAwait(false))
-        {
-            using var sha1 = IncrementalHash.CreateHash(HashAlgorithmName.SHA1);
-            var buffer = ArrayPool<byte>.Shared.Rent(_bufferSize);
-
-            try
-            {
-                int bytesRead;
-                while ((bytesRead = await stream.ReadAsync(buffer.AsMemory(0, buffer.Length), cancellationToken).ConfigureAwait(false)) > 0)
-                {
-                    sha1.AppendData(buffer, 0, bytesRead);
-                }
-
-                return FinalizeSha1(sha1);
-            }
-            finally
-            {
-                ArrayPool<byte>.Shared.Return(buffer);
-            }
-        }
-    }
-
-    /// <summary>
-    /// Computes an file hash with Blake3
-    /// </summary>
-    /// <param name="filePath">Filepath that has to be computed</param>
-    /// <returns>Hashed file in hex string hashed in Blake3</returns>
-    private static string ComputeStreamHashBlake3(Stream stream, CancellationToken cancellationToken)
-    {
-        using var hasher = CreateBlake3Hasher();
-        var buffer = RentHashBuffer(stream);
+        using var hasher = new AscfRawContentHasher(AscfRawHashAlgorithms.Blake3, preferNativeBlake3: true);
+        var buffer = ArrayPool<byte>.Shared.Rent(bufferSize);
 
         try
         {
             int bytesRead;
-            while ((bytesRead = stream.Read(buffer, 0, buffer.Length)) > 0)
+            while ((bytesRead = await stream.ReadAsync(buffer.AsMemory(0, buffer.Length), cancellationToken).ConfigureAwait(false)) > 0)
             {
-                cancellationToken.ThrowIfCancellationRequested();
-                hasher.Update(buffer.AsSpan(0, bytesRead));
+                hasher.AppendData(buffer.AsSpan(0, bytesRead));
             }
 
-            return hasher.Finalize().ToString();
+            return GetHashHex(hasher, AscfRawHashAlgorithms.Blake3);
         }
         finally
         {
@@ -244,42 +195,58 @@ public static class Crypto
         }
     }
 
-    private static byte[] RentHashBuffer(Stream stream)
+    /// <summary>
+    /// Computes a stream hash with SHA-1
+    /// </summary>
+    private static string ComputeStreamHashSha1(Stream stream, long lengthHint, CancellationToken cancellationToken)
     {
-        const int largeFileBufferSize = 256 * 1024;
-        return ArrayPool<byte>.Shared.Rent(stream is FileStream { CanSeek: true, Length: >= largeFileBufferSize }
-            ? largeFileBufferSize : _bufferSize);
+        using var sha1 = IncrementalHash.CreateHash(HashAlgorithmName.SHA1);
+        AppendStreamHashData(stream, lengthHint, cancellationToken, hasher: null, sha1);
+        return FinalizeSha1(sha1);
     }
 
     /// <summary>
-    /// Computes an file hash with Blake3 asynchronously
+    /// Computes a stream hash with BLAKE3
     /// </summary>
-    /// <param name="filePath">Filepath that has to be computed</param>
-    /// <returns>Hashed file in hex string hashed in Blake3</returns>
-    private static async Task<string> ComputeFileHashBlake3Async(string filePath, CancellationToken cancellationToken)
+    private static string ComputeStreamHashBlake3(Stream stream, long lengthHint, CancellationToken cancellationToken)
     {
-        var stream = OpenFileForHashing(filePath, asynchronous: true);
-        await using (stream.ConfigureAwait(false))
+        using var hasher = new AscfRawContentHasher(AscfRawHashAlgorithms.Blake3, preferNativeBlake3: true);
+        AppendStreamHashData(stream, lengthHint, cancellationToken, hasher);
+        return GetHashHex(hasher, AscfRawHashAlgorithms.Blake3);
+    }
+
+    private static void AppendStreamHashData(Stream stream, long lengthHint, CancellationToken cancellationToken,
+        AscfRawContentHasher? hasher, IncrementalHash? sha1 = null)
+    {
+        var buffer = ArrayPool<byte>.Shared.Rent(GetHashBufferSize(lengthHint));
+        try
         {
-            using var hasher = CreateBlake3Hasher();
-            var buffer = ArrayPool<byte>.Shared.Rent(_bufferSize);
-
-            try
+            int bytesRead;
+            while ((bytesRead = stream.Read(buffer, 0, buffer.Length)) > 0)
             {
-                int bytesRead;
-                while ((bytesRead = await stream.ReadAsync(buffer.AsMemory(0, buffer.Length), cancellationToken).ConfigureAwait(false)) > 0)
-                {
-                    hasher.Update(buffer.AsSpan(0, bytesRead));
-                }
-
-                return hasher.Finalize().ToString();
-            }
-            finally
-            {
-                ArrayPool<byte>.Shared.Return(buffer);
+                cancellationToken.ThrowIfCancellationRequested();
+                if (sha1 is null)
+                    hasher!.AppendData(buffer.AsSpan(0, bytesRead));
+                else
+                    sha1.AppendData(buffer, 0, bytesRead);
             }
         }
+        finally
+        {
+            ArrayPool<byte>.Shared.Return(buffer);
+        }
     }
+
+    internal static string GetHashHex(AscfRawContentHasher hasher, AscfRawHashAlgorithms algorithm)
+    {
+        bool blake3 = algorithm == AscfRawHashAlgorithms.Blake3;
+        Span<byte> digest = stackalloc byte[blake3 ? Blake3HashSize : 20];
+        hasher.GetCurrentHash(algorithm, digest);
+        return blake3 ? Convert.ToHexStringLower(digest) : Convert.ToHexString(digest);
+    }
+
+    private static int GetHashBufferSize(long length)
+        => length >= LargeFileHashBufferSize ? LargeFileHashBufferSize : _bufferSize;
 
     internal static FileStream OpenFileForHashing(string filePath, bool asynchronous = false)
         => new(
@@ -290,7 +257,7 @@ public static class Crypto
             _bufferSize,
             FileOptions.SequentialScan | (asynchronous ? FileOptions.Asynchronous : FileOptions.None));
 
-    private static string FinalizeSha1(IncrementalHash sha1)
+    internal static string FinalizeSha1(IncrementalHash sha1)
     {
         Span<byte> hash = stackalloc byte[20];
         if (!sha1.TryGetHashAndReset(hash, out var written) || written != hash.Length)
@@ -326,15 +293,7 @@ public static class Crypto
     }
 
     private static string ComputeBlake3Hex(string input)
-    {
-        var bytes = Encoding.UTF8.GetBytes(input);
-
-        using var hasher = CreateBlake3Hasher();
-        hasher.Update(bytes);
-        Span<byte> hash = stackalloc byte[Blake3HashSize];
-        hasher.Finalize(hash);
-        return Convert.ToHexString(hash);
-    }
+        => ComputeBlake3(Encoding.UTF8.GetBytes(input));
 
     public static string GetHash256(this (string, ushort) playerToHash)
     {

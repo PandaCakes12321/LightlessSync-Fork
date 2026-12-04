@@ -22,11 +22,9 @@ internal sealed class TemporarySyncSourceReconciler(
 
     private TemporarySyncObservation _observation = TemporarySyncObservation.Disabled;
     private TemporarySyncSourceCapabilitiesDto? _capability;
-    private IReadOnlyList<string>? _candidateClaims;
-    private IReadOnlyList<string> _sentClaims = [];
-    private NearbySyncLocation? _candidateLocation;
-    private NearbySyncLocation? _sentLocation;
-    private DateTimeOffset _candidateSince;
+    private ClaimContents? _candidate;
+    private ClaimContents _sent = ClaimContents.Empty;
+    private DateTimeOffset _candidateReadyAt;
     private DateTimeOffset? _nearbyChangeDueAt;
     private DateTimeOffset _lastSentAt;
     private DateTimeOffset _nextNearbyUpdateAt;
@@ -38,6 +36,14 @@ internal sealed class TemporarySyncSourceReconciler(
 
     public TemporarySyncSource Source { get; } = source;
 
+    private readonly record struct ClaimContents(IReadOnlyList<string> Peers, NearbySyncLocation? Location)
+    {
+        public static ClaimContents Empty { get; } = new([], null);
+        public bool HasPeers => Peers.Count != 0;
+        public bool Matches(ClaimContents other)
+            => Location == other.Location && TemporarySyncObservation.HaveSamePeers(Peers, other.Peers);
+    }
+
     public void SetObservation(TemporarySyncObservation observation)
     {
         _observation = observation;
@@ -47,11 +53,9 @@ internal sealed class TemporarySyncSourceReconciler(
     public void ResetForSession(TemporarySyncSourceCapabilitiesDto? capability)
     {
         _capability = capability;
-        _candidateClaims = null;
-        _sentClaims = [];
-        _candidateLocation = null;
-        _sentLocation = null;
-        _candidateSince = default;
+        _candidate = null;
+        _sent = ClaimContents.Empty;
+        _candidateReadyAt = default;
         _nearbyChangeDueAt = null;
         _lastSentAt = default;
         _nextNearbyUpdateAt = default;
@@ -64,12 +68,7 @@ internal sealed class TemporarySyncSourceReconciler(
     }
 
     /// <summary>
-    /// Gets a claim that's due to be sent to the server (for any reason),
-    /// OR returns a time at which the coordinator should come back and
-    /// ask again.
-    ///
-    /// Both can also be null, if there's no pending claim nor any reason
-    /// to check back in later.
+    /// Gets a due claim or its next wakeup time. Both are null when there is no work pending.
     /// </summary>
     public DateTimeOffset? GetDueClaimOrNextWakeup(
         DateTimeOffset now,
@@ -78,62 +77,57 @@ internal sealed class TemporarySyncSourceReconciler(
         dueClaim = null;
         if (_capability is null
             || _observation.Status == TemporarySyncObservationStatus.Unavailable
-            || _candidateClaims is null)
+            || _candidate is not { } candidate)
             return null;
 
         if (_retryAt is { } retryAt && retryAt > now)
             return retryAt;
 
-        bool clearPreviousLocation = _sentLocation is not null && _candidateLocation != _sentLocation;
-        bool sendsPeers = !clearPreviousLocation && _candidateClaims.Count > 0;
+        bool clearPreviousLocation = _sent.Location is not null && candidate.Location != _sent.Location;
+        var outgoing = clearPreviousLocation ? ClaimContents.Empty : candidate;
+        bool sendsPeers = outgoing.HasPeers;
         var rateLimitUntil = sendsPeers ? _updateRateLimitUntil : _clearRateLimitUntil;
         if (rateLimitUntil > now)
             return rateLimitUntil;
-
-        if (clearPreviousLocation)
-        {
-            dueClaim = new TemporarySyncClaimDto(Source, ++_revision, []);
-            return null;
-        }
 
         bool nearby = Source == TemporarySyncSource.Nearby;
         if (nearby && sendsPeers && _nextNearbyUpdateAt > now)
             return _nextNearbyUpdateAt;
 
-        var refreshAt = _lastSentAt + RefreshInterval(_capability);
-        var sendAt = refreshAt;
-        if (!_currentKnown || _candidateLocation != _sentLocation
-            || !TemporarySyncObservation.HaveSamePeers(_candidateClaims, _sentClaims))
+        // clear the old location before applying debounce or pacing to its replacement.
+        if (!clearPreviousLocation)
         {
-            sendAt = _candidateSince + ObservationStabilityDelay;
-            if (_nearbyChangeDueAt is { } changeDueAt && changeDueAt < sendAt)
-                sendAt = changeDueAt;
-            if (nearby && _sentClaims.Count > 0 && refreshAt < sendAt)
-                sendAt = refreshAt;
-        }
-        else if (!sendsPeers)
-        {
-            return null;
-        }
+            bool changed = !_currentKnown || !candidate.Matches(_sent);
+            if (!changed && !sendsPeers)
+                return null;
 
-        if (sendAt > now)
-            return sendAt;
+            var refreshAt = _lastSentAt + TimeSpan.FromSeconds(_capability.ClaimTtlSeconds / 2d);
+            var sendAt = changed ? _candidateReadyAt : refreshAt;
+            if (changed && nearby)
+            {
+                if (_nearbyChangeDueAt is { } changeDueAt && changeDueAt < sendAt)
+                    sendAt = changeDueAt;
+                if (_sent.HasPeers && refreshAt < sendAt)
+                    sendAt = refreshAt;
+            }
+            if (sendAt > now)
+                return sendAt;
+        }
 
         if (nearby && sendsPeers)
             _nextNearbyUpdateAt = now + MinNearbyUpdateInterval;
-        dueClaim = new TemporarySyncClaimDto(Source, ++_revision, new List<string>(_candidateClaims)) { Location = _candidateLocation };
+        dueClaim = new TemporarySyncClaimDto(Source, ++_revision, [.. outgoing.Peers]) { Location = outgoing.Location };
         return null;
     }
 
     public void RecordSuccess(TemporarySyncClaimDto claim, DateTimeOffset now)
     {
-        _sentClaims = claim.ObservedHashedCids;
-        _sentLocation = claim.Location;
+        _sent = new ClaimContents(claim.ObservedHashedCids, claim.Location);
         _lastSentAt = now;
         _nearbyChangeDueAt = null;
         _retryAt = null;
         _clearRateLimitUntil = null;
-        if (claim.ObservedHashedCids.Count != 0)
+        if (_sent.HasPeers)
             _updateRateLimitUntil = null;
         _currentKnown = true;
     }
@@ -151,25 +145,9 @@ internal sealed class TemporarySyncSourceReconciler(
             _clearRateLimitUntil = retryAt;
     }
 
-    public void MarkUnsupportedForSession()
-    {
-        _capability = null;
-        _candidateClaims = null;
-        _retryAt = null;
-        _updateRateLimitUntil = null;
-        _clearRateLimitUntil = null;
-        _currentKnown = true;
-    }
-
     private void UpdateCandidate()
     {
-        if (_capability is null)
-        {
-            _candidateClaims = null;
-            return;
-        }
-
-        if (_observation.Status == TemporarySyncObservationStatus.Unavailable)
+        if (_capability is null || _observation.Status == TemporarySyncObservationStatus.Unavailable)
             return;
 
         IReadOnlyList<string> desired = _observation.ObservedHashedCids;
@@ -189,29 +167,23 @@ internal sealed class TemporarySyncSourceReconciler(
             stableImmediately = true;
         }
 
-        var location = desired.Count == 0 ? null : _observation.Location;
-        if (_candidateClaims is not null && location == _candidateLocation
-            && TemporarySyncObservation.HaveSamePeers(desired, _candidateClaims))
+        var candidate = desired.Count == 0 ? ClaimContents.Empty : new ClaimContents(desired, _observation.Location);
+        if (_candidate is { } current && current.Matches(candidate))
         {
             if (stableImmediately)
-                _candidateSince = DateTimeOffset.MinValue;
+                _candidateReadyAt = DateTimeOffset.MinValue;
             return;
         }
 
-        _candidateClaims = desired;
-        _candidateLocation = location;
-        _candidateSince = stableImmediately
-            ? DateTimeOffset.MinValue
-            : timeProvider.GetUtcNow();
+        _candidate = candidate;
+        var observedAt = stableImmediately ? DateTimeOffset.MinValue : timeProvider.GetUtcNow();
+        _candidateReadyAt = observedAt + ObservationStabilityDelay;
         if (Source == TemporarySyncSource.Nearby)
         {
-            _nearbyChangeDueAt = location == _sentLocation && TemporarySyncObservation.HaveSamePeers(desired, _sentClaims)
+            _nearbyChangeDueAt = candidate.Matches(_sent)
                 ? null
-                : _nearbyChangeDueAt ?? _candidateSince + MaxNearbyObservationDelay;
+                : _nearbyChangeDueAt ?? observedAt + MaxNearbyObservationDelay;
         }
         _retryAt = null;
     }
-
-    private static TimeSpan RefreshInterval(TemporarySyncSourceCapabilitiesDto capability)
-        => TimeSpan.FromSeconds(capability.ClaimTtlSeconds / 2d);
 }

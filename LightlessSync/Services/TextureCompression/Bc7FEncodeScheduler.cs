@@ -7,7 +7,6 @@ namespace LightlessSync.Services.TextureCompression
     internal sealed partial class Bc7FEncodeScheduler(AdjustableConcurrencyLimiter limiter)
     {
         private const ulong MinimumAdaptivePixels = 8 * 1024 * 1024;
-        private const int BgraLayout = 1;
         private const long CpuTimeUncertainty = TimeSpan.TicksPerMillisecond * 16;
         private const long EarlyHelperBudget = TimeSpan.TicksPerMillisecond * 195;
         private const long HelperBudget = TimeSpan.TicksPerMillisecond * 80;
@@ -16,13 +15,13 @@ namespace LightlessSync.Services.TextureCompression
         private int _helperInUse;
 
         internal readonly record struct Mip(
-            uint Width, uint Height, nint Source, uint SourcePitch, int Layout,
+            uint Width, uint Height, nint Source, uint SourcePitch, TextureDirectColorLayout Layout,
             nint Destination, uint DestinationPitch, uint DestinationBytes);
 
         internal bool Encode(Bc7FNativeBindings bindings, in Mip mip, bool firstMip, CancellationToken token)
         {
             if (firstMip && (ulong)mip.Width * mip.Height >= MinimumAdaptivePixels && _processorCount > 1 && limiter.CurrentLimit > 1
-                && bindings.EncodeAssisted is not null && mip.Layout == BgraLayout && mip.SourcePitch == (ulong)mip.Width * 4
+                && bindings.EncodeAssisted is not null && mip.Layout == TextureDirectColorLayout.Bgra32 && mip.SourcePitch == (ulong)mip.Width * 4
                 && mip.DestinationPitch == ((mip.Width + 3UL) / 4) * 16
                 && mip.DestinationBytes == mip.DestinationPitch * ((mip.Height + 3UL) / 4)
                 && OperatingSystem.IsWindows())

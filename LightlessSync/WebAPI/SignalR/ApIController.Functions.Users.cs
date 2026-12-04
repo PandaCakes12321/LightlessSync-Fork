@@ -247,31 +247,31 @@ public partial class ApiController
         => session.InvokeAsync<IReadOnlyList<TemporarySyncPairDto>>(
             nameof(TemporarySyncClearClaims), [source], cancellationToken);
 
-    internal async Task<TemporarySyncClaimUpdateResultDto> TemporarySyncClearOrConfirmEmptyClaims(
+    internal Task<TemporarySyncClaimUpdateResultDto> SubmitTemporarySyncClaimAsync(
         ApiConnectionSession session,
-        TemporarySyncClaimDto emptyClaim,
+        TemporarySyncClaimDto claim,
         CancellationToken cancellationToken)
+        => claim.ObservedHashedCids.Count == 0
+            ? ClearTemporarySyncClaimAsync(session, claim, cancellationToken)
+            : TemporarySyncUpdateClaimsV2(session, claim, cancellationToken);
+
+    private async Task<TemporarySyncClaimUpdateResultDto> ClearTemporarySyncClaimAsync(
+        ApiConnectionSession session, TemporarySyncClaimDto claim, CancellationToken cancellationToken)
     {
         try
         {
-            IReadOnlyList<TemporarySyncPairDto> pairs = await TemporarySyncClearClaims(
-                session,
-                emptyClaim.Source,
-                cancellationToken).ConfigureAwait(false);
+            var pairs = await TemporarySyncClearClaims(session, claim.Source, cancellationToken).ConfigureAwait(false);
             return new TemporarySyncClaimUpdateResultDto
             {
                 Status = TemporarySyncClaimUpdateStatus.Accepted,
                 Pairs = [.. pairs],
             };
         }
-        catch (HubException) when (emptyClaim.Source == TemporarySyncSource.Party && !session.Lifetime.IsCancellationRequested)
+        catch (HubException) when (claim.Source == TemporarySyncSource.Party && !session.Lifetime.IsCancellationRequested)
         {
             // Older servers can reject a clear when the claim has already expired.
             // An empty replacement returns the repair snapshot for those servers.
-            return await TemporarySyncUpdateClaimsV2(
-                session,
-                emptyClaim,
-                cancellationToken).ConfigureAwait(false);
+            return await TemporarySyncUpdateClaimsV2(session, claim, cancellationToken).ConfigureAwait(false);
         }
     }
 

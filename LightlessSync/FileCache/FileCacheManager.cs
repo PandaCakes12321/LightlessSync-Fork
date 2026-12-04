@@ -136,7 +136,7 @@ public sealed partial class FileCacheManager :
 
     private readonly record struct UploadSource(string Hash, FileCacheEntity Entity, string FilePath);
 
-    private readonly record struct ValidatedLookupCacheEntry(string PrefixedPath, bool HasEntry, long ExpiresAtUtcTicks);
+    private readonly record struct ValidatedLookupCacheEntry(string PrefixedPath, long ExpiresAtUtcTicks);
 
     private enum CacheInventoryBatchCompletion
     {
@@ -934,34 +934,37 @@ public sealed partial class FileCacheManager :
                 if (current % 10 == 0)
                     progress.Report((current, total, fileCache));
 
-                if (!FileGenerationIdentityReader.TryRead(path, out snapshot))
-                    snapshot = FileGenerationSnapshot.ReadMetadata(new FileInfo(path));
-
-                if (!IsSupportedHashLength(expectedHash))
-                {
-                    _logger.LogWarning("Unsupported hash length for {file}; source={sourceHash}, content={contentHash}",
-                        fileCache.ResolvedFilepath, fileCache.Hash, fileCache.ContentHash);
-                    Report(ValidationFailure.Reason.Error);
-                    return;
-                }
-
                 var algo = Crypto.DetectAlgo(expectedHash);
-                string computedHash;
-                if (fileCache.IsWrappedLz4)
-                {
+                bool wrapped = fileCache.IsWrappedLz4;
+                if (wrapped)
                     await decompressionSem.WaitAsync(token).ConfigureAwait(false);
-                    try
+                string computedHash;
+                try
+                {
+                    var stream = wrapped
+                        ? FileCacheHashService.OpenWrappedLz4ForHashing(path, fileCache.ExpectedFileLength)
+                        : Crypto.OpenFileForHashing(path, asynchronous: true);
+                    await using (stream.ConfigureAwait(false))
                     {
-                        computedHash = await FileCacheHashService.ComputeWrappedLz4FileHashAsync(path, algo, token).ConfigureAwait(false);
-                    }
-                    finally
-                    {
-                        decompressionSem.Release();
+                        snapshot = FileGenerationSnapshot.Read(stream.SafeFileHandle);
+                        if (!IsSupportedHashLength(expectedHash))
+                        {
+                            _logger.LogWarning("Unsupported hash length for {file}; source={sourceHash}, content={contentHash}",
+                                path, fileCache.Hash, fileCache.ContentHash);
+                            Report(ValidationFailure.Reason.Error);
+                            return;
+                        }
+
+                        computedHash = wrapped
+                            ? await FileCacheHashService.ComputeWrappedLz4StreamHashAsync(stream, snapshot.Length,
+                                ClientAscfOptions.GetRawHashAlgorithm(algo), token).ConfigureAwait(false)
+                            : await Crypto.ComputeStreamHashAsync(stream, algo, snapshot.Length, token).ConfigureAwait(false);
                     }
                 }
-                else
+                finally
                 {
-                    computedHash = await Crypto.ComputeFileHashAsync(path, algo, token).ConfigureAwait(false);
+                    if (wrapped)
+                        decompressionSem.Release();
                 }
 
                 if (!string.Equals(computedHash, expectedHash, StringComparison.OrdinalIgnoreCase))
@@ -1445,11 +1448,7 @@ public sealed partial class FileCacheManager :
         }
 
         if (!_fileCacheIndex.TryGetByHash(hash, out var entries))
-        {
-            InvalidatePreferredEntryHints(hash);
-            SetValidatedLookupHint(hash, entry: null, cacheOnly);
             return default;
-        }
 
         var result = GetPreferredFileCacheHint(hash, entries, cacheOnly);
         if (result.Entry is null)
@@ -1459,7 +1458,8 @@ public sealed partial class FileCacheManager :
                 SetPreferredFileCacheHint(hash, preferred, cacheOnly);
         }
 
-        SetValidatedLookupHint(hash, result.Entry, cacheOnly);
+        if (result.Entry is { } validated)
+            SetValidatedLookupHint(hash, validated, cacheOnly);
         return result;
     }
 
@@ -1473,27 +1473,17 @@ public sealed partial class FileCacheManager :
             return false;
         }
 
-        if (cached.ExpiresAtUtcTicks <= DateTime.UtcNow.Ticks)
+        if (cached.ExpiresAtUtcTicks > DateTime.UtcNow.Ticks
+            && _fileCacheIndex.TryGetByPath(cached.PrefixedPath, out var cachedEntry)
+            && string.Equals(cachedEntry.Hash, hash, StringComparison.OrdinalIgnoreCase)
+            && IsEligiblePreferredEntry(cachedEntry, cacheOnly))
         {
-            validatedEntries.TryRemove(new KeyValuePair<string, ValidatedLookupCacheEntry>(hash, cached));
-            return false;
-        }
-
-        if (!cached.HasEntry)
-        {
+            entry = cachedEntry;
             return true;
         }
 
-        if (!_fileCacheIndex.TryGetByPath(cached.PrefixedPath, out var cachedEntry)
-            || !string.Equals(cachedEntry.Hash, hash, StringComparison.OrdinalIgnoreCase)
-            || !IsEligiblePreferredEntry(cachedEntry, cacheOnly))
-        {
-            validatedEntries.TryRemove(new KeyValuePair<string, ValidatedLookupCacheEntry>(hash, cached));
-            return false;
-        }
-
-        entry = cachedEntry;
-        return true;
+        validatedEntries.TryRemove(new KeyValuePair<string, ValidatedLookupCacheEntry>(hash, cached));
+        return false;
     }
 
     private (FileCacheEntity? Entry, string? CheckedPath) GetPreferredFileCacheHint(
@@ -1525,7 +1515,7 @@ public sealed partial class FileCacheManager :
 
     private (FileCacheEntity? Entry, string? CheckedPath) FindPreferredFileCache(FileCacheEntries entries, bool cacheOnly)
     {
-        if (cacheOnly)
+        if (cacheOnly || entries.Count == 1)
         {
             return FindFirstValidatedPreferredEntry(entries, cacheOnly, static entry => !IsDerivedCachePath(entry.PrefixedFilePath));
         }
@@ -1546,7 +1536,7 @@ public sealed partial class FileCacheManager :
     {
         foreach (var candidate in entries)
         {
-            if (!predicate(candidate) || !IsEligiblePreferredEntry(candidate, cacheOnly))
+            if (!IsEligiblePreferredEntry(candidate, cacheOnly) || !predicate(candidate))
             {
                 continue;
             }
@@ -1653,22 +1643,9 @@ public sealed partial class FileCacheManager :
     private ConcurrentDictionary<string, ValidatedLookupCacheEntry> GetValidatedLookupHintDictionary(bool cacheOnly)
         => cacheOnly ? _validatedCacheEntriesByHash : _validatedGeneralEntriesByHash;
 
-    private void SetValidatedLookupHint(string hash, FileCacheEntity? entry, bool cacheOnly)
+    private void SetValidatedLookupHint(string hash, FileCacheEntity entry, bool cacheOnly)
     {
-        hash = FileCacheKey.NormalizeHash(hash);
-        if (string.IsNullOrWhiteSpace(hash))
-        {
-            return;
-        }
-
         var validatedEntries = GetValidatedLookupHintDictionary(cacheOnly);
-        var expiresAtUtcTicks = DateTime.UtcNow.Add(ValidatedLookupCacheLifetime).Ticks;
-        if (entry == null)
-        {
-            validatedEntries[hash] = new ValidatedLookupCacheEntry(string.Empty, HasEntry: false, expiresAtUtcTicks);
-            return;
-        }
-
         var normalizedPath = FileCacheKey.NormalizePath(entry.PrefixedFilePath);
         if (string.IsNullOrWhiteSpace(normalizedPath))
         {
@@ -1676,7 +1653,7 @@ public sealed partial class FileCacheManager :
             return;
         }
 
-        validatedEntries[hash] = new ValidatedLookupCacheEntry(normalizedPath, HasEntry: true, expiresAtUtcTicks);
+        validatedEntries[hash] = new(normalizedPath, DateTime.UtcNow.Add(ValidatedLookupCacheLifetime).Ticks);
     }
 
     private static bool IsEligiblePreferredEntry(FileCacheEntity entry, bool cacheOnly)

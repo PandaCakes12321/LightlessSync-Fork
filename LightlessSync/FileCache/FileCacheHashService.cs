@@ -1,18 +1,15 @@
+using ASCF;
 using ASCF.Lz4;
 using LightlessSync.FileFormats.Ascf;
-using LightlessSync.FileFormats.Shared;
 using LightlessSync.Services.Diagnostics;
 using LightlessSync.Services.Diagnostics.Profiling;
 using LightlessSync.Utils;
-using System.Runtime.CompilerServices;
 
 namespace LightlessSync.FileCache;
 
 /// <summary> computes and validates hashes for cached file content </summary>
 public static class FileCacheHashService
 {
-    private static readonly ConditionalWeakTable<FileCacheEntity, VerifiedAlias> VerifiedAliases = new();
-
     internal static int MaximumIdentityCheckConcurrency { get; } = Math.Clamp(Environment.ProcessorCount / 2, 1, 4);
     internal static int MaximumRecoveryWorkers { get; } = Environment.ProcessorCount >= 8 ? 2 : 1;
 
@@ -70,12 +67,6 @@ public static class FileCacheHashService
     public readonly record struct HashValidationResult(bool IsValid, string ComputedHash, Exception? Error);
     internal readonly record struct RawFileHashSnapshot(string Hash, FileGenerationSnapshot File);
 
-    private sealed record VerifiedAlias(string Hash, FileGenerationSnapshot File)
-    {
-        public bool Matches(string path, string expectedHash)
-            => string.Equals(Hash, expectedHash, StringComparison.OrdinalIgnoreCase) && File.IsCurrent(path);
-    }
-
     internal static bool TryComputeStableRawFileHash(
         string filePath,
         Crypto.HashAlgo algorithm,
@@ -93,33 +84,11 @@ public static class FileCacheHashService
         return TryReadRawFileHash(path, Crypto.DetectAlgo(expectedHash), out var snapshot, token) ? snapshot : null;
     }
 
-    internal static async ValueTask<FileGenerationSnapshot?> VerifyDownloadAliasAsync(
-        FileCacheEntity entry, string path, string expectedHash, CancellationToken token)
-    {
-        token.ThrowIfCancellationRequested();
-        VerifiedAliases.TryGetValue(entry, out var known);
-        if (known?.Matches(path, expectedHash) == true)
-            return known.File;
-
-        using var slot = await HashSlot.EnterRecoveryAsync(batch: false, token).ConfigureAwait(false);
-        token.ThrowIfCancellationRequested();
-        if (VerifiedAliases.TryGetValue(entry, out var fresh) && !ReferenceEquals(known, fresh) && fresh.Matches(path, expectedHash))
-            return fresh.File;
-
-        if (!TryReadRawFileHash(path, Crypto.DetectAlgo(expectedHash), out var snapshot, token)
-            || !string.Equals(snapshot.Hash, expectedHash, StringComparison.OrdinalIgnoreCase))
-            return null;
-
-        if (snapshot.File.Identity is not null)
-            VerifiedAliases.AddOrUpdate(entry, new(snapshot.Hash, snapshot.File));
-        return snapshot.File;
-    }
-
     private static bool TryReadRawFileHash(string filePath, Crypto.HashAlgo algorithm, out RawFileHashSnapshot snapshot, CancellationToken cancellationToken)
     {
         if (TryReadStableFile(
                 filePath,
-                stream => Crypto.ComputeStreamHash(stream, algorithm, cancellationToken),
+                Crypto.GetStreamHasher(algorithm),
                 out var hash,
                 out var file,
                 cancellationToken))
@@ -155,7 +124,7 @@ public static class FileCacheHashService
         CancellationToken cancellationToken = default)
     {
         using var slot = HashSlot.Enter(cancellationToken);
-        return TryReadStableFile(filePath, stream => Crypto.ComputeStreamHashes(stream, cancellationToken),
+        return TryReadStableFile(filePath, Crypto.ComputeStreamHashes,
             out hashes, out file, cancellationToken);
     }
 
@@ -191,7 +160,7 @@ public static class FileCacheHashService
 
     internal static bool TryReadStableFile<T>(
         string filePath,
-        Func<Stream, T> compute,
+        Func<Stream, long, CancellationToken, T> compute,
         out T result,
         out FileGenerationSnapshot snapshot,
         CancellationToken cancellationToken)
@@ -206,7 +175,7 @@ public static class FileCacheHashService
             using var stream = Crypto.OpenFileForHashing(filePath);
             var before = FileGenerationSnapshot.Read(stream.SafeFileHandle);
 
-            result = compute(stream);
+            result = compute(stream, before.Length, cancellationToken);
 
             // Check the current path while the original handle is still open.
             if (before.IsCurrent(filePath))
@@ -265,20 +234,26 @@ public static class FileCacheHashService
     /// <summary> compute the raw content hash from a wrapped lz4 file </summary>
     public static async Task<string> ComputeWrappedLz4FileHashAsync(string compressedFilePath, Crypto.HashAlgo algo, CancellationToken token)
     {
-        var info = new FileInfo(compressedFilePath);
-        var header = await WrappedLz4FileFormat
-            .TryReadHeaderAsync(compressedFilePath, info.Length, ClientAscfOptions.Lz4.BufferSize, ClientAscfOptions.Lz4, token)
-            .ConfigureAwait(false)
-            ?? throw new InvalidDataException("Wrapped LZ4 header is invalid.");
         var algorithm = ClientAscfOptions.GetRawHashAlgorithm(algo);
+        var stream = OpenWrappedLz4ForHashing(compressedFilePath);
+        await using (stream.ConfigureAwait(false))
+            return await ComputeWrappedLz4StreamHashAsync(stream, stream.Length, algorithm, token).ConfigureAwait(false);
+    }
+
+    internal static FileStream OpenWrappedLz4ForHashing(string path, long? lengthHint = null)
+    {
+        int bufferSize = ClientAscfOptions.Lz4FileHashing.BufferSize;
+        if (lengthHint is > 0)
+            bufferSize = (int)Math.Min(Math.Max(lengthHint.Value, 4096), bufferSize);
+
+        return new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read, bufferSize, FileOptions.Asynchronous);
+    }
+
+    internal static async ValueTask<string> ComputeWrappedLz4StreamHashAsync(
+        Stream stream, long length, AscfRawHashAlgorithms algorithm, CancellationToken token)
+    {
         var result = await WrappedLz4FileFormat
-            .ComputeRawHashesAsync(
-                compressedFilePath,
-                header,
-                algorithm,
-                ClientAscfOptions.Lz4.BufferSize,
-                ClientAscfOptions.Lz4.CopyBufferSize,
-                token)
+            .ComputeRawHashesAsync(stream, length, algorithm, ClientAscfOptions.Lz4FileHashing, token)
             .ConfigureAwait(false);
 
         return result.Hashes.RequireHash(algorithm);
@@ -294,5 +269,5 @@ public static class FileCacheHashService
 
     /// <summary> compute the hash for raw file content bytes </summary>
     public static string ComputeRawBufferHash(ReadOnlySpan<byte> data, Crypto.HashAlgo algo)
-        => FileContentHash.ComputeBufferHash(data, algo);
+        => Crypto.ComputeHash(data, algo);
 }

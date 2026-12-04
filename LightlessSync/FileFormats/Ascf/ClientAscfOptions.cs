@@ -28,6 +28,12 @@ internal static class ClientAscfOptions
 
     public static Lz4FormatOptions Lz4 { get; } = Lz4FormatOptions.Default;
 
+    public static Lz4FormatOptions Lz4FileHashing { get; } = Lz4 with
+    {
+        CopyBufferSize = 256 * 1024,
+        PreferNativeBlake3 = true,
+    };
+
     public static AscfReaderOptions CreateHashingReader(string expectedHash, long expectedRawSize = 0)
         => Reader with
         {

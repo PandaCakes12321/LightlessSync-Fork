@@ -203,18 +203,22 @@ public sealed class TextureIconService : IDisposable
 
     private static void DrawIcon(IDalamudTextureWrap texture)
     {
-        var verticalOffset = MathF.Max(1.5f * ImGuiHelpers.GlobalScale, 1f);
-        ImGui.SetCursorPosY(ImGui.GetCursorPosY() + verticalOffset);
-        ImGui.Image(texture.Handle, GetTextureSize(texture));
+        var (offset, height) = GetIconVerticalLayout();
+        float width = texture.Height > 0 && texture.Width > 0
+            ? MathF.Max(height * texture.Width / texture.Height, 1f) : height;
+        ImGui.SetCursorPosY(ImGui.GetCursorPosY() + offset);
+        ImGui.Image(texture.Handle, new Vector2(width, height));
     }
 
-    private static Vector2 GetTextureSize(IDalamudTextureWrap texture)
+    internal static float GetCategoryRowHeight()
     {
-        var targetHeight = MathF.Max(ImGui.GetTextLineHeight() + (1.5f * ImGuiHelpers.GlobalScale), 1f);
-        if (texture.Height <= 0 || texture.Width <= 0)
-            return new Vector2(targetHeight);
+        var (offset, height) = GetIconVerticalLayout();
+        return offset + height;
+    }
 
-        var width = targetHeight * texture.Width / texture.Height;
-        return new Vector2(MathF.Max(width, 1f), targetHeight);
+    private static (float Offset, float Height) GetIconVerticalLayout()
+    {
+        float padding = 1.5f * ImGuiHelpers.GlobalScale;
+        return (MathF.Max(padding, 1f), MathF.Max(ImGui.GetTextLineHeight() + padding, 1f));
     }
 }

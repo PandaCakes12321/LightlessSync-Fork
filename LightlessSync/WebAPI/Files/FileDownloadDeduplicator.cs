@@ -1,5 +1,6 @@
 using LightlessSync.WebAPI.Files.Models;
 using System.Collections.Concurrent;
+using System.Runtime.InteropServices;
 
 namespace LightlessSync.WebAPI.Files;
 
@@ -55,6 +56,55 @@ public sealed class FileDownloadDeduplicator
             claim = Claim(hash, demand);
         }
         return claim;
+    }
+
+    internal static ValueTask<(DownloadExecutionFailureKind Failure, int Count)> WaitForSharedAsync(
+        List<Task<DownloadExecutionResult>> downloads, CancellationToken token)
+    {
+        (DownloadExecutionFailureKind Failure, int Count) summary = default;
+        var completedPrefix = summary;
+        int firstPending = -1;
+        for (int i = 0; i < downloads.Count; ++i)
+        {
+            var task = downloads[i];
+            if (task.IsCompletedSuccessfully)
+            {
+                CountOutcome(task.Result, ref summary);
+                continue;
+            }
+
+            if (firstPending >= 0)
+                return WaitForGroupAsync(Task.WhenAll<DownloadExecutionResult>(CollectionsMarshal.AsSpan(downloads)[firstPending..]),
+                    completedPrefix, token);
+
+            completedPrefix = summary;
+            firstPending = i;
+        }
+
+        return firstPending < 0 ? ValueTask.FromResult(summary) : WaitForOneAsync(downloads[firstPending], summary, token);
+
+        static async ValueTask<(DownloadExecutionFailureKind Failure, int Count)> WaitForOneAsync(
+            Task<DownloadExecutionResult> pending, (DownloadExecutionFailureKind Failure, int Count) summary, CancellationToken token)
+        {
+            CountOutcome(await pending.WaitAsync(token).ConfigureAwait(false), ref summary);
+            return summary;
+        }
+
+        static async ValueTask<(DownloadExecutionFailureKind Failure, int Count)> WaitForGroupAsync(
+            Task<DownloadExecutionResult[]> pending, (DownloadExecutionFailureKind Failure, int Count) summary, CancellationToken token)
+        {
+            foreach (var result in await pending.WaitAsync(token).ConfigureAwait(false))
+                CountOutcome(result, ref summary);
+            return summary;
+        }
+
+        static void CountOutcome(DownloadExecutionResult result, ref (DownloadExecutionFailureKind Failure, int Count) summary)
+        {
+            if (!result.NoFailureRecorded)
+                ++summary.Count;
+            if (result.FailureKind > summary.Failure)
+                summary.Failure = result.FailureKind;
+        }
     }
 
     public void Complete(string hash, DownloadClaim claim, DownloadExecutionResult result)

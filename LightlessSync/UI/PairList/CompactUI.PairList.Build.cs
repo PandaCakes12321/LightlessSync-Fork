@@ -311,7 +311,7 @@ internal partial class CompactUi
                 SortByMetric(entries, x => _pairUiEntryFactory.GetPerformance(x).State.Vram.GetVramUsage(preferEffective: true).Bytes, sortKey),
 
             VisiblePairSortMode.TriangleCount =>
-                SortByMetric(entries, x => _pairUiEntryFactory.GetPerformance(x).State.Triangles?.Active ?? -1, sortKey),
+                SortByMetric(entries, x => _pairUiEntryFactory.GetPerformance(x).State.ActiveTriangleCount, sortKey),
 
             VisiblePairSortMode.Alphabetical => SortAlphabetically(entries, descending: false, sortKey),
             VisiblePairSortMode.AlphhabeticalDecending => SortAlphabetically(entries, descending: true, sortKey),

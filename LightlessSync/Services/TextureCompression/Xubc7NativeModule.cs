@@ -1,82 +1,101 @@
+using ASCF;
+using LightlessSync.API.Routes;
+using LightlessSync.Utils;
 using System.Runtime.InteropServices;
 
 namespace LightlessSync.Services.TextureCompression;
+
+using Library = TextureNativeLibrary<Xubc7NativeModule.Xubc7NativeBindings>;
 
 internal static class Xubc7NativeModule
 {
     private const int MaxNativeMipLevels = 16;
     private const int MaxTexMipLevels = 13;
     private const uint DefaultBc7TranscodeFlags = 0;
-    private static readonly Lock StateLock = new();
-    private static Xubc7NativeBindings? _bindings;
-    private static string? _failureReason;
-    private static string? _candidatePath;
-    private static nint _libraryHandle;
-    private static bool _initialized;
+    private static readonly Library _library = new("xubc7_ldr.dll", static exports => new Xubc7NativeBindings(exports));
 
-    public static void Initialize(string? pluginBaseDirectory)
-    {
-        lock (StateLock)
-        {
-            if (_initialized)
-            {
-                return;
-            }
-
-            _initialized = true;
-            _candidatePath = ResolveCandidatePath(pluginBaseDirectory);
-            TryLoadBindings(_candidatePath, out _bindings, out _failureReason);
-        }
-    }
-
-    public static bool TryGetBindings(out Xubc7NativeBindings bindings, out string? failureReason)
-    {
-        lock (StateLock)
-        {
-            if (!_initialized)
-            {
-                _initialized = true;
-                _candidatePath = ResolveCandidatePath(null);
-                TryLoadBindings(_candidatePath, out _bindings, out _failureReason);
-            }
-
-            if (_bindings is null)
-            {
-                bindings = null!;
-                failureReason = _failureReason;
-                return false;
-            }
-
-            bindings = _bindings;
-            failureReason = null;
-            return true;
-        }
-    }
-
-    public static void Unload()
-    {
-        lock (StateLock)
-        {
-            _bindings = null;
-            _failureReason = null;
-            _candidatePath = null;
-            _initialized = false;
-
-            if (_libraryHandle == 0)
-            {
-                return;
-            }
-
-            NativeLibrary.Free(_libraryHandle);
-            _libraryHandle = 0;
-        }
-    }
+    public static void Initialize(string? pluginBaseDirectory) => _library.Initialize(pluginBaseDirectory);
+    public static void Unload() => _library.Unload();
+    public static bool IsAvailable(out string? failureReason) => _library.IsAvailable(out failureReason);
 
     public static unsafe bool TryTranscodeKtx2ToBc7(
         ReadOnlySpan<byte> ktx2,
         out Xubc7Bc7Buffer? buffer,
         out string? failureReason)
         => TryTranscodeKtx2ToBc7(ktx2, 0, out buffer, out failureReason);
+
+    internal static bool SupportsPreservedTex
+        => _library.IsAvailable(out _, static bindings => bindings.DecodePreservedTex is not null);
+
+    internal static Xubc7DecoderCapabilities DecoderCapabilities
+        => SupportsPreservedTex ? Xubc7DecoderCapabilities.PreservedTexV1 : Xubc7DecoderCapabilities.None;
+
+    internal static unsafe bool TryWritePreservedTex(ReadOnlySpan<byte> archive, int fullSize, int firstMip, string path,
+        string? expectedSourceHash, out string? hash, out string? failureReason)
+    {
+        hash = null;
+        using var library = _library.TryAcquire(out failureReason);
+        if (library is null)
+            return false;
+        var bindings = library.Bindings;
+        if (bindings.DecodePreservedTex is not { } decode)
+        {
+            failureReason = "Native lossless XUBC7 decoding is unavailable.";
+            return false;
+        }
+
+        int decodeMip = expectedSourceHash is not null ? 0 : firstMip;
+        fixed (byte* bytes = archive)
+        {
+            if (decode((nint)bytes, (nuint)archive.Length, (nuint)fullSize, (uint)decodeMip,
+                (nuint)TextureProcessingMemory.BudgetBytes, out nint output, out nuint size) != 1)
+            {
+                failureReason = bindings.GetLastErrorText();
+                return false;
+            }
+
+            try
+            {
+                var texture = new ReadOnlySpan<byte>((void*)output, checked((int)size));
+                string? fullBlake3 = null;
+                if (expectedSourceHash is not null)
+                {
+                    if (Crypto.DetectAlgo(expectedSourceHash) == Crypto.HashAlgo.Blake3)
+                        fullBlake3 = HashPreservedTex(texture);
+                    string actualHash = fullBlake3 ?? Crypto.ComputeHash(texture, Crypto.HashAlgo.Sha1);
+                    if (!string.Equals(actualHash, expectedSourceHash, StringComparison.OrdinalIgnoreCase))
+                    {
+                        failureReason = "Lossless XUBC7 source digest does not match the requested texture.";
+                        return false;
+                    }
+                }
+
+                using FileStream file = new(path, FileMode.Create, FileAccess.Write, FileShare.Read);
+                if (decodeMip == firstMip)
+                {
+                    file.Write(texture);
+                    hash = fullBlake3 ?? HashPreservedTex(texture);
+                    return true;
+                }
+
+                hash = TexFileHelper.WriteCappedMipChain(file, texture, firstMip);
+                if (hash is null)
+                    failureReason = "Lossless XUBC7 could not write the retained mip chain.";
+                return hash is not null;
+            }
+            finally
+            {
+                bindings.FreeBuffer(output);
+            }
+        }
+
+        static string HashPreservedTex(ReadOnlySpan<byte> texture)
+        {
+            using var hasher = new AscfRawContentHasher(AscfRawHashAlgorithms.Blake3, preferNativeBlake3: true);
+            hasher.AppendData(texture);
+            return Crypto.GetHashHex(hasher, AscfRawHashAlgorithms.Blake3);
+        }
+    }
 
     public static unsafe bool TryTranscodeKtx2ToBc7(
         ReadOnlySpan<byte> ktx2,
@@ -93,18 +112,18 @@ internal static class Xubc7NativeModule
             return false;
         }
 
-        if (!TryGetBindings(out var nativeBindings, out failureReason))
-        {
+        var library = _library.TryAcquire(out failureReason);
+        if (library is null)
             return false;
-        }
 
-        var levels = CreateLevelBuffer();
-        var info = Xubc7Bc7Info.Create();
+        var nativeBindings = library.Bindings;
         nint outputData = 0;
-        UIntPtr outputSize = UIntPtr.Zero;
 
         try
         {
+            var levels = CreateLevelBuffer();
+            var info = Xubc7Bc7Info.Create();
+            UIntPtr outputSize;
             int result;
             fixed (byte* ktx2Data = ktx2)
             {
@@ -139,74 +158,27 @@ internal static class Xubc7NativeModule
                     levels,
                     nativeBindings.FreeBuffer,
                     out buffer,
-                    out failureReason))
+                    out failureReason,
+                    library))
             {
                 return false;
             }
 
             outputData = 0;
+            library = null;
             return true;
         }
         finally
         {
-            if (outputData != 0)
+            try
             {
-                nativeBindings.FreeBuffer(outputData);
+                if (outputData != 0)
+                    nativeBindings.FreeBuffer(outputData);
             }
-        }
-    }
-
-    private static string ResolveCandidatePath(string? pluginBaseDirectory)
-    {
-        var baseDirectory = !string.IsNullOrWhiteSpace(pluginBaseDirectory)
-            ? pluginBaseDirectory
-            : Path.GetDirectoryName(typeof(TextureCompressionService).Assembly.Location);
-
-        if (string.IsNullOrWhiteSpace(baseDirectory))
-        {
-            baseDirectory = AppContext.BaseDirectory;
-        }
-
-        return Path.Combine(baseDirectory!, "xubc7_ldr.dll");
-    }
-
-    private static bool TryLoadBindings(
-        string candidatePath,
-        out Xubc7NativeBindings? bindings,
-        out string? failureReason)
-    {
-        if (!File.Exists(candidatePath))
-        {
-            bindings = null;
-            failureReason = $"Unable to load xubc7_ldr.dll. Checked: {candidatePath}";
-            return false;
-        }
-
-        nint libraryHandle;
-        try
-        {
-            libraryHandle = NativeLibrary.Load(candidatePath);
-        }
-        catch (Exception ex)
-        {
-            bindings = null;
-            failureReason = $"Unable to load xubc7_ldr.dll. Checked: {candidatePath}. Failure: {ex.Message}";
-            return false;
-        }
-
-        try
-        {
-            bindings = new Xubc7NativeBindings(libraryHandle);
-            _libraryHandle = libraryHandle;
-            failureReason = null;
-            return true;
-        }
-        catch (Exception ex)
-        {
-            NativeLibrary.Free(libraryHandle);
-            bindings = null;
-            failureReason = $"Unable to bind xubc7_ldr.dll exports. Checked: {candidatePath}. Failure: {ex.Message}";
-            return false;
+            finally
+            {
+                library?.Dispose();
+            }
         }
     }
 
@@ -229,7 +201,8 @@ internal static class Xubc7NativeModule
         Xubc7Bc7Level[] levels,
         LightlessXubc7FreeBufferDelegate freeBuffer,
         out Xubc7Bc7Buffer? buffer,
-        out string? failureReason)
+        out string? failureReason,
+        Library.Lease? library = null)
     {
         buffer = null;
         failureReason = null;
@@ -271,7 +244,8 @@ internal static class Xubc7NativeModule
             checked((ushort)info.Height),
             levels,
             checked((int)info.LevelCount),
-            freeBuffer);
+            freeBuffer,
+            library);
         return true;
     }
 
@@ -355,6 +329,10 @@ internal static class Xubc7NativeModule
     internal delegate int LightlessXubc7DecodeBc7PrefixDelegate(nint decoder, nuint availableBytes);
 
     [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+    internal delegate int DecodePreservedTexDelegate(nint prefix, nuint available, nuint fullSize,
+        uint firstMip, nuint maxOutput, out nint output, out nuint outputSize);
+
+    [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
     internal delegate void LightlessXubc7FreeBufferDelegate(nint buffer);
 
     [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
@@ -408,20 +386,17 @@ internal static class Xubc7NativeModule
 
     internal sealed class Xubc7NativeBindings
     {
-        internal Xubc7NativeBindings(nint library)
+        internal Xubc7NativeBindings(NativeTextureExports exports)
         {
-            TranscodeKtx2ToBc7 = Export<LightlessXubc7TranscodeKtx2ToBc7Delegate>("LightlessXubc7_TranscodeKtx2MipRangeToBc7");
-            FreeBuffer = Export<LightlessXubc7FreeBufferDelegate>("LightlessXubc7_FreeBuffer");
-            GetLastError = Export<LightlessXubc7GetLastErrorDelegate>("LightlessXubc7_GetLastError");
-            CreateDecoder = Export<LightlessXubc7CreateBc7DecoderDelegate>("LightlessXubc7_CreateBc7Decoder");
-            DecodePrefix = Export<LightlessXubc7DecodeBc7PrefixDelegate>("LightlessXubc7_DecodeBc7Prefix");
-            if (NativeLibrary.TryGetExport(library, "LightlessXubc7_DecodeBc7PrefixAssisted", out nint assisted))
-                DecodePrefixAssisted = Marshal.GetDelegateForFunctionPointer<LightlessXubc7DecodeBc7PrefixDelegate>(assisted);
-            FreeDecoder = Export<LightlessXubc7FreeBufferDelegate>("LightlessXubc7_FreeBc7Decoder");
-            _ = Export<LightlessXubc7GetVersionDelegate>("LightlessXubc7_GetVersion")();
-
-            T Export<T>(string name) where T : Delegate
-                => Marshal.GetDelegateForFunctionPointer<T>(NativeLibrary.GetExport(library, name));
+            TranscodeKtx2ToBc7 = exports.Get<LightlessXubc7TranscodeKtx2ToBc7Delegate>("LightlessXubc7_TranscodeKtx2MipRangeToBc7");
+            FreeBuffer = exports.Get<LightlessXubc7FreeBufferDelegate>("LightlessXubc7_FreeBuffer");
+            GetLastError = exports.Get<LightlessXubc7GetLastErrorDelegate>("LightlessXubc7_GetLastError");
+            CreateDecoder = exports.Get<LightlessXubc7CreateBc7DecoderDelegate>("LightlessXubc7_CreateBc7Decoder");
+            DecodePrefix = exports.Get<LightlessXubc7DecodeBc7PrefixDelegate>("LightlessXubc7_DecodeBc7Prefix");
+            DecodePrefixAssisted = exports.GetOptional<LightlessXubc7DecodeBc7PrefixDelegate>("LightlessXubc7_DecodeBc7PrefixAssisted");
+            DecodePreservedTex = exports.GetOptional<DecodePreservedTexDelegate>("LightlessXubc7_DecodePreservedTex2D");
+            FreeDecoder = exports.Get<LightlessXubc7FreeBufferDelegate>("LightlessXubc7_FreeBc7Decoder");
+            _ = exports.Get<LightlessXubc7GetVersionDelegate>("LightlessXubc7_GetVersion")();
         }
 
         internal LightlessXubc7TranscodeKtx2ToBc7Delegate TranscodeKtx2ToBc7 { get; }
@@ -430,6 +405,7 @@ internal static class Xubc7NativeModule
         internal LightlessXubc7CreateBc7DecoderDelegate CreateDecoder { get; }
         internal LightlessXubc7DecodeBc7PrefixDelegate DecodePrefix { get; }
         internal LightlessXubc7DecodeBc7PrefixDelegate? DecodePrefixAssisted { get; }
+        internal DecodePreservedTexDelegate? DecodePreservedTex { get; }
         internal LightlessXubc7FreeBufferDelegate FreeDecoder { get; }
 
         internal string GetLastErrorText()
@@ -443,6 +419,7 @@ internal static class Xubc7NativeModule
 
     internal sealed unsafe class StreamingDecoder : IDisposable
     {
+        private readonly Library.Lease _lease;
         private readonly Xubc7NativeBindings _native;
         private readonly int _inputLength;
         private readonly int _inputCapacity;
@@ -459,14 +436,22 @@ internal static class Xubc7NativeModule
             ArgumentOutOfRangeException.ThrowIfNegativeOrZero(inputLength);
             ArgumentOutOfRangeException.ThrowIfNegative(firstMip);
             ArgumentOutOfRangeException.ThrowIfGreaterThanOrEqual(firstMip, MaxTexMipLevels);
-            if (!TryGetBindings(out _native, out string? reason))
-                throw new InvalidDataException(reason);
             _inputLength = inputLength;
             _inputCapacity = prefixLength ?? inputLength;
             if (_inputCapacity is <= 0 || _inputCapacity > inputLength)
                 throw new ArgumentOutOfRangeException(nameof(prefixLength));
             _firstMip = firstMip;
-            _input = (byte*)NativeMemory.Alloc((nuint)_inputCapacity);
+            _lease = _library.TryAcquire(out string? reason) ?? throw new InvalidDataException(reason);
+            _native = _lease.Bindings;
+            try
+            {
+                _input = (byte*)NativeMemory.Alloc((nuint)_inputCapacity);
+            }
+            catch
+            {
+                _lease.Dispose();
+                throw;
+            }
         }
 
         internal Xubc7Bc7Buffer Output => _complete && !_disposed && _output is not null
@@ -519,10 +504,17 @@ internal static class Xubc7NativeModule
             if (_disposed)
                 return;
             _disposed = true;
-            if (_decoder != 0)
-                _native.FreeDecoder(_decoder);
-            _output?.Dispose();
-            NativeMemory.Free(_input);
+            try
+            {
+                if (_decoder != 0)
+                    _native.FreeDecoder(_decoder);
+                _output?.Dispose();
+            }
+            finally
+            {
+                NativeMemory.Free(_input);
+                _lease.Dispose();
+            }
         }
     }
 
@@ -530,6 +522,7 @@ internal static class Xubc7NativeModule
     {
         private readonly Xubc7Bc7Level[] _levels;
         private readonly LightlessXubc7FreeBufferDelegate _freeBuffer;
+        private readonly Library.Lease? _lease;
         private nint _data;
 
         internal Xubc7Bc7Buffer(
@@ -539,7 +532,8 @@ internal static class Xubc7NativeModule
             ushort height,
             Xubc7Bc7Level[] levels,
             int mipCount,
-            LightlessXubc7FreeBufferDelegate freeBuffer)
+            LightlessXubc7FreeBufferDelegate freeBuffer,
+            Library.Lease? lease = null)
         {
             _data = data;
             Length = length;
@@ -548,6 +542,7 @@ internal static class Xubc7NativeModule
             _levels = levels;
             MipCount = mipCount;
             _freeBuffer = freeBuffer;
+            _lease = lease;
         }
 
         public int Length { get; }
@@ -574,8 +569,17 @@ internal static class Xubc7NativeModule
         public void Dispose()
         {
             var data = Interlocked.Exchange(ref _data, 0);
-            if (data != 0)
+            if (data == 0)
+                return;
+
+            try
+            {
                 _freeBuffer(data);
+            }
+            finally
+            {
+                _lease?.Dispose();
+            }
         }
     }
 }

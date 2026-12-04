@@ -17,31 +17,31 @@ public partial class FileDownloadManager
 
     internal sealed class Xubc7DirectDownload
     {
-        private readonly List<DownloadRouteCandidate>? _rangedCandidates;
-
-        public Xubc7DirectDownload(DownloadFileDerivedDto file, Xubc7TextureOutputPolicy policy)
+        public Xubc7DirectDownload(DownloadFileDerivedDto file, Xubc7TextureOutputPolicy policy, DownloadRoutingContext? routing = null)
         {
-            File = file;
+            Profile = file.Profile ?? string.Empty;
             Policy = policy;
-            Size = file.Size;
-            if (Xubc7DownloadRange.SelectByRoute(file, policy) is not { } ranges)
-                return;
-
-            _rangedCandidates = BuildCandidates(file.DirectUrls, ranges: ranges) ?? [];
-            if (_rangedCandidates.Count == 0)
+            Routing = routing;
+            FullSize = Size = file.Size;
+            HasMipArchiveMetadata = file.Xubc7MipArchives is { Length: > 0 };
+            var ranges = Xubc7DownloadRange.SelectByRoute(file, policy);
+            Candidates = BuildCandidates(file.DirectUrls, ranges: ranges) ?? [];
+            if (ranges is null || Candidates.Count == 0)
                 return;
 
             long size = long.MaxValue;
-            foreach (var candidate in _rangedCandidates)
-                size = Math.Min(size, candidate.Xubc7Range?.Cutoff.EncodedBytes ?? file.Size);
+            foreach (var candidate in Candidates)
+                size = Math.Min(size, candidate.Xubc7Range?.Prefix.EncodedBytes ?? FullSize);
             Size = size;
         }
 
-        public DownloadFileDerivedDto File { get; }
+        public string Profile { get; }
         public Xubc7TextureOutputPolicy Policy { get; }
+        public DownloadRoutingContext? Routing { get; }
+        public bool HasMipArchiveMetadata { get; }
+        public long FullSize { get; }
         public long Size { get; }
-
-        public List<DownloadRouteCandidate> GetCandidates() => _rangedCandidates ?? BuildCandidates(File.DirectUrls) ?? [];
+        public List<DownloadRouteCandidate> Candidates { get; }
     }
 
     private Task ProcessXubc7WithFallbackAsync(
@@ -87,8 +87,7 @@ public partial class FileDownloadManager
         using var timing = OperationTimingProfile.MeasureCurrent("download.direct.derived");
         var statusKey = GetDirectDownloadStatusKey(directDownload);
         var progress = CreateDownloadProgress(session, statusKey);
-        var derivedFile = derived.File;
-        var remainingCandidates = derived.GetCandidates();
+        var remainingCandidates = derived.Candidates;
         if (remainingCandidates.Count == 0)
         {
             progress.BeginAttempt(0, directDownload.Total);
@@ -110,16 +109,16 @@ public partial class FileDownloadManager
             }
             await using var downloadSlot = await AcquireSlotAsync(session, ct).ConfigureAwait(false);
             downloadSlot.Routing = _shardHealthTracker.Reserve(remainingCandidates,
-                new(derivedFile.Size, DownloadRouteKind.Derived, directDownload.DerivedRouting ?? directDownload.Routing,
+                new(derived.FullSize, DownloadRouteKind.Derived, derived.Routing ?? directDownload.Routing,
                     session.Connection.Session.Server.PreferredDownloadRegionId));
             var candidate = downloadSlot.Routing.Candidate;
             remainingCandidates.Remove(candidate);
             ct.ThrowIfCancellationRequested();
             var range = candidate.Xubc7Range;
-            progress.BeginAttempt(0, range?.Cutoff.EncodedBytes ?? derivedFile.Size);
+            progress.BeginAttempt(0, range?.Prefix.EncodedBytes ?? derived.FullSize);
 
             var requestUri = candidate.RequestUri;
-            bool transferComplete = false;
+            DownloadTransferResult? received = null;
             try
             {
                 (string Path, DownloadedTexture? Texture, long Transferred) result;
@@ -127,7 +126,9 @@ public partial class FileDownloadManager
                 {
                     result = await ReceiveAsync(range).ConfigureAwait(false);
                 }
-                catch (Exception ex) when (range is not null && !ct.IsCancellationRequested
+                catch (Exception ex) when (range is not null
+                    && (received is not { IsXubc7Prefix: false } full || full.BytesTransferred < range.Prefix.EncodedSize)
+                    && !ct.IsCancellationRequested
                     && !StorageFailureClassifier.IsDiskFull(ex)
                     && (ex is InvalidDataException or EndOfStreamException || ex is HttpRequestException request
                         && request.StatusCode is null or HttpStatusCode.PartialContent or HttpStatusCode.NotFound
@@ -136,13 +137,23 @@ public partial class FileDownloadManager
                     downloadSlot.Release();
                     if (Logger.IsEnabled(LogLevel.Debug))
                         Logger.LogDebug("Retrying full XUBC7 archive for {hash} on {host} after a prefix failed (prefixBytes={prefixBytes}, archiveBytes={archiveBytes}, error={error})",
-                            directDownload.Hash, requestUri.Authority, range.Cutoff.EncodedBytes, range.Archive.EncodedSize, ex.GetType().Name);
-                    progress.BeginAttempt(0, range.Archive.EncodedSize);
+                            directDownload.Hash, requestUri.Authority, range.Prefix.EncodedBytes, range.Prefix.EncodedSize, ex.GetType().Name);
+                    progress.BeginAttempt(0, range.Prefix.EncodedSize);
                     result = await ReceiveAsync(null).ConfigureAwait(false);
                 }
 
+                if (range is null && !derived.Policy.IsFull && Logger.IsEnabled(LogLevel.Trace))
+                {
+                    string reason = !derived.HasMipArchiveMetadata ? "plan has no mip archive metadata"
+                        : remainingCandidates.Any(static other => other.Xubc7Range is not null) ? "selected route has no cutoff"
+                        : "plan has no usable cutoff for the remaining routes";
+                    Logger.LogTrace("XUBC7 full archive without a range for {hash} from {host}. {reason}. "
+                        + "Received {receivedBytes} bytes with a {maxDimension} texture limit",
+                        directDownload.Hash, requestUri.Host, reason, result.Transferred, derived.Policy.MaxDimension);
+                }
+
                 if (result.Texture is { } texture)
-                    _sourceHistory.RememberTexture(session.Connection.Session.ServiceUri, directDownload, derivedFile, texture);
+                    _sourceHistory.RememberTexture(session.Connection.Session.ServiceUri, directDownload, derived.Profile, derived.FullSize, texture);
                 textureOptimization.ScheduleDerivedTexture(directDownload.Hash, result.Path, ct, "derived direct");
                 _sessionStats.RecordDirectSuccess(result.Transferred);
                 CompleteDirectFileProgress(session, statusKey);
@@ -160,7 +171,7 @@ public partial class FileDownloadManager
                     throw;
 
                 lastFailure = ex;
-                if (!transferComplete && session.Connection.GetDownloadFallback(requestUri, ex, ct) is { } gateway)
+                if (received is null && session.Connection.GetDownloadFallback(requestUri, ex, ct) is { } gateway)
                     (gatewayUrls ??= []).Add(gateway.ToString());
                 RecordDirectRouteFailure(directDownload.Hash, candidate, ex, ct);
             }
@@ -169,30 +180,27 @@ public partial class FileDownloadManager
             {
                 string? derivedPath = null;
                 DownloadedTexture? writtenFile = null;
-                transferComplete = false;
+                received = null;
                 try
                 {
                     SetStatus(session, statusKey, DownloadStatus.WaitingForSlot);
                     var transfer = await DownloadFileThrottled(requestUri, tempFilename, progress, downloadSlot,
                         ct, session.Connection,
-                        ascfConsumer: (encoded, scheduler, length, token) => PersistAsync(encoded, token, scheduler, length),
+                        ascfConsumer: (encoded, scheduler, token) =>
+                            PersistAsync(new(encoded, scheduler, scheduler.ExpectedEncodedLength), token),
                         xubc7Range: prefixRange is { } selected ? selected with
                         {
-                            ConsumeBufferedAsync = (encoded, token) => PersistAsync(encoded, token, prefix: selected.Prefix),
+                            ConsumeBufferedAsync = PersistAsync,
                         } : null).ConfigureAwait(false);
-                    transferComplete = true;
-                    var archiveBytes = Math.Max(transfer.BytesTransferred, prefixRange?.Archive.EncodedSize ?? 0);
+                    received = transfer;
+                    var archiveBytes = Math.Max(transfer.BytesTransferred, prefixRange?.Prefix.EncodedSize ?? 0);
                     tryHandoff(Math.Max(archiveBytes, MinimumXubc7HandoffBytes));
 
                     using (OperationTimingProfile.MeasureCurrent("download.xubc7.consumer_completion_wait"))
                         await transfer.ConsumerCompletion.ConfigureAwait(false);
 
                     if (transfer.IsXubc7Prefix && !transfer.IsBuffered)
-                    {
-                        await using var spool = new FileStream(tempFilename, FileMode.Open, FileAccess.Read,
-                            FileShare.Read, bufferSize: 1, FileOptions.Asynchronous | FileOptions.SequentialScan);
-                        await PersistAsync(spool, ct, prefix: prefixRange!.Prefix).ConfigureAwait(false);
-                    }
+                        await PersistAsync(new(tempFilename, prefixRange!.Prefix), ct).ConfigureAwait(false);
                     if (string.IsNullOrWhiteSpace(derivedPath))
                         throw new InvalidDataException($"{directDownload.Hash}: XUBC7 derived texture could not be persisted.");
                     return (derivedPath, writtenFile, transfer.BytesTransferred);
@@ -201,14 +209,13 @@ public partial class FileDownloadManager
                 {
                     TryDeleteDownloadArtifacts(tempFilename);
                 }
-                async Task PersistAsync(Stream encoded, CancellationToken token, IAscfStreamDecodeScheduler? scheduler = null,
-                    long? encodedLength = null, Xubc7TexturePrefix? prefix = null)
+                async Task PersistAsync(Xubc7TextureInput input, CancellationToken token)
                 {
                     using var processingTiming = OperationTimingProfile.MeasureCurrent("download.xubc7.process");
                     BeginProcessing(session, statusKey);
                     (derivedPath, writtenFile) = await _textureDerivedCacheService.PersistDownloadAsync(
-                        directDownload.Hash, encoded, derivedFile.Profile, derived.Policy, token, scheduler, encodedLength,
-                        prefix, session.Assets[directDownload.Hash].PreferXubc7).ConfigureAwait(false);
+                        directDownload.Hash, input, derived.Profile, derived.Policy, token,
+                        session.Assets[directDownload.Hash].PreferXubc7).ConfigureAwait(false);
                 }
             }
         }

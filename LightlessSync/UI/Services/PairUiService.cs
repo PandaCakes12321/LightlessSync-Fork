@@ -71,7 +71,7 @@ public sealed class PairUiService : DisposableMediatorSubscriberBase, IHighPrior
                 return _totals;
 
             _totals = PairPerformanceTotals.FromStates(GetSnapshot().PairsByUid.Values
-                .Select(static pair => pair.GetDisplayRuntimeState(includePerformanceMetrics: true, includeSoundActivity: false)));
+                .Select(static pair => pair.GetDisplayRuntimeState(PairDisplayDetails.Performance)));
             _builtTotalsVersion = version;
             return _totals;
         }

@@ -55,11 +55,10 @@ public sealed class PairUiEntryFactory
         if (_performance.TryGetValue(uid, out PairUiPerformance? cached))
             return cached;
 
-        PairDisplayRuntimeState runtime = entry.DisplayEntry.Pair.GetDisplayRuntimeState(
-            includePerformanceMetrics: true, includeSoundActivity: false);
+        PairDisplayRuntimeState runtime = entry.DisplayEntry.Pair.GetDisplayRuntimeState(PairDisplayDetails.RowPerformance);
         PlayerPerformanceConfig config = _playerPerformanceConfigService.Current;
         PairUiThresholdWarning? warning = config.ShowPerformanceIndicator
-            ? CreateThresholdWarning(uid, entry.AliasOrUid, entry.SelfPermissions.IsSticky(), runtime, config) : null;
+            ? CreateThresholdWarning(entry, runtime, config) : null;
         PairUiPerformance performance = new(runtime, warning);
         _performance[uid] = performance;
         return performance;
@@ -89,39 +88,16 @@ public sealed class PairUiEntryFactory
 
     internal IReadOnlyList<PairUiEntry> BuildCachedEntries(
         PairCollectionView snapshot, PairUiEntryBuildOptions options, PairUiEntryCache cache)
-    {
-        IReadOnlyDictionary<string, string>? notes = options.IncludePairContext
-            ? _serverConfigurationManager.GetCurrentUidNotes() : null;
-        cache.BeginRefresh(snapshot.PairsByUid.Count, options, notes);
-        if (cache.NeedsFullRefresh(snapshot.PairsByUid))
-        {
-            List<PairUiEntry> rebuilt = BuildEntriesCore(snapshot, options, include: null);
-            cache.CompleteRefresh(rebuilt);
-            return rebuilt;
-        }
-
-        List<PairUiEntry> entries = new(snapshot.PairsByUid.Count);
-        int index = 0;
-        foreach (var pair in snapshot.PairsByUid.Values)
-        {
-            var groups = options.IncludePairContext && snapshot.PairsWithGroups.TryGetValue(pair, out var value)
-                ? value : Array.Empty<GroupFullInfoDto>();
-            if (!cache.TryGet(index, pair, groups, out PairUiEntry entry))
-            {
-                entry = BuildUiEntry(pair, groups, notes, options);
-            }
-            entries.Add(entry);
-            index++;
-        }
-        cache.CompleteRefresh(entries);
-        return entries;
-    }
+        => BuildEntriesCore(snapshot, options, include: null, cache: cache);
 
     private List<PairUiEntry> BuildEntriesCore(
-        PairCollectionView snapshot, PairUiEntryBuildOptions options, Func<Pair, bool>? include)
+        PairCollectionView snapshot, PairUiEntryBuildOptions options, Func<Pair, bool>? include, PairUiEntryCache? cache = null)
     {
         IReadOnlyDictionary<string, string>? notes = options.IncludePairContext
             ? _serverConfigurationManager.GetCurrentUidNotes() : null;
+        cache?.BeginRefresh(snapshot.PairsByUid.Count, options, notes);
+        var reusable = cache is not null && !cache.NeedsFullRefresh(snapshot.PairsByUid) ? cache : null;
+
         var entries = include is null ? new List<PairUiEntry>(snapshot.PairsByUid.Count) : [];
         foreach (var pair in snapshot.PairsByUid.Values)
         {
@@ -129,8 +105,11 @@ public sealed class PairUiEntryFactory
                 continue;
             var groups = options.IncludePairContext && snapshot.PairsWithGroups.TryGetValue(pair, out var value)
                 ? value : Array.Empty<GroupFullInfoDto>();
-            entries.Add(BuildUiEntry(pair, groups, notes, options));
+            if (reusable is null || !reusable.TryGet(entries.Count, pair, groups, out PairUiEntry entry))
+                entry = BuildUiEntry(pair, groups, notes, options);
+            entries.Add(entry);
         }
+        cache?.CompleteRefresh(entries);
         return entries;
     }
 
@@ -144,7 +123,7 @@ public sealed class PairUiEntryFactory
         var userPair = pair.UserPair;
         var userData = pair.UserData;
         var uid = userData.UID;
-        var runtimeState = pair.GetDisplayRuntimeState(includePerformanceMetrics: false, options.IncludeSoundActivity);
+        var runtimeState = pair.GetDisplayRuntimeState(options.IncludeSoundActivity ? PairDisplayDetails.SoundActivity : PairDisplayDetails.None);
         var location = options.IncludePairContext
             ? PairUiLocation.From(_locationShareService.GetSnapshot(uid))
             : null;
@@ -196,22 +175,21 @@ public sealed class PairUiEntryFactory
     }
 
     private PairUiThresholdWarning? CreateThresholdWarning(
-        string uid,
-        string aliasOrUid,
-        bool hasPreferredPermissions,
+        PairUiEntry entry,
         PairDisplayRuntimeState runtimeState,
         PlayerPerformanceConfig config)
     {
+        string uid = entry.Ident.UserId;
         var heightDetails = _playerPerformanceService.TryGetHeightThresholdWarning(uid, out var details)
             ? details
             : null;
 
         return PairUiThresholdWarning.Create(
             uid,
-            aliasOrUid,
-            hasPreferredPermissions,
+            entry.AliasOrUid,
+            entry.SelfPermissions.IsSticky(),
             runtimeState.Vram.VramThresholdBytes,
-            runtimeState.Triangles?.Active ?? -1,
+            runtimeState.ActiveTriangleCount,
             heightDetails,
             config);
     }

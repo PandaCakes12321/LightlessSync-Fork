@@ -13,6 +13,8 @@ internal sealed class DownloadAscfDecodeScheduler(
 {
     public bool AllowsChunkReadAhead => true;
 
+    public long? ExpectedEncodedLength { get; init; }
+
     public ArrayPool<byte> GetScratchPool(int minimumLength)
         => AscfDownloadBufferPool.ForSize(minimumLength);
 

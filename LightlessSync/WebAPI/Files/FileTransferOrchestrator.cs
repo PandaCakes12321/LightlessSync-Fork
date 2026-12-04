@@ -148,9 +148,10 @@ public partial class FileTransferOrchestrator : DisposableMediatorSubscriberBase
     }
 
     /// <summary> selected destination for file service requests </summary>
-    public Uri? FilesServiceUri => Volatile.Read(ref _connection)?.FilesServiceUri;
+    public Uri? FilesServiceUri => CurrentConnection?.FilesServiceUri;
+    internal FileTransferConnection? CurrentConnection => Volatile.Read(ref _connection);
     private FileTransferCapabilitySnapshot CurrentCapabilities
-        => Volatile.Read(ref _connection)?.Capabilities ?? FileTransferCapabilitySnapshot.Empty;
+        => CurrentConnection?.Capabilities ?? FileTransferCapabilitySnapshot.Empty;
     public bool SupportsAscfUpload => CurrentCapabilities.SupportsAscfUpload;
     internal Crypto.HashAlgo PreferredFileHashAlgorithm => _preferredFileHashAlgorithm;
     public bool SupportsAscfDownload => CurrentCapabilities.SupportsAscfDownload;
@@ -178,7 +179,7 @@ public partial class FileTransferOrchestrator : DisposableMediatorSubscriberBase
     public bool IsInitialized => FilesServiceUri != null;
 
     internal FileTransferConnection GetConnection()
-        => Volatile.Read(ref _connection)
+        => CurrentConnection
             ?? throw new InvalidOperationException("File transfer connection is unavailable");
 
     /// <summary>

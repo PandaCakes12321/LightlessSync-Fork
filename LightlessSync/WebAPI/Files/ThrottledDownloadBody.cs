@@ -1,20 +1,31 @@
 namespace LightlessSync.WebAPI.Files;
 
-internal sealed class ThrottledDownloadBody(Stream body, DownloadBandwidthLimiter limiter)
+internal sealed class ThrottledDownloadBody(Stream body, DownloadBandwidthLimiter limiter, CancellationToken transferToken) : IDisposable
 {
     private const int ReadsPerSecond = 20;
 
+    private CancellationToken _transferToken = transferToken;
     private DownloadBandwidthLimiter.Rate? _pacingRate;
+    private CancellationTokenSource? _pacingCancellation;
     private long _checkpoint;
     private long _bytesSinceCheckpoint;
 
     public bool WasBandwidthLimited { get; private set; }
+
+    public void UpdateTransferToken(CancellationToken token)
+    {
+        _pacingCancellation?.Dispose();
+        _pacingCancellation = null;
+        _transferToken = token;
+    }
 
     public ValueTask<int> ReadAsync(Memory<byte> destination, CancellationToken token)
     {
         var rate = limiter.Current;
         if (!ReferenceEquals(_pacingRate, rate))
         {
+            _pacingCancellation?.Dispose();
+            _pacingCancellation = null;
             _pacingRate = rate;
             _checkpoint = Environment.TickCount64;
             _bytesSinceCheckpoint = 0;
@@ -49,11 +60,21 @@ internal sealed class ThrottledDownloadBody(Stream body, DownloadBandwidthLimite
         return delay > 0 ? now + delay : 0;
     }
 
-    public Task WaitForPacingAsync(long deadline, CancellationToken token)
+    public async Task WaitForPacingAsync(long deadline)
     {
         long remaining = deadline - Environment.TickCount64;
-        return remaining > 0 && _pacingRate is { } rate
-            ? limiter.WaitAsync((int)Math.Min(remaining, int.MaxValue), rate, token)
-            : Task.CompletedTask;
+        if (remaining <= 0 || _pacingRate is not { } rate || !ReferenceEquals(rate, limiter.Current))
+            return;
+
+        var cancellation = _pacingCancellation ??= limiter.CreatePacingCancellation(rate, _transferToken);
+        if (cancellation is null)
+            return;
+
+        var delay = Task.Delay((int)Math.Min(remaining, int.MaxValue), cancellation.Token);
+        await delay.ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
+        if (delay.IsCanceled)
+            _transferToken.ThrowIfCancellationRequested();
     }
+
+    public void Dispose() => _pacingCancellation?.Dispose();
 }
