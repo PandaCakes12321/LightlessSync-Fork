@@ -32,6 +32,9 @@ public readonly record struct BannerContent(
 
 public sealed class Banner
 {
+    private const float FullWidthButtonSize = 44f;
+    private const float FullWidthButtonIconScale = 0.6f;
+    private const float FullWidthTitleIconScale = 0.8f;
     private const float DisconnectedContentMaxWidth = 520f;
     private const float DisconnectedContentMinWidth = 280f;
     private const float DisconnectedActionHeight = 34f;
@@ -79,13 +82,15 @@ public sealed class Banner
         var bodyColor = new Vector4(0f, 0f, 0f, 0.82f);
         var currentCursor = ImGui.GetCursorPos();
         var fullWidth = ImGui.GetWindowSize().X;
-        var buttonSize = _uiSharedService.GetIconButtonSize(FontAwesomeIcon.Link);
+        var buttonSide = FullWidthButtonSize * scale;
         Vector2 titleIconSize;
+        float iconFontSize;
         float titleLineHeight;
 
         using (_uiSharedService.IconFont.Push())
         {
             titleIconSize = ImGui.CalcTextSize(content.TitleIcon.ToIconString());
+            iconFontSize = ImGui.GetFontSize();
         }
 
         using (_uiSharedService.UidFont.Push())
@@ -93,9 +98,18 @@ public sealed class Banner
             titleLineHeight = ImGui.GetTextLineHeight();
         }
 
-        var titleIconSpacing = 8f * scale;
+        var titleIconFontSize = titleLineHeight * FullWidthTitleIconScale;
+        titleIconSize *= titleIconFontSize / MathF.Max(1f, iconFontSize);
+
+        var hasTitleIcon = content.TitleIcon != FontAwesomeIcon.None;
+        if (!hasTitleIcon)
+        {
+            titleIconSize = Vector2.Zero;
+        }
+
+        var titleIconSpacing = hasTitleIcon ? 8f * scale : 0f;
         var reserveButtonWidth = content.Button.HasValue
-            ? buttonSize.X + style.ItemSpacing.X + (8f * scale)
+            ? buttonSide + style.ItemSpacing.X + (8f * scale)
             : 0f;
         var textStartOffset = titleIconSize.X + titleIconSpacing;
         var textWrapWidth = MathF.Max(1f, fullWidth - (bannerPadding.X * 2f) - reserveButtonWidth - textStartOffset);
@@ -138,14 +152,17 @@ public sealed class Banner
                 drawList.AddRectFilled(bannerPos, bannerPos + bannerSize, ImGui.GetColorU32(content.AccentColor), 0f);
 
                 ImGui.SetCursorPos(bannerPadding);
-                var titleScreenY = ImGui.GetCursorScreenPos().Y;
                 var contentStart = ImGui.GetCursorPos();
                 var textStartX = contentStart.X + textStartOffset;
                 var iconPos = ImGui.GetCursorScreenPos() + new Vector2(0f, (titleRowHeight - titleIconSize.Y) * 0.5f);
 
-                using (_uiSharedService.IconFont.Push())
+                if (hasTitleIcon)
                 {
-                    drawList.AddText(iconPos, ImGui.GetColorU32(textColor), content.TitleIcon.ToIconString());
+                    using (_uiSharedService.IconFont.Push())
+                    {
+                        drawList.AddText(ImGui.GetFont(), titleIconFontSize, iconPos, ImGui.GetColorU32(textColor),
+                            content.TitleIcon.ToIconString());
+                    }
                 }
 
                 ImGui.SetCursorPosX(textStartX);
@@ -157,11 +174,6 @@ public sealed class Banner
                     ImGui.PopTextWrapPos();
                 }
 
-                if (content.Button is { } button)
-                {
-                    DrawInlineButton(button, titleScreenY, titleSize.Y);
-                }
-
                 if (!string.IsNullOrEmpty(content.Message))
                 {
                     ImGui.SetCursorPosX(textStartX);
@@ -169,6 +181,15 @@ public sealed class Banner
                     ImGui.PushTextWrapPos(textStartX + textWrapWidth);
                     ImGui.TextUnformatted(content.Message);
                     ImGui.PopTextWrapPos();
+                }
+
+                if (content.Button is { } button)
+                {
+                    var side = MathF.Min(buttonSide, bannerSize.Y - (12f * scale));
+                    var buttonMin = new Vector2(
+                        bannerPos.X + bannerSize.X - bannerPadding.X - side,
+                        bannerPos.Y + ((bannerSize.Y - side) * 0.5f));
+                    DrawInlineButton(button, drawList, buttonMin, side);
                 }
             }
         }
@@ -310,41 +331,51 @@ public sealed class Banner
         ImGui.Dummy(contentSize);
     }
 
-    private void DrawInlineButton(BannerButton button, float screenY, float textHeight)
+    private void DrawInlineButton(BannerButton button, ImDrawListPtr drawList, Vector2 buttonMin, float side)
     {
         var scale = ImGuiHelpers.GlobalScale;
-        var buttonSize = _uiSharedService.GetIconButtonSize(button.Icon);
-        var windowPos = ImGui.GetWindowPos();
-        var screenX = windowPos.X + UiSharedService.GetWindowContentRegionWidth() - buttonSize.X - (13f * scale);
-        var yOffset = (textHeight - buttonSize.Y) * 0.5f;
-        ImGui.SetCursorScreenPos(new Vector2(screenX, screenY + yOffset));
+        var buttonMax = buttonMin + new Vector2(side);
+        var rounding = 8f * scale;
+        ImGui.SetCursorScreenPos(buttonMin);
+        var clicked = ImGui.InvisibleButton(button.Id, new Vector2(side));
+        var hovered = ImGui.IsItemHovered(ImGuiHoveredFlags.AllowWhenBlockedByActiveItem) || ImGui.IsItemActive();
 
-        using (ImRaii.PushColor(ImGuiCol.Text, button.IconColor))
-        using (ImRaii.PushColor(ImGuiCol.Button, ImGui.ColorConvertFloat4ToU32(new Vector4(0f, 0f, 0f, 0f))))
+        drawList.AddRectFilled(buttonMin, buttonMax,
+            ImGui.GetColorU32(new Vector4(0f, 0f, 0f, hovered ? 0.24f : 0.10f)), rounding);
+        drawList.AddRect(buttonMin, buttonMax,
+            ImGui.GetColorU32(new Vector4(0f, 0f, 0f, hovered ? 0.75f : 0.45f)), rounding, ImDrawFlags.None,
+            MathF.Max(1f, 1.5f * scale));
+
+        var iconText = button.Icon.ToIconString();
+        using (_uiSharedService.IconFont.Push())
         {
-            if (_uiSharedService.IconButton(button.Icon, buttonSize.Y))
-            {
-                button.OnClick();
-            }
+            var iconFontSize = side * FullWidthButtonIconScale;
+            var iconSize = ImGui.CalcTextSize(iconText) * (iconFontSize / MathF.Max(1f, ImGui.GetFontSize()));
+            drawList.AddText(ImGui.GetFont(), iconFontSize, buttonMin + ((new Vector2(side) - iconSize) * 0.5f),
+                ImGui.GetColorU32(button.IconColor), iconText);
         }
 
-        if (ImGui.IsItemHovered(ImGuiHoveredFlags.AllowWhenBlockedByActiveItem) || ImGui.IsItemActive())
+        if (hovered)
         {
             Selune.RegisterHighlight(
-                ImGui.GetItemRectMin(),
-                ImGui.GetItemRectMax(),
+                buttonMin,
+                buttonMax,
                 SeluneHighlightMode.Both,
                 borderOnly: true,
                 borderThicknessOverride: button.HighlightThickness * scale,
                 exactSize: true,
                 clipToElement: true,
-                roundingOverride: ImGui.GetStyle().FrameRounding);
+                roundingOverride: rounding);
         }
 
         if (!string.IsNullOrEmpty(button.TooltipText))
         {
-            var hovered = ImGui.IsItemHovered();
-            _uiSharedService.AttachLightlessTextTooltip($"{button.Id}_tooltip", hovered, button.TooltipText, delaySeconds: 0.05f);
+            _uiSharedService.AttachLightlessTextTooltip($"{button.Id}_tooltip", ImGui.IsItemHovered(), button.TooltipText, delaySeconds: 0.05f);
+        }
+
+        if (clicked)
+        {
+            button.OnClick();
         }
     }
 

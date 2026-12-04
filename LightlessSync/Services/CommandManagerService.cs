@@ -50,7 +50,8 @@ public sealed class CommandManagerService : IDisposable
                 "\t /light settings - Opens the Lightless Settings window" + Environment.NewLine +
                 "\t /light finder - Opens Lightfinder in the main window" + Environment.NewLine +
                 "\t /light chat - Opens the Lightless Chat window" + Environment.NewLine +
-                "\t /light diag - Opens the Lightless Diagnostics settings window"
+                "\t /light diag - Opens the Lightless Diagnostics settings window" + Environment.NewLine +
+                "\t /light resetui - Resets the position and size of all Lightless windows and opens the main (or setup) window"
         });
     }
     
@@ -62,10 +63,17 @@ public sealed class CommandManagerService : IDisposable
 
     private void OnCommand(string command, string args)
     {
+        var splitArgs = args.ToLowerInvariant().Trim().Split(" ", StringSplitOptions.RemoveEmptyEntries);
+
+        if (splitArgs.Length > 0 && string.Equals(splitArgs[0], "resetui", StringComparison.OrdinalIgnoreCase))
+        {
+            _mediator.Publish(new ResetUiLayoutMessage());
+            _uiService.OpenSetupIfRequired();
+            return;
+        }
+
         if (_uiService.OpenSetupIfRequired())
             return;
-
-        var splitArgs = args.ToLowerInvariant().Trim().Split(" ", StringSplitOptions.RemoveEmptyEntries);
 
         if (splitArgs.Length == 0)
         {

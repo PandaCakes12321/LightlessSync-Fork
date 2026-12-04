@@ -89,6 +89,7 @@ public class LightlessConfig : ILightlessConfiguration
     public CommunityBoardNsfwFilter CommunityBoardNsfwFilter { get; set; } = CommunityBoardNsfwFilter.All;
     public bool ShowRecentSoundActivityInPairList { get; set; } = true;
     public GlobalModFilter GlobalModFilter { get; set; } = GlobalModFilter.None;
+    public bool GlobalVanillaMode { get; set; } = false;
     public bool ShowOnlineNotifications { get; set; } = false;
     public bool ShowOnlineNotificationsOnlyForIndividualPairs { get; set; } = true;
     public bool ShowOnlineNotificationsOnlyForNamedPairs { get; set; } = false;

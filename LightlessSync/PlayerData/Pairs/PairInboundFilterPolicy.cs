@@ -37,6 +37,13 @@ internal sealed class PairInboundFilterPolicy(
     public CharacterSyncPatch Project(CharacterSyncPatch patch, UserPermissions pairPermissions, uint ownerEntityId)
     {
         var filters = configService.Current.GlobalModFilter;
+
+        if (configService.Current.GlobalVanillaMode)
+        {
+            return patch.Transform(IsSoundSyncEnabled(pairPermissions, filters), static (keepPulsar, key, value) =>
+                value.IsEmpty || (keepPulsar && key.Type == PairChangeType.Pulsar) ? value : value.Empty);
+        }
+
         if (!IsSoundSyncEnabled(pairPermissions, filters))
             filters |= GlobalModFilter.Sound;
         if (pairPermissions.IsDisableVFX())

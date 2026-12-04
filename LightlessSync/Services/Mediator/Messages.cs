@@ -198,6 +198,7 @@ public record DownloadFinishedMessage(
     string? OwnerKey = null) : MessageBase;
 public record DownloadClearedMessage : MessageBase;
 public record UiToggleMessage(Type UiType) : MessageBase;
+public record ResetUiLayoutMessage : MessageBase;
 public record OpenCompactChatPanelMessage : MessageBase;
 public record OpenCompactLightfinderPanelMessage : MessageBase;
 public record PlayerUploadingMessage(string UploadKey, GameObjectHandler? Handler, bool IsUploading, string? OwnerKey = null) : MessageBase;

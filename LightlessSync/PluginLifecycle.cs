@@ -29,6 +29,12 @@ internal sealed class PluginLifecycle(PluginHostDependencies dependencies, IGame
     public async Task LoadAsync(CancellationToken cancellationToken)
     {
         cancellationToken.ThrowIfCancellationRequested();
+
+        // Ignore Dalamud's cancellation deadline. Unfortunately they only give us 60s to load, and it seems to be
+        // shared with every other plugin loading at the same time. In some logs I've looked into, we don't even
+        // begin executing our own code until ~50s+ into the 60s deadline.
+        // Startup still stops early if the game itself is closing.
+        CancellationToken startupToken = gameLifecycle.GameShuttingDownToken;
         var timings = new PhaseTimings(TimeProvider.System);
         Task configLoad = Task.CompletedTask;
 
@@ -37,11 +43,11 @@ internal sealed class PluginLifecycle(PluginHostDependencies dependencies, IGame
             InitializeNativeModules();
             timings.CompletePhase("native initialization");
             var traceDirectory = EnsureTraceDirectory();
-            await CleanupOldTraceFilesAsync(traceDirectory, cancellationToken).ConfigureAwait(false);
+            await CleanupOldTraceFilesAsync(traceDirectory, startupToken).ConfigureAwait(false);
             timings.CompletePhase("trace cleanup");
 
             _mainConfig = new LightlessConfigService(dependencies.PluginInterface.ConfigDirectory.FullName);
-            configLoad = Task.Run(_mainConfig.ReadCurrent, cancellationToken);
+            configLoad = Task.Run(_mainConfig.ReadCurrent, startupToken);
             _host = PluginHostFactory.Build(traceDirectory, dependencies, _terminalShutdown, _mainConfig);
             MainStyle.Init(_mainConfig, _host.Services.GetRequiredService<UiThemeConfigService>());
             timings.CompletePhase("host build");
@@ -54,7 +60,7 @@ internal sealed class PluginLifecycle(PluginHostDependencies dependencies, IGame
             timings.CompletePhase("config wait");
 
             _hostStartRequested = true;
-            await _host.StartAsync(cancellationToken).ConfigureAwait(false);
+            await _host.StartAsync(startupToken).ConfigureAwait(false);
             _hostStarted = true;
             timings.CompletePhase("host start");
 
