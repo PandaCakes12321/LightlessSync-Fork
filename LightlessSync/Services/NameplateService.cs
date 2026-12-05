@@ -36,7 +36,7 @@ public sealed unsafe class NameplateService : DisposableMediatorSubscriberBase
     private bool _disposing;
     private bool _hasStyledNames;
     private int _pairVersion = -1;
-    private int _redrawRequested;
+    private int _pairRefreshRequested;
     private uint? _textColor;
     private uint? _outlineColor;
     private byte[] _colorOpen = [];
@@ -54,8 +54,7 @@ public sealed unsafe class NameplateService : DisposableMediatorSubscriberBase
         _actors        = actors;
 
         _framework.Update += OnFrameworkUpdate;
-        Mediator.Subscribe<VisibilityChange>(this, _ => RequestRedraw());
-        RequestRedraw();
+        Mediator.Subscribe<VisibilityChange>(this, _ => Interlocked.Exchange(ref _pairRefreshRequested, 1));
     }
 
     private bool TryGetLifetime(in NamePlateNumberArray.NamePlateObjectIntArrayData data,
@@ -119,8 +118,6 @@ public sealed unsafe class NameplateService : DisposableMediatorSubscriberBase
     internal static Vector4 ToColor(uint packed)
         => new((packed & 0xFF) / 255f, ((packed >> 8) & 0xFF) / 255f, ((packed >> 16) & 0xFF) / 255f, 1f);
 
-    public void RequestRedraw() => Interlocked.Exchange(ref _redrawRequested, 1);
-
     private void OnFrameworkUpdate(IFramework framework)
     {
         var config = _configService.Current;
@@ -131,8 +128,9 @@ public sealed unsafe class NameplateService : DisposableMediatorSubscriberBase
             config.overrideFriendColor, config.overridePartyColor);
         var changed = settings != _settings;
         _settings = settings;
-        var redraw = Interlocked.Exchange(ref _redrawRequested, 0) != 0;
-        if (redraw || _pairVersion != _pairs.PairStateVersion)
+        var pairRefresh = Interlocked.Exchange(ref _pairRefreshRequested, 0) != 0;
+
+        if (pairRefresh || _pairVersion != _pairs.PairStateVersion)
             changed |= RefreshVisibleHashes();
         if (!_settings.Enabled && !_hasStyledNames)
             return;
@@ -144,15 +142,19 @@ public sealed unsafe class NameplateService : DisposableMediatorSubscriberBase
             _renderHook.Enable();
             changed = true;
         }
-        if (changed || redraw)
-            RequestNativeUpdate();
+
+        if (changed)
+            RequestUpdate();
     }
 
-    private static void RequestNativeUpdate()
+    /// <summary>
+    /// Lets the next nameplate pass run without flagging every plate.
+    /// </summary>
+    private static void RequestUpdate()
     {
         var stage = AtkStage.Instance();
         if (TryGetArrays(stage == null ? null : stage->AtkArrayDataHolder, out var numbers, out _))
-            NameplateArrayUtility.RequestRedraw(numbers);
+            NameplateArrayUtility.RequestUpdate(numbers);
     }
 
     internal static bool TryGetArrays(AtkArrayDataHolder* holder, out NumberArrayData* numbers, out StringArrayData* names)
@@ -237,7 +239,7 @@ public sealed unsafe class NameplateService : DisposableMediatorSubscriberBase
             {
                 if (entry != null)
                 {
-                    data.UpdateFlags |= 1;
+                    data.UpdateFlags |= 2;
                     _entries[slot] = null;
                 }
                 continue;
@@ -248,7 +250,7 @@ public sealed unsafe class NameplateService : DisposableMediatorSubscriberBase
                 _entries[slot] = entry;
             }
             if (entry.Update(lifetime!, names->StringArray[i].AsSpan(), _textColor, _outlineColor, _colorOpen, _colorClose))
-                data.UpdateFlags |= 1;
+                data.UpdateFlags |= 2;
             fixed (byte* styled = entry.Bytes)
                 scope.Replace(i, styled);
             _hasStyledNames = true;

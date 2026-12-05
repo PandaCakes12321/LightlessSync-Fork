@@ -19,4 +19,14 @@ internal static unsafe class NameplateArrayUtility
         data->ForceNamePlateRebake = true;
         numbers->UpdateState = 2;
     }
+
+    /// <summary> Requests a normal nameplate pass without flagging any plate.</summary>
+    internal static void RequestUpdate(NumberArrayData* numbers)
+    {
+        if (numbers == null || numbers->IntArray == null || numbers->Size < sizeof(NamePlateNumberArray) / sizeof(int))
+            return;
+
+        if (numbers->UpdateState == 0)
+            numbers->UpdateState = 2;
+    }
 }
