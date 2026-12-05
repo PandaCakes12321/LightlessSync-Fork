@@ -63,7 +63,6 @@ public sealed class SettingsContext
     public required LightFinderSyncshellService LightFinderSyncshellService { get; init; }
     public required HttpClient HttpClient { get; init; }
     public required GatewayRouteService GatewayRoutes { get; init; }
-    public required NameplateService NameplateService { get; init; }
     public required ActorObjectService ActorObjectService { get; init; }
     public required OptimizationSettingsPanel OptimizationSettingsPanel { get; init; }
     internal ConcurrentDictionary<string, DownloadUiTrackedEntry> CurrentDownloads { get; init; } = null!;

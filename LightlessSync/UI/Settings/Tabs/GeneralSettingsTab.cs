@@ -705,7 +705,6 @@ public sealed partial class GeneralSettingsTab
                     {
                         _ctx.ConfigService.Current.LightfinderLabelRenderer = option;
                         _ctx.ConfigService.Save();
-                        _ctx.NameplateService.RequestRedraw();
                     }
 
                     if (selected)
@@ -754,7 +753,6 @@ public sealed partial class GeneralSettingsTab
         {
             _ctx.ConfigService.Current.LightfinderAutoAlign = currentAutoAlign;
             _ctx.ConfigService.Save();
-            _ctx.NameplateService.RequestRedraw();
         }
 
         DrawSettingsCardInfoCallout(layout.ContentStartX, layout.ContentWidth, helpText);
@@ -794,7 +792,6 @@ public sealed partial class GeneralSettingsTab
                 {
                     _ctx.ConfigService.Current.LabelAlignment = option;
                     _ctx.ConfigService.Save();
-                    _ctx.NameplateService.RequestRedraw();
                 }
 
                 if (selected)
@@ -817,14 +814,12 @@ public sealed partial class GeneralSettingsTab
             {
                 _ctx.ConfigService.Current.LightfinderLabelOffsetX = (short)offsetX;
                 _ctx.ConfigService.Save();
-                _ctx.NameplateService.RequestRedraw();
             }
 
             if (ImGui.IsItemClicked(ImGuiMouseButton.Right))
             {
                 _ctx.ConfigService.Current.LightfinderLabelOffsetX = 0;
                 _ctx.ConfigService.Save();
-                _ctx.NameplateService.RequestRedraw();
             }
 
             if (ImGui.IsItemHovered())
@@ -835,14 +830,12 @@ public sealed partial class GeneralSettingsTab
             {
                 _ctx.ConfigService.Current.LightfinderLabelOffsetY = (short)offsetY;
                 _ctx.ConfigService.Save();
-                _ctx.NameplateService.RequestRedraw();
             }
 
             if (ImGui.IsItemClicked(ImGuiMouseButton.Right))
             {
                 _ctx.ConfigService.Current.LightfinderLabelOffsetY = 0;
                 _ctx.ConfigService.Save();
-                _ctx.NameplateService.RequestRedraw();
             }
 
             if (ImGui.IsItemHovered())
@@ -856,14 +849,12 @@ public sealed partial class GeneralSettingsTab
         {
             _ctx.ConfigService.Current.LightfinderLabelScale = labelScale;
             _ctx.ConfigService.Save();
-            _ctx.NameplateService.RequestRedraw();
         }
 
         if (ImGui.IsItemClicked(ImGuiMouseButton.Right))
         {
             _ctx.ConfigService.Current.LightfinderLabelScale = 1.0f;
             _ctx.ConfigService.Save();
-            _ctx.NameplateService.RequestRedraw();
         }
 
         if (ImGui.IsItemHovered())
@@ -880,7 +871,6 @@ public sealed partial class GeneralSettingsTab
         {
             _ctx.ConfigService.Current.LightfinderLabelShowOwn = showOwn;
             _ctx.ConfigService.Save();
-            _ctx.NameplateService.RequestRedraw();
         }
 
         _ctx.UiShared.DrawHelpText("Toggles your own Lightfinder label.");
@@ -890,7 +880,6 @@ public sealed partial class GeneralSettingsTab
         {
             _ctx.ConfigService.Current.LightfinderLabelShowPaired = showPaired;
             _ctx.ConfigService.Save();
-            _ctx.NameplateService.RequestRedraw();
         }
 
         _ctx.UiShared.DrawHelpText("Toggles paired player(s) Lightfinder label.");
@@ -900,7 +889,6 @@ public sealed partial class GeneralSettingsTab
         {
             _ctx.ConfigService.Current.LightfinderLabelShowHidden = showHidden;
             _ctx.ConfigService.Save();
-            _ctx.NameplateService.RequestRedraw();
         }
         _ctx.UiShared.DrawHelpText("Toggles Lightfinder label when no nameplate(s) is visible.");
     }
@@ -2077,7 +2065,6 @@ public sealed partial class GeneralSettingsTab
         {
             _ctx.ConfigService.Current.IsNameplateColorsEnabled = nameColorsEnabled;
             _ctx.ConfigService.Save();
-            _ctx.NameplateService.RequestRedraw();
         }
 
         DrawSettingsCardInfoCallout(
@@ -2103,7 +2090,6 @@ public sealed partial class GeneralSettingsTab
                 _ctx.ConfigService.Current.OverrideNameplateOutlineColor = outlineOverride;
                 _ctx.ConfigService.Current.NameplateColors = nameColors;
                 _ctx.ConfigService.Save();
-                _ctx.NameplateService.RequestRedraw();
             }
 
             ImGui.Dummy(new Vector2(0f, 8f * layout.Scale));
@@ -2116,7 +2102,6 @@ public sealed partial class GeneralSettingsTab
                 {
                     _ctx.ConfigService.Current.overrideFriendColor = value;
                     _ctx.ConfigService.Save();
-                    _ctx.NameplateService.RequestRedraw();
                 });
 
             ImGui.Dummy(new Vector2(0f, 8f * layout.Scale));
@@ -2129,7 +2114,6 @@ public sealed partial class GeneralSettingsTab
                 {
                     _ctx.ConfigService.Current.overridePartyColor = value;
                     _ctx.ConfigService.Save();
-                    _ctx.NameplateService.RequestRedraw();
                 });
         }
 
