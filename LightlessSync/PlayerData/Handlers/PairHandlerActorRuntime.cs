@@ -12,7 +12,7 @@ internal sealed partial class PairHandler
 {
     internal void RouteDrawObjectLinked(ActorObjectService.ActorDescriptor descriptor)
     {
-        if (!_actorObjectService.DrawHooksActive ||
+        if (_dalamudUtil.IsZoning || !_actorObjectService.DrawHooksActive ||
             descriptor.Address == nint.Zero ||
             string.IsNullOrEmpty(descriptor.HashedContentId) ||
             !IsIdentHash(descriptor.HashedContentId))
@@ -211,6 +211,9 @@ internal sealed partial class PairHandler
     private bool HandleActorTracked(
         ActorObjectService.ActorDescriptor descriptor, bool allowVisibleRebind = false, string? trustedHashedCid = null)
     {
+        if (IsHandlerDisposing() || _dalamudUtil.IsZoning || descriptor.Address == nint.Zero)
+            return false;
+
         var hashedCid = trustedHashedCid ?? string.Empty;
         var trustTrackedDescriptor = !string.IsNullOrEmpty(hashedCid);
         if (!trustTrackedDescriptor && !TryResolveDescriptorHashFromAddressLive(descriptor, out hashedCid))
@@ -218,7 +221,7 @@ internal sealed partial class PairHandler
             return false;
         }
 
-        if (IsHandlerDisposing() || !IsIdentHash(hashedCid) || descriptor.Address == nint.Zero)
+        if (!IsIdentHash(hashedCid))
         {
             return false;
         }

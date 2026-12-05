@@ -19,7 +19,7 @@ internal abstract class CharacterFieldDefinition(
     int debounceMilliseconds = 0,
     bool canApplyBeforeBaseline = false)
 {
-    private static readonly IReadOnlyList<ObjectKind> PlayerOnly = ImmutableArray.Create(ObjectKind.Player);
+    private static readonly ObjectKind[] PlayerOnly = [ObjectKind.Player];
 
     public PairChangeType Type { get; } = type;
     public int DebounceMilliseconds { get; } = debounceMilliseconds;
@@ -29,6 +29,8 @@ internal abstract class CharacterFieldDefinition(
 
     public IReadOnlyList<ObjectKind> ObjectKinds =>
         IsPlayerOnly ? PlayerOnly : PairTrackedObjectKinds.All;
+
+    public ReadOnlySpan<ObjectKind> PlayerRealizationKinds => IsFile ? PairTrackedObjectKinds.All : PlayerOnly;
 
     public abstract void ImportFull(CharacterData source, CharacterSyncBuilder target);
     public abstract void ExportFull(CharacterSyncSnapshot source, CharacterData target);

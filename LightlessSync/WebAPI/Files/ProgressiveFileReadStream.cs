@@ -6,35 +6,41 @@ namespace LightlessSync.WebAPI.Files;
 internal sealed class ProgressiveFileReadStream : Stream
 {
     private readonly string _path;
+    private readonly RecentSpoolBytes? _recent;
     private FileStream? _stream;
-    private readonly Channel<byte> _dataAvailable = Channel.CreateBounded<byte>(
-        new BoundedChannelOptions(1)
-        {
-            SingleReader = true,
-            FullMode = BoundedChannelFullMode.DropWrite,
-        });
+    private IAsyncDisposable? _readContext;
+    private volatile Channel<byte>? _dataAvailable;
     private long _availableLength;
+    private long _waitingForLength;
     private long _position;
     private ExceptionDispatchInfo? _failure;
     private int _completed;
-    private volatile bool _disposed;
+    private int _inputClosed;
+    private bool _disposed;
 
-    public ProgressiveFileReadStream(string path, long availableLength)
+    public ProgressiveFileReadStream(string path, long availableLength, int recentByteCapacity = 0)
     {
         ArgumentOutOfRangeException.ThrowIfNegative(availableLength);
+        ArgumentOutOfRangeException.ThrowIfGreaterThan(recentByteCapacity, RecentSpoolBytes.MaxCapacity);
 
         _path = path;
         _availableLength = availableLength;
+        _recent = recentByteCapacity > 0 ? RecentSpoolBytes.TryCreate(availableLength, recentByteCapacity) : null;
     }
 
     private FileStream OpenStream()
-        => _stream ??= new FileStream(
+    {
+        var stream = _stream ??= new FileStream(
             _path,
             FileMode.Open,
             FileAccess.Read,
             FileShare.ReadWrite | FileShare.Delete,
-            bufferSize: 1,
+            bufferSize: 1024,
             FileOptions.Asynchronous | FileOptions.SequentialScan);
+        if (_recent is not null && stream.Position != _position)
+            stream.Position = _position;
+        return stream;
+    }
 
     public override bool CanRead => true;
     public override bool CanSeek => false;
@@ -46,14 +52,24 @@ internal sealed class ProgressiveFileReadStream : Stream
         set => throw new NotSupportedException();
     }
 
-    public void AdvanceTo(long availableLength)
+    private bool IsDisposed => Volatile.Read(ref _disposed);
+
+    internal bool WouldUnblockReader(long availableLength)
     {
+        long waitingFor = Volatile.Read(ref _waitingForLength);
+        return !IsDisposed && waitingFor > Volatile.Read(ref _availableLength) && waitingFor <= availableLength;
+    }
 
-        if (_disposed || availableLength <= Volatile.Read(ref _availableLength))
+    public void AdvanceTo(long availableLength, ReadOnlySpan<byte> appended = default)
+    {
+        if (IsDisposed || Volatile.Read(ref _completed) != 0 || availableLength <= Volatile.Read(ref _availableLength))
             return;
-
-        Volatile.Write(ref _availableLength, availableLength);
-        SignalReader();
+        _recent?.Remember(availableLength, appended);
+        Interlocked.Exchange(ref _availableLength, availableLength);
+        long waitingFor = Volatile.Read(ref _waitingForLength);
+        if (waitingFor > 0 && availableLength >= waitingFor
+            && Interlocked.CompareExchange(ref _waitingForLength, 0, waitingFor) == waitingFor)
+            SignalReader();
     }
 
     public void Complete(Exception? failure = null)
@@ -65,12 +81,34 @@ internal sealed class ProgressiveFileReadStream : Stream
             SignalReader();
     }
 
+    internal void OwnReadContext(IAsyncDisposable context) => _readContext = context;
+
+    /// <summary> Opens a finished spool and publishes its length before starting the reader. </summary>
+    internal long OpenCompletedFile()
+    {
+        long length = OpenStream().Length;
+        AdvanceTo(length);
+        Complete();
+        return length;
+    }
+
+    internal ProgressiveFileReadStream OpenReplay()
+    {
+        ObjectDisposedException.ThrowIf(IsDisposed, this);
+        if (Volatile.Read(ref _completed) == 0)
+            throw new InvalidOperationException("The progressive spool is still receiving data.");
+        _failure?.Throw();
+        ProgressiveFileReadStream replay = new(_path, Volatile.Read(ref _availableLength));
+        replay.Complete();
+        return replay;
+    }
+
     public async ValueTask WaitForAvailableLengthAsync(long requiredLength, CancellationToken token)
     {
         ArgumentOutOfRangeException.ThrowIfNegative(requiredLength);
         while (true)
         {
-            ObjectDisposedException.ThrowIf(_disposed, this);
+            ObjectDisposedException.ThrowIf(IsDisposed, this);
             token.ThrowIfCancellationRequested();
             _failure?.Throw();
             if (Volatile.Read(ref _availableLength) >= requiredLength)
@@ -82,13 +120,32 @@ internal sealed class ProgressiveFileReadStream : Stream
                 _failure?.Throw();
                 throw new EndOfStreamException("Download ended before the requested bytes arrived.");
             }
-            await _dataAvailable.Reader.ReadAsync(token).ConfigureAwait(false);
+            await WaitForPublicationAsync(requiredLength, token).ConfigureAwait(false);
         }
+    }
+
+    internal async ValueTask<bool> TryFinishAtAsync(long expectedLength, CancellationToken token)
+    {
+        if (_position != expectedLength)
+            return false;
+
+        while (GetReadableCount(1) == 0)
+        {
+            if (TryFinishRead())
+            {
+                await CloseInputAsync().ConfigureAwait(false);
+                return true;
+            }
+
+            await WaitForPublicationAsync(checked(expectedLength + 1), token).ConfigureAwait(false);
+        }
+
+        return false;
     }
 
     public override int Read(byte[] buffer, int offset, int count)
     {
-        ValidateBuffer(buffer, offset, count);
+        ValidateBufferArguments(buffer, offset, count);
         if (count == 0)
             return 0;
 
@@ -97,19 +154,19 @@ internal sealed class ProgressiveFileReadStream : Stream
             var readable = GetReadableCount(count);
             if (readable > 0)
             {
-                var read = OpenStream().Read(buffer, offset, readable);
-                if (read > 0)
-                {
-                    _position += read;
-                    return read;
-                }
-                throw new EndOfStreamException("Download spool ended before its published length.");
+                int read = _recent?.Read(_position, buffer.AsSpan(offset, readable)) ?? 0;
+                if (read == 0)
+                    read = OpenStream().Read(buffer, offset, readable);
+                return AdvanceReadPosition(read);
             }
 
             if (TryFinishRead())
+            {
+                CloseInputAsync().AsTask().GetAwaiter().GetResult();
                 return 0;
+            }
 
-            _dataAvailable.Reader.ReadAsync().AsTask().GetAwaiter().GetResult();
+            WaitForPublicationAsync(_position + 1, CancellationToken.None).AsTask().GetAwaiter().GetResult();
         }
     }
 
@@ -123,31 +180,40 @@ internal sealed class ProgressiveFileReadStream : Stream
             var readable = GetReadableCount(buffer.Length);
             if (readable > 0)
             {
-                var read = await OpenStream().ReadAsync(buffer[..readable], cancellationToken).ConfigureAwait(false);
-                if (read > 0)
-                {
-                    _position += read;
-                    return read;
-                }
-                throw new EndOfStreamException("Download spool ended before its published length.");
+                cancellationToken.ThrowIfCancellationRequested();
+                int read = _recent?.Read(_position, buffer.Span[..readable]) ?? 0;
+                if (read == 0)
+                    read = await OpenStream().ReadAsync(buffer[..readable], cancellationToken).ConfigureAwait(false);
+                return AdvanceReadPosition(read);
             }
 
             if (TryFinishRead())
+            {
+                await CloseInputAsync().ConfigureAwait(false);
                 return 0;
+            }
 
-            await _dataAvailable.Reader.ReadAsync(cancellationToken).ConfigureAwait(false);
+            await WaitForPublicationAsync(_position + 1, cancellationToken).ConfigureAwait(false);
         }
     }
 
     public override Task<int> ReadAsync(byte[] buffer, int offset, int count, CancellationToken cancellationToken)
     {
-        ValidateBuffer(buffer, offset, count);
+        ValidateBufferArguments(buffer, offset, count);
         return ReadAsync(buffer.AsMemory(offset, count), cancellationToken).AsTask();
+    }
+
+    private int AdvanceReadPosition(int read)
+    {
+        if (read <= 0)
+            throw new EndOfStreamException("Download spool ended before its published length.");
+        _position += read;
+        return read;
     }
 
     private int GetReadableCount(int requested)
     {
-        ObjectDisposedException.ThrowIf(_disposed, this);
+        ObjectDisposedException.ThrowIf(IsDisposed, this);
         var remaining = Volatile.Read(ref _availableLength) - _position;
         return remaining <= 0 ? 0 : (int)Math.Min(requested, remaining);
     }
@@ -161,38 +227,60 @@ internal sealed class ProgressiveFileReadStream : Stream
         return _position >= Volatile.Read(ref _availableLength);
     }
 
-    private void SignalReader()
-        => _dataAvailable.Writer.TryWrite(0);
-
-    private static void ValidateBuffer(byte[] buffer, int offset, int count)
+    private ValueTask<byte> WaitForPublicationAsync(long requiredLength, CancellationToken token)
     {
-        ArgumentNullException.ThrowIfNull(buffer);
-        ArgumentOutOfRangeException.ThrowIfNegative(offset);
-        ArgumentOutOfRangeException.ThrowIfNegative(count);
-        if (buffer.Length - offset < count)
-            throw new ArgumentException("The buffer range is invalid.", nameof(buffer));
+        var signal = _dataAvailable ??= Channel.CreateBounded<byte>(
+            new BoundedChannelOptions(1)
+            {
+                SingleReader = true,
+                FullMode = BoundedChannelFullMode.DropWrite,
+            });
+
+        Interlocked.Exchange(ref _waitingForLength, requiredLength);
+        return Volatile.Read(ref _availableLength) < requiredLength && Volatile.Read(ref _completed) == 0 && !IsDisposed
+            ? signal.Reader.ReadAsync(token)
+            : default;
     }
+
+    private void SignalReader()
+        => _dataAvailable?.Writer.TryWrite(0);
 
     protected override void Dispose(bool disposing)
     {
-        if (disposing && !_disposed)
-        {
-            _disposed = true;
-            SignalReader();
-            _stream?.Dispose();
-        }
-
+        if (disposing)
+            DisposeAsync().AsTask().GetAwaiter().GetResult();
         base.Dispose(disposing);
     }
 
     public override ValueTask DisposeAsync()
     {
-        if (_disposed)
+        if (Interlocked.Exchange(ref _disposed, true))
             return ValueTask.CompletedTask;
 
-        _disposed = true;
         SignalReader();
-        return _stream?.DisposeAsync() ?? ValueTask.CompletedTask;
+        return CloseInputAsync();
+    }
+
+    private async ValueTask CloseInputAsync()
+    {
+        if (Interlocked.Exchange(ref _inputClosed, 1) != 0)
+            return;
+
+        var stream = _stream;
+        _stream = null;
+        var context = _readContext;
+        _readContext = null;
+        try
+        {
+            _recent?.Dispose();
+            if (stream is not null)
+                await stream.DisposeAsync().ConfigureAwait(false);
+        }
+        finally
+        {
+            if (context is not null)
+                await context.DisposeAsync().ConfigureAwait(false);
+        }
     }
 
     public override void Flush()

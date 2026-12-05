@@ -62,10 +62,8 @@ public sealed class IpcCallerGlamourer : IpcServiceBase, IGlamourerCharacterIpc
         }
 
         var applied = await _redrawManager
-            .RunWithRedrawSlotAsync(
-                redrawToken => _redrawManager.PenumbraRedrawInternalAsync(logger, handler, applicationId,
-                    chara => ApplyCharaDataByObjectIndexOnFrameworkThread(logger, chara.ObjectIndex, customization, applicationId),
-                    redrawToken), token)
+            .RunLocalRedrawAsync(logger, handler,
+                chara => ApplyCharaDataByObjectIndexOnFrameworkThread(logger, chara.ObjectIndex, customization, applicationId), token)
             .ConfigureAwait(false);
         if (!applied)
             throw new InvalidOperationException("Glamourer could not apply character data to the selected actor.");

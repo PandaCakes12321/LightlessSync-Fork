@@ -79,6 +79,7 @@ public class LightlessConfig : ILightlessConfiguration
     public bool ShowGroupedSyncshellsInAll { get; set; } = true;
     public bool GroupUpSyncshells { get; set; } = true;
     public bool PartySyncEnabled { get; set; } = false;
+    public bool NearbySyncEnabled { get; set; } = false;
     public bool ShowLightfinderPlayersInPairList { get; set; } = true;
     public bool ShowLightfinderSyncshellsInPairList { get; set; } = true;
     public DateTime CommunityBoardLastSeenUtc { get; set; } = DateTime.MinValue;
@@ -88,6 +89,7 @@ public class LightlessConfig : ILightlessConfiguration
     public CommunityBoardNsfwFilter CommunityBoardNsfwFilter { get; set; } = CommunityBoardNsfwFilter.All;
     public bool ShowRecentSoundActivityInPairList { get; set; } = true;
     public GlobalModFilter GlobalModFilter { get; set; } = GlobalModFilter.None;
+    public bool GlobalVanillaMode { get; set; } = false;
     public bool ShowOnlineNotifications { get; set; } = false;
     public bool ShowOnlineNotificationsOnlyForIndividualPairs { get; set; } = true;
     public bool ShowOnlineNotificationsOnlyForNamedPairs { get; set; } = false;
@@ -97,7 +99,7 @@ public class LightlessConfig : ILightlessConfiguration
     public bool ShowTransferWindow { get; set; } = false;
     public bool ShowPlayerLinesTransferWindow { get; set; } = true;
     public bool ShowPlayerSpeedBarsTransferWindow { get; set; } = true;
-    public bool PreferXubc7TextureDownloads { get; set; } = false;
+    public bool PreferXubc7TextureDownloads { get; set; } = true;
     public bool UseNotificationsForDownloads { get; set; } = true;
     public bool ShowUploading { get; set; } = true;
     public bool ShowUploadingBigText { get; set; } = true;

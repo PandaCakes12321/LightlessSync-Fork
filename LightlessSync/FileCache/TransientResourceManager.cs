@@ -61,7 +61,11 @@ public sealed partial class TransientResourceManager : DisposableMediatorSubscri
         Mediator.Subscribe<GameObjectHandlerDestroyedMessage>(this, msg => RemovePlayerRelatedAddress(msg.GameObjectHandler));
         Mediator.Subscribe<CreateCacheForObjectMessage>(this, msg => RefreshPlayerRelatedAddress(msg.ObjectToCreateFor));
         Mediator.Subscribe<ClearCacheForObjectMessage>(this, msg => RefreshPlayerRelatedAddress(msg.ObjectToCreateFor));
-        Mediator.Subscribe<ClassJobChangedMessage>(this, msg => UpdateClassJobCache(msg.GameObjectHandler));
+        Mediator.Subscribe<ClassJobChangedMessage>(this, msg =>
+        {
+            if (msg.GameObjectHandler.IsPlayerRelated && msg.GameObjectHandler.ObjectKind == ObjectKind.Player)
+                RefreshClassJobCache();
+        });
         Mediator.Subscribe<DalamudLogoutMessage>(this, _ => ClearRuntimeTransientState());
 
         foreach (var descriptor in _actorObjectService.OwnedDescriptors)
@@ -640,33 +644,24 @@ public sealed partial class TransientResourceManager : DisposableMediatorSubscri
         }
     }
 
-    private void UpdateClassJobCache(GameObjectHandler handler)
+    private void RefreshClassJobCache()
     {
-        if (!handler.IsPlayerRelated || handler.ObjectKind != ObjectKind.Player)
+        if (Volatile.Read(ref _lastClassJobId) == _dalamudUtil.ClassJobId)
             return;
 
-        var classJobId = _dalamudUtil.ClassJobId;
-        if (_lastClassJobId == classJobId)
-            return;
-
-        _lastClassJobId = classJobId;
         lock (_semiTransientResourcesLock)
         {
-            var semiTransientResources = EnsureSemiTransientResourcesUnsafe();
-            if (semiTransientResources.TryGetValue(ObjectKind.Pet, out var value))
-            {
-                value.Clear();
-            }
+            var classJobId = _dalamudUtil.ClassJobId;
+            if (_lastClassJobId == classJobId || TryGetPlayerConfig() is not { } playerConfig)
+                return;
 
-            var playerConfig = PlayerConfig;
-            semiTransientResources[ObjectKind.Player] = playerConfig.CapturePlayerPaths(classJobId);
-
-            playerConfig.JobSpecificPetCache.TryGetValue(classJobId, out var petSpecificData);
-            semiTransientResources[ObjectKind.Pet] = new HashSet<string>(
-                petSpecificData?.Snapshot ?? [],
-                StringComparer.OrdinalIgnoreCase);
+            if (_semiTransientResources is { } resources)
+                LoadClassJobPaths(resources, playerConfig, classJobId);
+            else
+                InitializeSemiTransientResourcesUnsafe(playerConfig, classJobId);
 
             PublishSemiTransientSnapshotUnsafe();
+            Volatile.Write(ref _lastClassJobId, classJobId);
         }
     }
 
@@ -703,6 +698,7 @@ public sealed partial class TransientResourceManager : DisposableMediatorSubscri
             throw new InvalidOperationException($"The local {objectKind} changed before resource capture began");
         }
 
+        RefreshClassJobCache();
         return ResourceObservationStamp.Capture(owner.Source);
     }
 
@@ -854,8 +850,6 @@ public sealed partial class TransientResourceManager : DisposableMediatorSubscri
             RecordTimeRemaining.Value = TimeSpan.Zero;
             _recording.Clear();
         }
-        _lastClassJobId = uint.MaxValue;
-
         lock (_trackedAddressLock)
         {
             _playerRelatedAddresses.Clear();
@@ -873,6 +867,7 @@ public sealed partial class TransientResourceManager : DisposableMediatorSubscri
                 Interlocked.Increment(ref _minionOrMountGeneration);
                 _semiTransientResources = null;
                 Volatile.Write(ref _semiTransientResourcesSnapshot, new Dictionary<ObjectKind, IReadOnlySet<string>>());
+                Volatile.Write(ref _lastClassJobId, uint.MaxValue);
             }
         }
     }
@@ -882,6 +877,7 @@ public sealed partial class TransientResourceManager : DisposableMediatorSubscri
         lock (_semiTransientResourcesLock)
         {
             _semiTransientResources = null;
+            Volatile.Write(ref _lastClassJobId, uint.MaxValue);
             if (_activeMinionOrMountIdentity is not null)
             {
                 Interlocked.Increment(ref _minionOrMountGeneration);
@@ -1364,20 +1360,31 @@ public sealed partial class TransientResourceManager : DisposableMediatorSubscri
             return [];
         }
 
-        _semiTransientResources = new();
-        _semiTransientResources[ObjectKind.Player] = playerConfig.CapturePlayerPaths(_dalamudUtil.ClassJobId);
-        playerConfig.JobSpecificPetCache.TryGetValue(_dalamudUtil.ClassJobId, out var petSpecificData);
-        _semiTransientResources[ObjectKind.Pet] = new HashSet<string>(
-            petSpecificData?.Snapshot ?? [],
-            StringComparer.OrdinalIgnoreCase);
+        return InitializeSemiTransientResourcesUnsafe(playerConfig, _dalamudUtil.ClassJobId);
+    }
+
+    private Dictionary<ObjectKind, HashSet<string>> InitializeSemiTransientResourcesUnsafe(
+        TransientConfig.TransientPlayerConfig playerConfig, uint classJobId)
+    {
+        Dictionary<ObjectKind, HashSet<string>> resources = new();
+        LoadClassJobPaths(resources, playerConfig, classJobId);
         if (_activeMinionOrMountIdentity is { } activeIdentity &&
             playerConfig.TryGetMinionOrMountPaths(ToPersistentIdentity(activeIdentity), out var minionOrMountPaths))
         {
-            _semiTransientResources[ObjectKind.MinionOrMount] = new HashSet<string>(
+            resources[ObjectKind.MinionOrMount] = new HashSet<string>(
                 minionOrMountPaths, StringComparer.OrdinalIgnoreCase);
         }
 
-        return _semiTransientResources;
+        _semiTransientResources = resources;
+        return resources;
+    }
+
+    private static void LoadClassJobPaths(Dictionary<ObjectKind, HashSet<string>> resources,
+        TransientConfig.TransientPlayerConfig playerConfig, uint classJobId)
+    {
+        resources[ObjectKind.Player] = playerConfig.CapturePlayerPaths(classJobId);
+        playerConfig.JobSpecificPetCache.TryGetValue(classJobId, out var petSpecificData);
+        resources[ObjectKind.Pet] = new HashSet<string>(petSpecificData?.Snapshot ?? [], StringComparer.OrdinalIgnoreCase);
     }
 
     private HashSet<string> GetOrCreateTransientResourceSetUnsafe(ObjectKind objectKind)

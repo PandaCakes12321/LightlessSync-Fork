@@ -68,7 +68,7 @@ internal sealed class PairIntegrationCleanupRunner(
                 run.StructuralQuiesced = true;
                 run.StructuralReleasePending = result.ReleaseRequired && run.Context.ReleasesStructuralSources;
                 run.QuiescedPenumbraState = run.Context.PenumbraSession?.Current;
-                run.BarrierPending |= result.Step.RequiresRedrawBarrier;
+                run.BarrierPending |= result.Step.RequiresRedrawBarrier || run.Context.HasPendingOwnedRedraws;
                 run.AnyEffectCompleted |= result.Step.EffectCompleted;
             }
         }

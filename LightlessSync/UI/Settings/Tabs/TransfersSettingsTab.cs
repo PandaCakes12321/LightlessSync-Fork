@@ -408,9 +408,11 @@ public sealed class TransfersSettingsTab
         if (limiterSnapshot.IsEnabled)
         {
             var queueColor = limiterSnapshot.Waiting > 0 ? ImGuiColors.DalamudYellow : ImGuiColors.DalamudGrey;
-            var queueText = $"Pair queue {limiterSnapshot.InFlight}/{limiterSnapshot.CombinedLimit}";
+            var queueText = $"Pair queue {limiterSnapshot.InFlight} in progress";
             queueText += $" (downloads {limiterSnapshot.ActiveDownloads}/{limiterSnapshot.DownloadLimit}, "
-                + $"applications {limiterSnapshot.ActiveApplications}/{limiterSnapshot.ApplicationLimit}";
+                + $"applying {limiterSnapshot.ActiveApplications}/{limiterSnapshot.ApplicationLimit}";
+            if (limiterSnapshot.SettlingApplications > 0)
+                queueText += $", {limiterSnapshot.SettlingApplications} finishing";
             queueText += limiterSnapshot.Waiting > 0
                 ? $", {limiterSnapshot.Waiting} waiting)"
                 : ")";
@@ -653,10 +655,8 @@ public sealed class TransfersSettingsTab
 
     private void DrawCurrentTransfersPage()
     {
-        PruneInvalidDownloads();
-
         var uploadsSnapshot = _ctx.FileTransferManager.GetCurrentUploadsSnapshot();
-        var hasDownloads = _ctx.CurrentDownloads.Any(kvp => kvp.Value.Statuses.Count > 0);
+        var hasDownloads = _ctx.DownloadUiState.HasActiveDownloads;
         if (uploadsSnapshot.Count == 0 && !hasDownloads)
         {
             DrawConnectionRequiredCard(
@@ -666,7 +666,7 @@ public sealed class TransfersSettingsTab
         }
 
         DrawUploadsCard(uploadsSnapshot);
-        DrawDownloadsCard();
+        DrawDownloadsCard(hasDownloads);
     }
 
     private void DrawUploadsCard(IReadOnlyList<FileTransfer> uploadsSnapshot)
@@ -721,12 +721,11 @@ public sealed class TransfersSettingsTab
         EndSettingsCard(title, accent, layout);
     }
 
-    private void DrawDownloadsCard()
+    private void DrawDownloadsCard(bool hasDownloads)
     {
         const string title = "Downloads";
         var accent = UIColors.Get("LightlessPurple");
         var layout = BeginSettingsCard(title);
-        var hasDownloads = _ctx.CurrentDownloads.Any(kvp => kvp.Value.Statuses.Count > 0);
 
         AddSettingsCardSectionSpacing(layout.ContentStartX);
         if (!hasDownloads)
@@ -744,17 +743,16 @@ public sealed class TransfersSettingsTab
                 ImGui.TableSetupColumn("Download", ImGuiTableColumnFlags.WidthStretch);
                 ImGui.TableHeadersRow();
 
-                foreach (var transfer in _ctx.CurrentDownloads.ToArray())
+                foreach (var (_, transfer) in _ctx.DownloadUiState.EnumerateDownloads())
                 {
-                    var userName = transfer.Value.Name;
-                    foreach (var entry in transfer.Value.Statuses)
+                    foreach (var entry in transfer.Statuses)
                     {
                         var color = UiSharedService.UploadColor((entry.Value.TransferredBytes, entry.Value.TotalBytes));
                         using var textColor = ImRaii.PushColor(ImGuiCol.Text, color);
 
                         ImGui.TableNextRow();
                         ImGui.TableSetColumnIndex(0);
-                        ImGui.TextUnformatted(userName);
+                        ImGui.TextUnformatted(transfer.Name);
                         ImGui.TableSetColumnIndex(1);
                         ImGui.TextUnformatted(entry.Key);
                         ImGui.TableSetColumnIndex(2);
@@ -952,19 +950,6 @@ public sealed class TransfersSettingsTab
     {
         AddSettingsCardSectionSpacing(contentStartX);
         InfoCallout.Draw(sections, accent, contentWidth, InfoCalloutStyle.InsideCard);
-    }
-
-    private void PruneInvalidDownloads()
-    {
-        foreach (var download in _ctx.CurrentDownloads.ToArray())
-        {
-            if (download.Value.Statuses.Count > 0)
-            {
-                continue;
-            }
-
-            _ctx.CurrentDownloads.TryRemove(download.Key, out _);
-        }
     }
 
     private void DrawDownloadRegionCard()

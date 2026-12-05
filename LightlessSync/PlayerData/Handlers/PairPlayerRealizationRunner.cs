@@ -5,6 +5,7 @@ using LightlessSync.Services;
 using LightlessSync.Services.Diagnostics;
 using LightlessSync.Services.Events;
 using LightlessSync.Services.Mediator;
+using LightlessSync.Services.PairProcessing;
 using LightlessSync.Utils;
 using LightlessSync.WebAPI.Files;
 using Microsoft.Extensions.Logging;
@@ -45,8 +46,6 @@ internal sealed partial class PairHandler
     /// </summary>
     private sealed class PairPlayerRealizationRunner(PairHandler host, PairPlayerReconciler reconciler)
     {
-        private int _performanceMetricsDirty = 1;
-
         public DateTime? LastApplyAttemptAt { get; private set; }
 
         public DateTime? LastSuccessfulApplyAt { get; private set; }
@@ -77,7 +76,7 @@ internal sealed partial class PairHandler
             var plan = active.Plan;
             var preparationToken = active.PreparationCancellation.Token;
             var applicationBase = plan.ApplicationBase;
-            var selectedTypes = plan.ChangeSet.Get(ObjectKind.Player);
+            var selectedTypes = plan.ChangeSet.Player;
             var result = new PairPlayerRealizationResult();
 
             using var applyProfile = host._applyMetricsTracker.BeginProfile(applicationBase);
@@ -95,10 +94,10 @@ internal sealed partial class PairHandler
                 }
 
                 host.SetUploading(false);
-                host.LogApplyCharacterDataState(applicationBase, plan.ForceReplay);
-                var pendingRedrawDecision = host._pairRedrawManager.BeginPlayerScope(plan.ChangeSet);
+                host._pairRedrawManager.BeginPlayerScope(selectedTypes);
                 redrawScopeStarted = true;
-                ReportAttemptStarted(plan, pendingRedrawDecision);
+                host._applyMetricsTracker.RecordDispatchStart(applicationBase, selectedTypes, plan.ForceReplay);
+                ReportAttemptStarted(selectedTypes);
 
                 if (!host._cleanupQuiescenceGate.TryEnter(out var cleanupAdmission))
                 {
@@ -134,8 +133,11 @@ internal sealed partial class PairHandler
                 }
 
                 preparationToken.ThrowIfCancellationRequested();
-                papPrewarmCancellation = CancellationTokenSource.CreateLinkedTokenSource(liveApplyToken);
-                papPrewarmTask = StartPapMetadataPrewarm(preparedState.ModdedPaths, papPrewarmCancellation.Token);
+                if (CollectPapMetadataPaths(preparedState.ModdedPaths) is { } papPaths)
+                {
+                    papPrewarmCancellation = CancellationTokenSource.CreateLinkedTokenSource(liveApplyToken);
+                    papPrewarmTask = PrewarmPapMetadataAsync(papPaths, papPrewarmCancellation.Token);
+                }
 
                 var candidate = await PreparePlayerApplyCandidateAsync(plan, result, liveApplyToken)
                     .ConfigureAwait(false);
@@ -161,8 +163,7 @@ internal sealed partial class PairHandler
 
                 applyStarted = true;
                 result.PreparedSnapshot = preparedState.Snapshot;
-                await ApplyPreparedPlayerStateAsync(active, plan, preparedState, playerCandidate.Handler, result,
-                        playerCandidate.Token)
+                await ApplyPreparedPlayerStateAsync(active, preparedState, playerCandidate, result, applicationLease)
                     .ConfigureAwait(false);
             }
             catch (OperationCanceledException) when (preparationToken.IsCancellationRequested)
@@ -200,7 +201,7 @@ internal sealed partial class PairHandler
             PairPlayerRealizationResult result, CancellationToken preparationToken)
         {
             var applicationBase = plan.ApplicationBase;
-            var selectedTypes = plan.ChangeSet.Get(ObjectKind.Player);
+            var selectedTypes = plan.ChangeSet.Player;
             if (host.BlockIfBlacklisted("ApplyCharacterData", applicationBase))
             {
                 result.WaitForWakeTypes |= selectedTypes;
@@ -209,10 +210,10 @@ internal sealed partial class PairHandler
             }
 
             // Preflight checks: check if in combat, instance, gpose, zoning, Penumbra/Glamourer available, etc.
-            if (host.TryDeferForRuntimeState(applicationBase, host._pair.UserData))
+            if (host.DeferForRuntimeState() is { } reason)
             {
                 result.RetryNowTypes |= selectedTypes;
-                host._applyMetricsTracker.RecordDrop("preconditions failed", applicationBase);
+                host._applyMetricsTracker.RecordDrop(reason, applicationBase);
                 return false;
             }
 
@@ -231,36 +232,19 @@ internal sealed partial class PairHandler
                 return true;
             }
 
-            host.HandleUnavailableHandlerApply(applicationBase, host._pair.UserData);
+            host._applyMetricsTracker.RecordDrop(host.HandleUnavailableHandlerApply(), applicationBase);
             result.WaitForWakeTypes |= selectedTypes;
             return false;
         }
 
-        private void ReportAttemptStarted(PlayerRealizationPlan plan, PairRedrawDecision pendingRedrawDecision)
+        private void ReportAttemptStarted(PairChangeType selectedTypes)
         {
-            var applicationBase = plan.ApplicationBase;
-            switch (pendingRedrawDecision)
-            {
-                case PairRedrawDecision.HardRedraw:
-                    host._applyMetricsTracker.RecordDrop("pending redraw queued as full redraw", applicationBase);
-                    break;
-                case PairRedrawDecision.DeferredSoftReapply:
-                    host._applyMetricsTracker.RecordDrop("pending redraw converted to delayed glamourer reapply",
-                        applicationBase);
-                    break;
-                case PairRedrawDecision.SoftReapply:
-                    host._applyMetricsTracker.RecordDrop("pending redraw converted to glamourer reapply",
-                        applicationBase);
-                    break;
-            }
-
-            host._applyMetricsTracker.RecordDispatchStart(applicationBase);
             host.Mediator.Publish(new EventMessage(new Event(host.PlayerName, host._pair.UserData, nameof(PairHandler),
                 EventSeverity.Informational, "Applying Character Data")));
-            if (plan.ChangeSet.TryGetValue(ObjectKind.Player, out var playerChanges))
+            if (selectedTypes != PairChangeType.None)
             {
                 host._pluginWarningNotificationManager.NotifyForMissingPlugins(host._pair.UserData, host.PlayerName!,
-                    playerChanges);
+                    selectedTypes);
             }
         }
 
@@ -268,19 +252,21 @@ internal sealed partial class PairHandler
             PairPlayerRealizationResult result, CancellationToken preparationToken)
         {
             var applicationBase = plan.ApplicationBase;
-            var selectedTypes = plan.ChangeSet.Get(ObjectKind.Player);
+            var selectedTypes = plan.ChangeSet.Player;
             PairAssetPreparationOutcome preparationOutcome;
-            using (host._applyMetricsTracker.BeginStage(applicationBase, PairApplyMetricStage.Download))
+            using (host._applyMetricsTracker.BeginStage(PairApplyMetricStage.Download))
             {
-                var compatibilityData = host._characterSyncAlgebra.ExportFull(plan.DesiredSnapshot);
-                if (await host._playerPerformanceService
-                        .CheckHeightUsageThresholdsAsync(host, compatibilityData, preparationToken)
-                        .ConfigureAwait(false) !=
-                    HeightThresholdCheckOutcome.Allowed)
+                var heightOutcome = await host._playerPerformanceService
+                    .CheckHeightUsageThresholdsAsync(host, plan.DesiredSnapshot, preparationToken)
+                    .ConfigureAwait(false);
+                if (heightOutcome != HeightThresholdCheckOutcome.Allowed)
                 {
-                    host.RecordFailure("Auto pause triggered by height threshold", "HeightThreshold");
                     result.WaitForWakeTypes |= selectedTypes;
-                    host._applyMetricsTracker.RecordDrop("height threshold blocked preparation", applicationBase);
+                    if (heightOutcome == HeightThresholdCheckOutcome.Blocked)
+                    {
+                        host.RecordFailure("Auto pause triggered by height threshold", "HeightThreshold");
+                        host._applyMetricsTracker.RecordDrop("height threshold blocked preparation", applicationBase);
+                    }
                     return null;
                 }
 
@@ -335,7 +321,7 @@ internal sealed partial class PairHandler
         private async ValueTask<PulsarPreparationResult> PreparePulsarAsync(PlayerRealizationPlan plan,
             CancellationToken preparationToken)
         {
-            var selectedTypes = plan.ChangeSet.Get(ObjectKind.Player);
+            var selectedTypes = plan.ChangeSet.Player;
             if (!selectedTypes.Has(PairChangeType.Pulsar))
             {
                 return new PulsarPreparationResult(null);
@@ -348,7 +334,8 @@ internal sealed partial class PairHandler
             }
 
             return await host._pulsarIntegration
-                .PrepareInboundPlayerAsync(desiredPulsar, host._pair.UserData.UID, host.GetDownloadPriority(),
+                .PrepareInboundPlayerAsync(desiredPulsar, host.GetRuntimeOwnerKey(),
+                    host.GetDownloadPriority(host._lightlessConfigService.Current.PrioritizeDirectAndPreferredPairDownloads),
                     preparationToken)
                 .ConfigureAwait(false);
         }
@@ -357,7 +344,7 @@ internal sealed partial class PairHandler
             PairPlayerRealizationResult result, CancellationToken liveApplyToken)
         {
             var applicationBase = plan.ApplicationBase;
-            var selectedTypes = plan.ChangeSet.Get(ObjectKind.Player);
+            var selectedTypes = plan.ChangeSet.Player;
             if (!host.IsVisiblePlayerRuntimeOpen())
             {
                 result.RetryNowTypes |= selectedTypes;
@@ -365,10 +352,10 @@ internal sealed partial class PairHandler
                 return null;
             }
 
-            if (host.TryDeferForRuntimeState(applicationBase, host._pair.UserData))
+            if (host.DeferForRuntimeState() is { } reason)
             {
                 result.RetryNowTypes |= selectedTypes;
-                host._applyMetricsTracker.RecordDrop("runtime gate closed after preparation", applicationBase);
+                host._applyMetricsTracker.RecordDrop(reason, applicationBase);
                 return null;
             }
 
@@ -392,7 +379,8 @@ internal sealed partial class PairHandler
             bool targetPrepared;
             try
             {
-                targetPrepared = await TryPrepareApplyTargetAsync(applicationBase, handlerForApply, liveApplyToken)
+                using var timing = OperationTimingProfile.MeasureCurrent("apply.target_ready");
+                targetPrepared = await TryPrepareApplyTargetAsync(handlerForApply, liveApplyToken)
                     .ConfigureAwait(false);
             }
             catch (OperationCanceledException) when (liveApplyToken.IsCancellationRequested)
@@ -421,20 +409,18 @@ internal sealed partial class PairHandler
             return null;
         }
 
-        private async ValueTask<IAsyncDisposable?> AcquireApplicationLeaseAsync(PlayerRealizationPlan plan,
+        private async ValueTask<IPairProcessingLease?> AcquireApplicationLeaseAsync(PlayerRealizationPlan plan,
             PairPlayerRealizationResult result, CancellationToken liveApplyToken)
         {
             try
             {
-                using (OperationTimingProfile.MeasureCurrent("apply.wait_pair_slot"))
-                {
-                    return await host._pairProcessingLimiter.AcquireApplicationAsync(liveApplyToken)
-                        .ConfigureAwait(false);
-                }
+                using var timing = OperationTimingProfile.MeasureCurrent("apply.wait_pair_slot");
+                return await host._pairProcessingLimiter.AcquireApplicationAsync(liveApplyToken)
+                    .ConfigureAwait(false);
             }
             catch (OperationCanceledException) when (liveApplyToken.IsCancellationRequested)
             {
-                result.RetryNowTypes |= plan.ChangeSet.Get(ObjectKind.Player);
+                result.RetryNowTypes |= plan.ChangeSet.Player;
                 host._applyMetricsTracker.RecordCancellation("live apply canceled while waiting for pair slot",
                     plan.ApplicationBase);
                 return null;
@@ -444,7 +430,7 @@ internal sealed partial class PairHandler
         private async Task<bool> ConfirmPlayerApplyCandidateAsync(PlayerRealizationPlan plan,
             PlayerApplyCandidate candidate, PairPlayerRealizationResult result)
         {
-            var selectedTypes = plan.ChangeSet.Get(ObjectKind.Player);
+            var selectedTypes = plan.ChangeSet.Player;
             bool targetStillReady;
             try
             {
@@ -472,30 +458,25 @@ internal sealed partial class PairHandler
             return false;
         }
 
-        private Task StartPapMetadataPrewarm(IReadOnlyDictionary<(string GamePath, string? Hash), string> moddedPaths,
-            CancellationToken token)
+        private static Dictionary<string, string>? CollectPapMetadataPaths(
+            IReadOnlyDictionary<(string GamePath, string? Hash), string> moddedPaths)
         {
             Dictionary<string, string>? papPathsByHash = null;
             foreach (var ((gamePath, hash), resolvedPath) in moddedPaths)
             {
                 if (string.IsNullOrWhiteSpace(hash) ||
                     string.IsNullOrWhiteSpace(resolvedPath) ||
-                    !AssetPathClassifier.IsPapPath(gamePath) ||
+                    !AssetPathClassifier.IsPapPath(gamePath) || papPathsByHash?.ContainsKey(hash) == true ||
                     !File.Exists(resolvedPath))
                 {
                     continue;
                 }
 
                 papPathsByHash ??= new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
-                papPathsByHash.TryAdd(hash, resolvedPath);
+                papPathsByHash.Add(hash, resolvedPath);
             }
 
-            if (papPathsByHash is null)
-            {
-                return Task.CompletedTask;
-            }
-
-            return PrewarmPapMetadataAsync(papPathsByHash, token);
+            return papPathsByHash;
         }
 
         private async Task PrewarmPapMetadataAsync(IReadOnlyDictionary<string, string> papPathsByHash,
@@ -534,13 +515,14 @@ internal sealed partial class PairHandler
             return builder.Build();
         }
 
-        private async Task ApplyPreparedPlayerStateAsync(ActivePlayerRealization active, PlayerRealizationPlan plan,
-            PreparedPlayerState prepared, GameObjectHandler handlerForApply,
-            PairPlayerRealizationResult realizationResult, CancellationToken token)
+        private async Task ApplyPreparedPlayerStateAsync(ActivePlayerRealization active, PreparedPlayerState prepared,
+            PlayerApplyCandidate candidate, PairPlayerRealizationResult realizationResult,
+            IPairProcessingLease applicationLease)
         {
+            var token = candidate.Token;
+            var plan = active.Plan;
             var applicationBase = plan.ApplicationBase;
-            var changeSet = plan.ChangeSet;
-            var requiresPenumbraState = changeSet.RequiresModdedPathUpdate;
+            var selectedPlayerTypes = plan.ChangeSet.Player;
             List<PairIntegrationApplyStepReport> outcomes = [];
             var applyCompletedSuccessfully = false;
             var lifecycleGateAcquired = false;
@@ -551,16 +533,14 @@ internal sealed partial class PairHandler
                 await host._integrationLifecycleGate.WaitAsync(token).ConfigureAwait(false);
                 lifecycleGateAcquired = true;
 
-                var selectedPlayerTypes = GetSelectedPlayerApplyTypes(changeSet);
-                if (!TryCreatePlayerApplyTargetContext(active, plan, prepared.Snapshot, handlerForApply,
-                        selectedPlayerTypes, outcomes, out targetContext, token))
+                if (!TryCreatePlayerApplyTargetContext(active, prepared.Snapshot, candidate, outcomes, out targetContext))
                 {
                     return;
                 }
 
                 host._pairRedrawManager.QueuePlannedRedraws(plan.RedrawPlan);
 
-                if (requiresPenumbraState &&
+                if (plan.ChangeSet.RequiresModdedPathUpdate &&
                     !await ApplyPenumbraStageAsync(plan, prepared, targetContext!, selectedPlayerTypes, outcomes)
                         .ConfigureAwait(false))
                 {
@@ -580,15 +560,13 @@ internal sealed partial class PairHandler
             }
             catch (OperationCanceledException)
             {
-                host.Logger.LogTrace("[{applicationId}] Application cancelled for {handler}", applicationBase,
-                    host.GetLogIdentifier());
-                AddUnresolvedOutcome(changeSet, outcomes, "Application was canceled before convergence");
+                AddUnresolvedOutcome(selectedPlayerTypes, outcomes, "Application was canceled before convergence");
                 host._applyMetricsTracker.RecordCancellation("application canceled", applicationBase);
             }
             catch (Exception ex)
             {
                 host.Logger.LogWarning(ex, "[{applicationId}] Cancelled", applicationBase);
-                AddUnresolvedOutcome(changeSet, outcomes, $"Application failed: {ex.Message}");
+                AddUnresolvedOutcome(selectedPlayerTypes, outcomes, $"Application failed: {ex.Message}");
                 host.RecordFailure($"Application failed: {ex.Message}", "Exception");
                 host._applyMetricsTracker.RecordDrop("application exception", applicationBase);
             }
@@ -596,8 +574,9 @@ internal sealed partial class PairHandler
             {
                 try
                 {
-                    await CompletePlayerApplyAsync(plan, prepared, handlerForApply, targetContext, outcomes,
-                            applyCompletedSuccessfully, realizationResult, token)
+                    applicationLease.BeginSettlement();
+                    await CompletePlayerApplyAsync(plan, prepared, candidate, targetContext, outcomes,
+                            applyCompletedSuccessfully, realizationResult)
                         .ConfigureAwait(false);
                 }
                 finally
@@ -610,17 +589,12 @@ internal sealed partial class PairHandler
             }
         }
 
-        private static PairChangeType GetSelectedPlayerApplyTypes(PairApplyChangeSet changeSet)
+        private bool TryCreatePlayerApplyTargetContext(ActivePlayerRealization active, CharacterSyncSnapshot preparedSnapshot,
+            PlayerApplyCandidate candidate, List<PairIntegrationApplyStepReport> outcomes, out PairApplyTargetContext? targetContext)
         {
-            var playerChanges = changeSet.Get(ObjectKind.Player);
-            return changeSet.RequiresModdedPathUpdate ? playerChanges | PairChangeType.ModdedPaths : playerChanges;
-        }
-
-        private bool TryCreatePlayerApplyTargetContext(ActivePlayerRealization active, PlayerRealizationPlan plan,
-            CharacterSyncSnapshot preparedSnapshot, GameObjectHandler handlerForApply,
-            PairChangeType selectedPlayerTypes, List<PairIntegrationApplyStepReport> outcomes,
-            out PairApplyTargetContext? targetContext, CancellationToken token)
-        {
+            var plan = active.Plan;
+            var selectedPlayerTypes = plan.ChangeSet.Player;
+            var handlerForApply = candidate.Handler;
             targetContext = null;
             if (selectedPlayerTypes == PairChangeType.None)
             {
@@ -639,9 +613,14 @@ internal sealed partial class PairHandler
             }
 
             targetContext = new PairApplyTargetContext(plan.ApplicationBase, preparedSnapshot, selectedPlayerTypes,
-                target, token, host, host._effectReceipts,
+                target, candidate.Token, host, host._effectReceipts,
                 string.IsNullOrWhiteSpace(handlerForApply.Name) ? host.PlayerName : handlerForApply.Name,
-                host._penumbraSession, host._pairRedrawManager.CaptureHardRedrawBaselineBeforeMutationIfQueued);
+                host._penumbraSession)
+            {
+                CanWriteModPaths = plan.ChangeSet.RequiresModdedPathUpdate
+                    ? () => plan.UsesCurrentOriginalAssets(host._pair.OriginalAssetOverrides)
+                    : null,
+            };
             return true;
         }
 
@@ -654,22 +633,17 @@ internal sealed partial class PairHandler
             List<PairIntegrationApplyStepReport> outcomes)
         {
             IntegrationApplyResult penumbraResult;
-            using (host._applyMetricsTracker.BeginStage(plan.ApplicationBase, PairApplyMetricStage.Penumbra))
+            using (host._applyMetricsTracker.BeginStage(PairApplyMetricStage.Penumbra))
             {
                 penumbraResult = await host._penumbraIntegration
-                    .ApplyModStateAsync(targetContext, prepared.ModdedPaths, host._animationPolicy, host.GetRuntimeKey())
+                    .ApplyModStateAsync(targetContext, prepared.ModdedPaths, host._animationPolicy, host.GetRuntimeOwnerKey())
                     .ConfigureAwait(false);
             }
 
             AddApplyOutcome(outcomes, PairChangeType.ModdedPaths, penumbraResult);
-            if (host._penumbraSession.Current is { } penumbraSnapshot)
-            {
-                host.LastAppliedDataBytes = penumbraSnapshot.DiagnosticBytes;
-            }
-
             if (penumbraResult.AllowsCharacterCommit)
             {
-                var usedPaths = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                var usedPaths = new HashSet<string>(CachePathUtils.LocalPathComparer);
                 foreach (string path in prepared.ModdedPaths.Values)
                 {
                     if (usedPaths.Add(path))
@@ -695,7 +669,7 @@ internal sealed partial class PairHandler
             List<PairIntegrationApplyStepReport> outcomes)
         {
             PairIntegrationApplyReport? customizationOutcome;
-            using (host._applyMetricsTracker.BeginStage(plan.ApplicationBase, PairApplyMetricStage.Customization))
+            using (host._applyMetricsTracker.BeginStage(PairApplyMetricStage.Customization))
             {
                 customizationOutcome = await host
                     .ApplyPlayerCustomizationBatchAsync(targetContext, customizationTypes, pulsarPreparation)
@@ -727,10 +701,11 @@ internal sealed partial class PairHandler
             return true;
         }
 
-        private void AddUnresolvedOutcome(PairApplyChangeSet changeSet, List<PairIntegrationApplyStepReport> outcomes,
+        private void AddUnresolvedOutcome(PairChangeType unresolvedTypes, List<PairIntegrationApplyStepReport> outcomes,
             string reason)
         {
-            var unresolvedTypes = changeSet.Get(ObjectKind.Player) & ~GetReportedTypes(outcomes);
+            foreach (var step in outcomes)
+                unresolvedTypes &= ~step.Types;
             if (unresolvedTypes != PairChangeType.None)
             {
                 AddApplyOutcome(outcomes, unresolvedTypes, IntegrationApplyResult.Retry(reason));
@@ -751,31 +726,33 @@ internal sealed partial class PairHandler
             }
         }
 
-        private static PairChangeType GetReportedTypes(IEnumerable<PairIntegrationApplyStepReport> outcomes)
-        {
-            return outcomes.Aggregate(PairChangeType.None, static (types, outcome) => types | outcome.Types);
-        }
-
         private async Task CompletePlayerApplyAsync(PlayerRealizationPlan plan, PreparedPlayerState prepared,
-            GameObjectHandler handlerForApply, PairApplyTargetContext? targetContext,
+            PlayerApplyCandidate candidate, PairApplyTargetContext? targetContext,
             IReadOnlyList<PairIntegrationApplyStepReport> outcomes, bool applyCompletedSuccessfully,
-            PairPlayerRealizationResult realizationResult, CancellationToken token)
+            PairPlayerRealizationResult realizationResult)
         {
-            var appliedTypes = PairPlayerApplySettlement.GetAppliedRedrawTypes(plan, outcomes);
-            var redrawSucceeded = await CompletePlayerRedrawAsync(
-                    plan, handlerForApply, targetContext, applyCompletedSuccessfully, appliedTypes, token)
-                .ConfigureAwait(false);
+            var pendingSettlement = PairPlayerApplySettlement.Prepare(plan, outcomes);
+            var redrawSucceeded = false;
+            if (applyCompletedSuccessfully)
+            {
+                redrawSucceeded = await CompletePlayerRedrawAsync(plan, candidate, targetContext, pendingSettlement.AppliedRedrawTypes)
+                    .ConfigureAwait(false);
+            }
+            else
+            {
+                host._pairRedrawManager.AbortPlayerScope();
+            }
 
             try
             {
-                var settlement = PairPlayerApplySettlement.Classify(plan, outcomes, redrawSucceeded);
+                var settlement = pendingSettlement.Complete(redrawSucceeded);
                 realizationResult.Merge(settlement);
                 if (settlement.AppliedTypes != PairChangeType.None)
                 {
                     realizationResult.AppliedTarget = targetContext?.Target;
                 }
 
-                if (!applyCompletedSuccessfully || !redrawSucceeded)
+                if (!redrawSucceeded)
                 {
                     return;
                 }
@@ -788,11 +765,14 @@ internal sealed partial class PairHandler
                     return;
                 }
 
-                CommitApplySuccess(plan.ApplicationBase, prepared.Snapshot, prepared.PerformanceMeasurement);
+                CommitApplySuccess(prepared.Snapshot, prepared.PerformanceMeasurement);
+                if (host.Logger.IsEnabled(LogLevel.Debug))
+                    host.Logger.LogDebug("[{applicationId}] Applied {changes} for {handler}",
+                        plan.ApplicationBase, settlement.AppliedTypes, host.GetLogIdentifier());
                 if (prepared.PostApplyOptimization.HasWork)
                 {
-                    realizationResult.PostApplyOptimization = new PairPostApplyOptimizationWork(plan.ApplicationBase,
-                        prepared.Snapshot, prepared.PostApplyOptimization);
+                    realizationResult.PostApplyOptimization = new PairPostApplyOptimizationWork(prepared.Snapshot,
+                        prepared.PostApplyOptimization);
                 }
             }
             catch (Exception ex)
@@ -803,44 +783,34 @@ internal sealed partial class PairHandler
             }
         }
 
-        private async Task<bool> CompletePlayerRedrawAsync(PlayerRealizationPlan plan, GameObjectHandler handlerForApply,
-            PairApplyTargetContext? targetContext, bool applyCompletedSuccessfully, PairChangeType appliedTypes,
-            CancellationToken token)
+        private async Task<bool> CompletePlayerRedrawAsync(PlayerRealizationPlan plan, PlayerApplyCandidate candidate,
+            PairApplyTargetContext? targetContext, PairChangeType appliedTypes)
         {
-            var redrawSucceeded = false;
+            var token = candidate.Token;
             PairPenumbraSessionSnapshot? appliedPenumbraState = host._penumbraSession.Current;
             try
             {
-                var redrawProfile = applyCompletedSuccessfully
-                    ? host._applyMetricsTracker.BeginStage(plan.ApplicationBase, PairApplyMetricStage.Redraw)
-                    : default;
-                using (redrawProfile)
+                using var redrawProfile = host._applyMetricsTracker.BeginStage(PairApplyMetricStage.Redraw);
+                var redrawDecision = await host._pairRedrawManager.CompletePlayerScopeAsync(candidate.Handler,
+                        targetContext, host._ownedObjectSyncCoordinator, plan.ApplicationBase, appliedTypes, token)
+                    .ConfigureAwait(false);
+                if (redrawDecision == PairRedrawDecision.HardRedraw &&
+                    targetContext is { } appliedContext && appliedPenumbraState is { } penumbraState)
                 {
-                    var redrawDecision = await host._pairRedrawManager.CompletePlayerScopeAsync(handlerForApply,
-                            targetContext, host._ownedObjectSyncCoordinator, plan.ApplicationBase,
-                            applyCompletedSuccessfully, appliedTypes,
-                            applyCompletedSuccessfully ? token : CancellationToken.None)
-                        .ConfigureAwait(false);
-                    if (applyCompletedSuccessfully && redrawDecision == PairRedrawDecision.HardRedraw &&
-                        targetContext is { } appliedContext && appliedPenumbraState is { } penumbraState)
-                    {
-                        host._penumbraSession.TryCompleteApplyRedraw(penumbraState, appliedContext.Target);
-                    }
+                    token.ThrowIfCancellationRequested();
+                    if (!host.IsCurrentPlayerRealizationTarget(appliedContext.Target))
+                        return false;
 
-                    if (applyCompletedSuccessfully &&
-                        targetContext is not null &&
-                        (plan.ForceReplay || redrawDecision != PairRedrawDecision.None))
-                    {
-                        await TryReapplyRetainedLivePoseAsync(targetContext, token).ConfigureAwait(false);
-                    }
-
-                    redrawSucceeded = applyCompletedSuccessfully;
+                    host._penumbraSession.TryCompleteApplyRedraw(penumbraState, appliedContext.Target);
                 }
+
+                if (targetContext is not null && (plan.ForceReplay || redrawDecision != PairRedrawDecision.None))
+                    await TryReapplyRetainedLivePoseAsync(targetContext, token).ConfigureAwait(false);
+
+                return true;
             }
             catch (OperationCanceledException) when (token.IsCancellationRequested)
             {
-                host.Logger.LogTrace("[{applicationId}] Deferred redraw canceled for {handler}", plan.ApplicationBase,
-                    host.GetLogIdentifier());
                 host._applyMetricsTracker.RecordCancellation("deferred redraw canceled", plan.ApplicationBase);
             }
             catch (Exception ex)
@@ -850,16 +820,21 @@ internal sealed partial class PairHandler
                 host.RecordFailure("Deferred redraw failed", "DeferredRedrawFailed");
             }
 
-            return redrawSucceeded;
+            return false;
         }
 
         private async Task TryReapplyRetainedLivePoseAsync(PairApplyTargetContext targetContext, CancellationToken token)
         {
+            token.ThrowIfCancellationRequested();
+            var livePose = host._ipcManager.LivePose;
+            if (!livePose.APIAvailable)
+                return;
+
             try
             {
                 var executed = await host._dalamudUtil.RunOnFrameworkAsync(
                         () => targetContext.ExecuteOnValidatedTarget(
-                            target => host._ipcManager.LivePose.ReapplyRetainedPoseOnFrameworkThread(target.ObjectIndex),
+                            target => livePose.ReapplyRetainedPoseOnFrameworkThread(target.ObjectIndex),
                             token, out _), token)
                     .ConfigureAwait(false);
                 if (!executed)
@@ -880,23 +855,10 @@ internal sealed partial class PairHandler
             }
         }
 
-        private async Task<bool> TryPrepareApplyTargetAsync(Guid applicationBase, GameObjectHandler handlerForApply,
-            CancellationToken token)
+        private async Task<bool> TryPrepareApplyTargetAsync(GameObjectHandler handlerForApply, CancellationToken token)
         {
-            host.Logger.LogTrace("[{applicationId}] Waiting for initial draw for {handler}", applicationBase,
-                handlerForApply);
-            bool ready;
-            using (OperationTimingProfile.MeasureCurrent("apply.target_ready"))
+            if (!await host.WaitForPlayerReadyAsync(handlerForApply, token).ConfigureAwait(false))
             {
-                ready = await host.WaitForPlayerReadyAsync(applicationBase, handlerForApply, token)
-                    .ConfigureAwait(false);
-            }
-
-            if (!ready)
-            {
-                host.Logger.LogTrace(
-                    "[BASE-{applicationId}] Timed out waiting for {handler} to become ready, caching data for later application",
-                    applicationBase, host.GetLogIdentifier());
                 host.RecordFailure("Actor not ready within timeout", "ActorReadyTimeout");
                 return false;
             }
@@ -929,50 +891,29 @@ internal sealed partial class PairHandler
                    handlerForApply.ObjectIndex == expectedObjectIndex;
         }
 
-        private void CommitApplySuccess(Guid applicationId, CharacterSyncSnapshot desiredSnapshot,
+        private void CommitApplySuccess(CharacterSyncSnapshot desiredSnapshot,
             PlayerPerformanceMeasurement? preparedMeasurement)
         {
-            using var commitProfile = host._applyMetricsTracker.BeginStage(applicationId, PairApplyMetricStage.Commit);
-            var shouldRecomputeMetrics = !preparedMeasurement.HasValue && ShouldRecomputePerformanceMetrics();
-
+            using var commitProfile = host._applyMetricsTracker.BeginStage(PairApplyMetricStage.Commit);
             ResetMissingModCounts();
 
-            if (preparedMeasurement is { } measurement)
+            if (preparedMeasurement is not null || host.LastAppliedVram.ApproximateEffectiveVramBytes < 0)
             {
-                measurement.CommitTo(host);
-                Interlocked.Exchange(ref _performanceMetricsDirty, 0);
-            }
-            else if (shouldRecomputeMetrics)
-            {
-                host._playerPerformanceService.ComputeAndAutoPauseOnVRAMUsageThresholds(host, desiredSnapshot, [], true);
-                Interlocked.Exchange(ref _performanceMetricsDirty, 0);
-            }
-            else
-            {
-                host.Logger.LogTrace(
-                    "[{applicationId}] Skipping performance metric recompute for {handler}: unchanged mod inputs and no optimization updates",
-                    applicationId, host.GetLogIdentifier());
-            }
-
-            if (preparedMeasurement.HasValue || shouldRecomputeMetrics)
-            {
+                if (preparedMeasurement is { } measurement)
+                    host.LastAppliedVram = measurement;
+                else
+                    host._playerPerformanceService.ComputeAndAutoPauseOnVRAMUsageThresholds(host, desiredSnapshot, [], true);
                 host.NotifyPerformanceMetricsChanged();
             }
 
             LastSuccessfulApplyAt = DateTime.UtcNow;
             host.RequestTriangleRefresh();
             host.ClearFailureState();
-            host.Logger.LogDebug("[{applicationId}] Application finished", applicationId);
         }
 
         public void ResetDiagnostics()
         {
             ResetMissingModCounts();
-        }
-
-        public void MarkPerformanceMetricsDirty()
-        {
-            Interlocked.Exchange(ref _performanceMetricsDirty, 1);
         }
 
         private void UpdateMissingModCounts(PairAssetResolutionProgress result)
@@ -991,11 +932,5 @@ internal sealed partial class PairHandler
             MissingInvalidMods = 0;
         }
 
-        private bool ShouldRecomputePerformanceMetrics()
-        {
-            return Volatile.Read(ref _performanceMetricsDirty) != 0 ||
-                   host.LastAppliedApproximateVRAMBytes < 0 ||
-                   host.LastAppliedApproximateEffectiveVRAMBytes < 0;
-        }
     }
 }

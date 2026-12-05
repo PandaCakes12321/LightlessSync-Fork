@@ -136,8 +136,8 @@ public sealed partial class TextureCompressionService
             }
         }
 
-        using var compressionInput = PrepareCompressionInput(source, ref telemetry, preparationMipLevels, token);
-        var preparedSource = compressionInput.Input;
+        using var convertedSource = ConvertCompressionInput(source, ref telemetry, preparationMipLevels, token);
+        var preparedSource = convertedSource ?? source;
         var sourceMeta = preparedSource.Meta;
         if (targetFormat.IsCompressed()
             && !TextureCompressionCapabilities.SupportsBlockCompressedDimensions(sourceMeta.Width, sourceMeta.Height))
@@ -167,13 +167,9 @@ public sealed partial class TextureCompressionService
                 && (sourceMeta.Width != sourceMeta.Height || !BitOperations.IsPow2(sourceMeta.Width));
             if (targetFormat is DXGIFormat.BC7UNorm
                 && !materializeRestoredChain
-                && requestedMipLevels != preparedSource.Meta.MipLevels
-                && TryEncodeBc7MipChainWithBc7f(
-                    preparedSource,
-                    requestedMipLevels,
-                    FilterFlags.ForceNonWIC | FilterFlags.SeparateAlpha,
-                    token,
-                    ref telemetry) is { } streamed)
+                && requestedMipLevels != sourceMeta.MipLevels
+                && _bc7fEncoder.TryEncode(preparedSource, token, ref telemetry,
+                    (requestedMipLevels, FilterFlags.ForceNonWIC | FilterFlags.SeparateAlpha)) is { } streamed)
             {
                 telemetry.MipLevels = requestedMipLevels;
                 return streamed;
@@ -186,7 +182,7 @@ public sealed partial class TextureCompressionService
             telemetry.MipLevels = input.Meta.MipLevels;
             if (targetFormat is DXGIFormat.BC7UNorm)
             {
-                if (TryEncodeBc7WithBc7f(input, token, ref telemetry) is { } bc7)
+                if (_bc7fEncoder.TryEncode(input, token, ref telemetry) is { } bc7)
                 {
                     return bc7;
                 }

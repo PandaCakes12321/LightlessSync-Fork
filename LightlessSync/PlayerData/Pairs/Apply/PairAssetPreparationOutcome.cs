@@ -28,13 +28,14 @@ namespace LightlessSync.PlayerData.Pairs
 
         public static PairPostApplyOptimization From(PairAssetOptimizationScheduleResult scheduled, bool texturesWereAwaited)
         {
-            return new PairPostApplyOptimization(texturesWereAwaited ? [] : scheduled.TextureWork, scheduled.ModelWork);
+            IReadOnlyList<PairAssetOptimizationWork> textures = texturesWereAwaited ? [] : scheduled.TextureWork;
+            return textures.Count == 0 && scheduled.ModelWork.Count == 0 ? Empty : new(textures, scheduled.ModelWork);
         }
 
-        public static PairRedrawDecision GetReplayRedrawDecision(int completedTextureCount, int completedModelCount)
+        public static PairRedrawDecision GetReplayRedrawDecision(bool textureCompleted, bool modelCompleted)
         {
-            return completedModelCount > 0 ? PairRedrawDecision.HardRedraw :
-                completedTextureCount > 0 ? PairRedrawDecision.DeferredSoftReapply : PairRedrawDecision.None;
+            return modelCompleted ? PairRedrawDecision.HardRedraw :
+                textureCompleted ? PairRedrawDecision.DeferredSoftReapply : PairRedrawDecision.None;
         }
     }
 

@@ -2,23 +2,15 @@ using LightlessSync.PlayerData.Pairs;
 
 namespace LightlessSync.UI.Optimization;
 
-internal sealed record PairPerformanceTotals(
-    long DisplayVramBytes,
-    long OriginalVramBytes,
-    long EffectiveVramBytes,
-    bool HasOriginalVram,
-    bool HasEffectiveVram,
-    PairTriangleTotals Triangles)
+internal sealed record PairPerformanceTotals(PairVramTotals Vram, PairTriangleTotals Triangles)
 {
-    public bool HasVramData => HasOriginalVram || HasEffectiveVram;
-
     internal static PairPerformanceTotals FromStates(IEnumerable<PairDisplayRuntimeState> states)
     {
-        long displayVram = 0;
-        long originalVram = 0;
-        long effectiveVram = 0;
-        bool hasOriginalVram = false;
-        bool hasEffectiveVram = false;
+        long? displayVram = null;
+        long? originalVram = null;
+        long? effectiveVram = null;
+        bool missingOriginalVram = false;
+        bool missingEffectiveVram = false;
         long activeTriangles = 0;
         long? originalTriangles = 0;
         int ready = 0;
@@ -28,21 +20,17 @@ internal sealed record PairPerformanceTotals(
             if (!state.IsVisible)
                 continue;
 
-            if (state.LastAppliedApproximateVramBytes >= 0)
-            {
-                originalVram += state.LastAppliedApproximateVramBytes;
-                hasOriginalVram = true;
-            }
-            if (state.LastAppliedApproximateEffectiveVramBytes >= 0)
-            {
-                effectiveVram += state.LastAppliedApproximateEffectiveVramBytes;
-                displayVram += state.LastAppliedApproximateEffectiveVramBytes;
-                hasEffectiveVram = true;
-            }
-            else if (state.LastAppliedApproximateVramBytes >= 0)
-            {
-                displayVram += state.LastAppliedApproximateVramBytes;
-            }
+            var vram = state.Vram;
+            long original = vram.ApproximateVramBytes;
+            long effective = vram.ApproximateEffectiveVramBytes;
+            missingOriginalVram |= original < 0 || vram.IsOriginalVramPartial;
+            missingEffectiveVram |= effective < 0;
+            if (original >= 0)
+                originalVram = originalVram.GetValueOrDefault() + original;
+            if (effective >= 0)
+                effectiveVram = effectiveVram.GetValueOrDefault() + effective;
+            if (vram.HasVramData)
+                displayVram = displayVram.GetValueOrDefault() + vram.GetVramUsage(preferEffective: true).Bytes;
 
             if (state.Triangles is not { } triangles)
             {
@@ -56,9 +44,18 @@ internal sealed record PairPerformanceTotals(
             originalTriangles += triangles.BeforeDecimation;
         }
 
-        return new PairPerformanceTotals(displayVram, originalVram, effectiveVram, hasOriginalVram, hasEffectiveVram,
+        return new PairPerformanceTotals(
+            new(displayVram, originalVram, effectiveVram, missingOriginalVram, missingEffectiveVram),
             new PairTriangleTotals(ready == 0 ? null : new PairTriangleMetrics(activeTriangles, originalTriangles), pending));
     }
+}
+
+internal readonly record struct PairVramTotals(long? DisplayBytes, long? OriginalBytes, long? EffectiveBytes,
+    bool IsOriginalPartial, bool IsEffectivePartial)
+{
+    public long? SavedBytes => !IsOriginalPartial && !IsEffectivePartial
+        && OriginalBytes is { } original && EffectiveBytes is { } effective
+        ? Math.Max(0, original - effective) : null;
 }
 
 internal readonly record struct PairTriangleTotals(PairTriangleMetrics? Metrics, int PendingPairs);

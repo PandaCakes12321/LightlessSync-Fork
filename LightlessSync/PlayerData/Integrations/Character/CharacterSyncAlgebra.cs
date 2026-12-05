@@ -125,30 +125,22 @@ internal sealed class CharacterSyncAlgebra
         return Patch(values);
     }
 
-    public static CharacterSyncPatch ClearPatchFields(CharacterSyncPatch source, IEnumerable<PairChangeType> types)
+    public CharacterSyncPatch CreatePlayerRealizationPatch(CharacterSyncSnapshot source, PairChangeType types)
     {
-        var cleared = types.ToHashSet();
-        return cleared.Count == 0
-            ? source
-            : source.Transform((key, value) => cleared.Contains(key.Type) ? value.Empty : value);
-    }
+        if (types == PairChangeType.None)
+            return CharacterSyncPatch.Empty;
 
-    public static CharacterSyncPatch RemovePatchObjectKinds(CharacterSyncPatch source,
-        IEnumerable<ObjectKind> objectKinds)
-    {
-        var removed = objectKinds.ToHashSet();
-        return removed.Count == 0
-            ? source
-            : source.Transform((key, value) => removed.Contains(key.ObjectKind) ? null : value);
-    }
+        var values = new Dictionary<CharacterFieldKey, CharacterFieldValue>();
+        foreach (var field in _fields)
+        {
+            if (!types.Has(field.Type))
+                continue;
 
-    public static CharacterSyncPatch FilterPatchFilePaths<TState>(CharacterSyncPatch source,
-        TState state, Func<TState, NormalizedFileReplacement, string, bool> keepPath)
-    {
-        return source.Transform((_, value) =>
-            value.IsFile
-                ? CharacterFieldValue.From(NormalizedFileReplacement.FilterGamePaths(value.Files, state, keepPath))
-                : value);
+            foreach (var kind in field.PlayerRealizationKinds)
+                values.Add(new CharacterFieldKey(field.Type, kind), field.GetValue(source, kind));
+        }
+
+        return Patch(values);
     }
 
     public ImmutableArray<CharacterFieldKey> GetChangedFields(CharacterSyncSnapshot baseline,
@@ -264,24 +256,9 @@ internal sealed class CharacterSyncAlgebra
                 continue;
             }
 
-            // Files are unique in that they're realized all together through one player-owned Penumbra collection,
-            // even for pets, minions, and the like.
-            // So we need to check all object kinds to see if the *player* ObjectKind realization is superseded.
-            if (field.IsFile)
+            foreach (var objectKind in field.PlayerRealizationKinds)
             {
-                foreach (ObjectKind objectKind in PairTrackedObjectKinds.All)
-                {
-                    if (!field.GetValue(current, objectKind).SemanticallyEquals(field.GetValue(baseline, objectKind)))
-                    {
-                        return true;
-                    }
-                }
-            }
-            else
-            {
-                // Non-files are realized via their own respective handlers, so we only need consider the Player.
-                if (!field.GetValue(current, ObjectKind.Player)
-                        .SemanticallyEquals(field.GetValue(baseline, ObjectKind.Player)))
+                if (!field.GetValue(current, objectKind).SemanticallyEquals(field.GetValue(baseline, objectKind)))
                 {
                     return true;
                 }
@@ -289,6 +266,31 @@ internal sealed class CharacterSyncAlgebra
         }
 
         return false;
+    }
+
+    public bool IsPlayerFieldCurrent(CharacterSyncPatch acknowledged, CharacterSyncSnapshot expected, PairChangeType type)
+    {
+        if (!_fieldsByType.TryGetValue(type, out var field))
+            return false;
+
+        bool found = false;
+        foreach (var kind in field.PlayerRealizationKinds)
+        {
+            var value = field.GetValue(expected, kind);
+            if (acknowledged.TryGetValue(new CharacterFieldKey(type, kind), out var applied))
+            {
+                if (!applied.SemanticallyEquals(value))
+                    return false;
+
+                found = true;
+            }
+            else if (!value.IsEmpty)
+            {
+                return false;
+            }
+        }
+
+        return found;
     }
 
     private static CharacterSyncPatch Patch(Dictionary<CharacterFieldKey, CharacterFieldValue> values)

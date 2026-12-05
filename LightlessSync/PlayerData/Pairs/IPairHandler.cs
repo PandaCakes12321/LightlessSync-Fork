@@ -9,7 +9,7 @@ public interface IPairHandler : IPairPerformanceSubject
     bool Initialized { get; }
     bool IsVisible { get; }
     bool ScheduledForDeletion { get; }
-    long LastAppliedDataBytes { get; }
+    ValueTask<long> GetLastAppliedDataBytesAsync();
     PairTriangleMetrics? Triangles { get; }
     new string? PlayerName { get; }
     string PlayerNameHash { get; }

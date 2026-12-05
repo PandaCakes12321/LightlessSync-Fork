@@ -1,6 +1,6 @@
+using ASCF;
 using ASCF.Lz4;
 using LightlessSync.FileFormats.Ascf;
-using LightlessSync.FileFormats.Shared;
 using LightlessSync.Services.Diagnostics;
 using LightlessSync.Services.Diagnostics.Profiling;
 using LightlessSync.Utils;
@@ -88,7 +88,7 @@ public static class FileCacheHashService
     {
         if (TryReadStableFile(
                 filePath,
-                stream => Crypto.ComputeStreamHash(stream, algorithm, cancellationToken),
+                Crypto.GetStreamHasher(algorithm),
                 out var hash,
                 out var file,
                 cancellationToken))
@@ -124,7 +124,7 @@ public static class FileCacheHashService
         CancellationToken cancellationToken = default)
     {
         using var slot = HashSlot.Enter(cancellationToken);
-        return TryReadStableFile(filePath, stream => Crypto.ComputeStreamHashes(stream, cancellationToken),
+        return TryReadStableFile(filePath, Crypto.ComputeStreamHashes,
             out hashes, out file, cancellationToken);
     }
 
@@ -160,7 +160,7 @@ public static class FileCacheHashService
 
     internal static bool TryReadStableFile<T>(
         string filePath,
-        Func<Stream, T> compute,
+        Func<Stream, long, CancellationToken, T> compute,
         out T result,
         out FileGenerationSnapshot snapshot,
         CancellationToken cancellationToken)
@@ -175,7 +175,7 @@ public static class FileCacheHashService
             using var stream = Crypto.OpenFileForHashing(filePath);
             var before = FileGenerationSnapshot.Read(stream.SafeFileHandle);
 
-            result = compute(stream);
+            result = compute(stream, before.Length, cancellationToken);
 
             // Check the current path while the original handle is still open.
             if (before.IsCurrent(filePath))
@@ -234,20 +234,26 @@ public static class FileCacheHashService
     /// <summary> compute the raw content hash from a wrapped lz4 file </summary>
     public static async Task<string> ComputeWrappedLz4FileHashAsync(string compressedFilePath, Crypto.HashAlgo algo, CancellationToken token)
     {
-        var info = new FileInfo(compressedFilePath);
-        var header = await WrappedLz4FileFormat
-            .TryReadHeaderAsync(compressedFilePath, info.Length, ClientAscfOptions.Lz4.BufferSize, ClientAscfOptions.Lz4, token)
-            .ConfigureAwait(false)
-            ?? throw new InvalidDataException("Wrapped LZ4 header is invalid.");
         var algorithm = ClientAscfOptions.GetRawHashAlgorithm(algo);
+        var stream = OpenWrappedLz4ForHashing(compressedFilePath);
+        await using (stream.ConfigureAwait(false))
+            return await ComputeWrappedLz4StreamHashAsync(stream, stream.Length, algorithm, token).ConfigureAwait(false);
+    }
+
+    internal static FileStream OpenWrappedLz4ForHashing(string path, long? lengthHint = null)
+    {
+        int bufferSize = ClientAscfOptions.Lz4FileHashing.BufferSize;
+        if (lengthHint is > 0)
+            bufferSize = (int)Math.Min(Math.Max(lengthHint.Value, 4096), bufferSize);
+
+        return new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read, bufferSize, FileOptions.Asynchronous);
+    }
+
+    internal static async ValueTask<string> ComputeWrappedLz4StreamHashAsync(
+        Stream stream, long length, AscfRawHashAlgorithms algorithm, CancellationToken token)
+    {
         var result = await WrappedLz4FileFormat
-            .ComputeRawHashesAsync(
-                compressedFilePath,
-                header,
-                algorithm,
-                ClientAscfOptions.Lz4.BufferSize,
-                ClientAscfOptions.Lz4.CopyBufferSize,
-                token)
+            .ComputeRawHashesAsync(stream, length, algorithm, ClientAscfOptions.Lz4FileHashing, token)
             .ConfigureAwait(false);
 
         return result.Hashes.RequireHash(algorithm);
@@ -263,5 +269,5 @@ public static class FileCacheHashService
 
     /// <summary> compute the hash for raw file content bytes </summary>
     public static string ComputeRawBufferHash(ReadOnlySpan<byte> data, Crypto.HashAlgo algo)
-        => FileContentHash.ComputeBufferHash(data, algo);
+        => Crypto.ComputeHash(data, algo);
 }

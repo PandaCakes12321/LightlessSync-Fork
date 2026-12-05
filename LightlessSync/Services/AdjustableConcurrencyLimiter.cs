@@ -31,6 +31,13 @@ public sealed class AdjustableConcurrencyLimiter : IDisposable
     public int CurrentLimit
         => Volatile.Read(ref _currentLimit);
 
+    internal bool HasUnqueuedCapacity(int maxActive)
+    {
+        int free = _semaphore.CurrentCount;
+        return !IsDisposed && free > 0 && Volatile.Read(ref _pendingWaits) == 0
+            && CurrentLimit + Volatile.Read(ref _pendingReductions) - free < maxActive;
+    }
+
     internal ConcurrencyLimiterSnapshot GetSnapshot()
         => _metrics.Snapshot(CurrentLimit);
 
@@ -56,6 +63,16 @@ public sealed class AdjustableConcurrencyLimiter : IDisposable
             {
                 return ValueTask.FromCanceled<IAsyncDisposable>(token);
             }
+        }
+    }
+
+    internal Releaser? TryAcquireUnqueued(int maxActive = int.MaxValue)
+    {
+        lock (_limitLock)
+        {
+            if (!HasUnqueuedCapacity(maxActive) || !_semaphore.Wait(0, CancellationToken.None))
+                return null;
+            return IsDisposed ? null : CreateReleaser(Stopwatch.GetTimestamp());
         }
     }
 
@@ -99,6 +116,11 @@ public sealed class AdjustableConcurrencyLimiter : IDisposable
             return NoopReleaser.Instance;
         }
 
+        return CreateReleaser(waitStarted);
+    }
+
+    private Releaser CreateReleaser(long waitStarted)
+    {
         _metrics.Acquired(waitStarted);
         return new Releaser(this);
     }
@@ -216,13 +238,15 @@ public sealed class AdjustableConcurrencyLimiter : IDisposable
         }
     }
 
-    private sealed class Releaser(AdjustableConcurrencyLimiter owner) : IAsyncDisposable
+    internal sealed class Releaser(AdjustableConcurrencyLimiter owner) : IDisposable, IAsyncDisposable
     {
         private AdjustableConcurrencyLimiter? _owner = owner;
 
+        public void Dispose() => Interlocked.Exchange(ref _owner, null)?.Release();
+
         public ValueTask DisposeAsync()
         {
-            Interlocked.Exchange(ref _owner, null)?.Release();
+            Dispose();
             return ValueTask.CompletedTask;
         }
     }

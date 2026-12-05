@@ -1,3 +1,5 @@
+using System.Runtime.InteropServices;
+
 namespace LightlessSync.FileCache;
 
 /// <summary>
@@ -23,6 +25,8 @@ public sealed class CacheLeaseRegistry
             _owner = owner;
             _hashes = hashes;
         }
+
+        internal ReadOnlySpan<string> Hashes => _hashes;
 
         public void Dispose()
         {
@@ -68,7 +72,6 @@ public sealed class CacheLeaseRegistry
         private readonly CacheLeaseRegistry _owner;
         private readonly bool _ignoreLeases;
         private readonly Dictionary<string, CacheEvictionReservation?> _reservations = new(StringComparer.Ordinal);
-        private readonly HashSet<string> _skippedHashes = new(StringComparer.Ordinal);
         private bool _disposed;
 
         internal CacheEvictionBatch(CacheLeaseRegistry owner, bool ignoreLeases)
@@ -77,7 +80,9 @@ public sealed class CacheLeaseRegistry
             _ignoreLeases = ignoreLeases;
         }
 
-        internal IReadOnlySet<string> SkippedHashes => _skippedHashes;
+        internal int SkippedHashCount { get; private set; }
+        internal IEnumerable<string> SkippedHashes
+            => _reservations.Where(static entry => entry.Value is null).Select(static entry => entry.Key);
 
         internal bool TryReserve(string? hash)
         {
@@ -93,15 +98,13 @@ public sealed class CacheLeaseRegistry
                 return existing is not null;
             }
 
-            var reservation = _owner.TryBeginEviction(normalizedHash, _ignoreLeases);
+            var reservation = _owner.TryBeginNormalizedEviction(normalizedHash, _ignoreLeases);
             _reservations.Add(normalizedHash, reservation);
-            if (reservation is null)
-            {
-                _skippedHashes.Add(normalizedHash);
-                return false;
-            }
+            if (reservation is not null)
+                return true;
 
-            return true;
+            SkippedHashCount++;
+            return false;
         }
 
         public void Dispose()
@@ -124,48 +127,37 @@ public sealed class CacheLeaseRegistry
     private readonly Lock _sync = new();
     private readonly Dictionary<string, HashState> _states = new(StringComparer.Ordinal);
 
-    internal async Task<CacheLease> AcquireAsync(
+    internal Task<CacheLease> AcquireAsync(
         IEnumerable<string> hashes,
         CancellationToken cancellationToken = default)
+        => AcquireAsync(hashes, cancellationToken, skipInvalid: false);
+
+    internal Task<CacheLease> AcquireValidHashesAsync(IEnumerable<string?> candidates, CancellationToken cancellationToken)
+        => AcquireAsync(candidates, cancellationToken, skipInvalid: true);
+
+    private async Task<CacheLease> AcquireAsync(IEnumerable<string?> hashes, CancellationToken cancellationToken, bool skipInvalid)
     {
-        var normalizedHashes = NormalizeHashes(hashes);
+        var normalizedHashes = NormalizeHashes(hashes, skipInvalid);
 
         while (true)
         {
             cancellationToken.ThrowIfCancellationRequested();
-            Task[] blockers;
+            List<Task>? blockers = null;
             lock (_sync)
             {
-                HashSet<Task>? pendingEvictions = null;
                 foreach (var hash in normalizedHashes)
                 {
                     if (_states.TryGetValue(hash, out var state)
                         && state.EvictionCompletion is { } completion)
-                    {
-                        (pendingEvictions ??= []).Add(completion.Task);
-                    }
+                        (blockers ??= []).Add(completion.Task);
                 }
 
-                blockers = pendingEvictions is null ? [] : [.. pendingEvictions];
-
-                if (blockers.Length == 0)
-                {
-                    foreach (var hash in normalizedHashes)
-                    {
-                        if (!_states.TryGetValue(hash, out var state))
-                        {
-                            state = new HashState();
-                            _states.Add(hash, state);
-                        }
-
-                        state.LeaseCount++;
-                    }
-
-                    return new CacheLease(this, normalizedHashes);
-                }
+                if (blockers is null)
+                    return LeaseHashes(normalizedHashes);
             }
 
-            await Task.WhenAll(blockers).WaitAsync(cancellationToken).ConfigureAwait(false);
+            await (blockers.Count == 1 ? blockers[0] : Task.WhenAll(blockers))
+                .WaitAsync(cancellationToken).ConfigureAwait(false);
         }
     }
 
@@ -188,19 +180,21 @@ public sealed class CacheLeaseRegistry
                 }
             }
 
-            foreach (var hash in normalizedHashes)
-            {
-                if (!_states.TryGetValue(hash, out var state))
-                {
-                    state = new HashState();
-                    _states.Add(hash, state);
-                }
-
-                state.LeaseCount++;
-            }
-
-            return new CacheLease(this, normalizedHashes);
+            return LeaseHashes(normalizedHashes);
         }
+    }
+
+    private CacheLease LeaseHashes(string[] hashes)
+    {
+        foreach (var hash in hashes)
+            GetOrAddHashState(hash).LeaseCount++;
+        return new CacheLease(this, hashes);
+    }
+
+    private HashState GetOrAddHashState(string hash)
+    {
+        ref var state = ref CollectionsMarshal.GetValueRefOrAddDefault(_states, hash, out _);
+        return state ??= new HashState();
     }
 
     internal CacheEvictionReservation? TryBeginEviction(string hash, bool ignoreLeases = false)
@@ -210,14 +204,14 @@ public sealed class CacheLeaseRegistry
             return null;
         }
 
+        return TryBeginNormalizedEviction(normalizedHash, ignoreLeases);
+    }
+
+    private CacheEvictionReservation? TryBeginNormalizedEviction(string hash, bool ignoreLeases)
+    {
         lock (_sync)
         {
-            if (!_states.TryGetValue(normalizedHash, out var state))
-            {
-                state = new HashState();
-                _states.Add(normalizedHash, state);
-            }
-
+            var state = GetOrAddHashState(hash);
             if ((!ignoreLeases && state.LeaseCount != 0) || state.EvictionCompletion is not null)
             {
                 return null;
@@ -226,7 +220,7 @@ public sealed class CacheLeaseRegistry
             var completion = new TaskCompletionSource(
                 TaskCreationOptions.RunContinuationsAsynchronously);
             state.EvictionCompletion = completion;
-            return new CacheEvictionReservation(this, normalizedHash, completion);
+            return new CacheEvictionReservation(this, hash, completion);
         }
     }
 
@@ -244,22 +238,23 @@ public sealed class CacheLeaseRegistry
         }
     }
 
-    private static string[] NormalizeHashes(IEnumerable<string> hashes)
+    private static string[] NormalizeHashes(IEnumerable<string?> hashes, bool skipInvalid = false)
     {
         HashSet<string> normalized = new(StringComparer.Ordinal);
         foreach (var hash in hashes)
         {
             if (!FileCacheKey.TryNormalizeHash(hash, out var normalizedHash))
             {
+                if (skipInvalid)
+                    continue;
+
                 throw new ArgumentException("Cache leases require 40- or 64-character hexadecimal hashes.", nameof(hashes));
             }
 
             normalized.Add(normalizedHash);
         }
 
-        string[] hashesArray = [.. normalized];
-        Array.Sort(hashesArray, StringComparer.Ordinal);
-        return hashesArray;
+        return [.. normalized];
     }
 
     private void Release(string[] hashes)

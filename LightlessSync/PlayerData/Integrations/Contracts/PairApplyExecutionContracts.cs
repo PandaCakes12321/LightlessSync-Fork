@@ -101,8 +101,7 @@ internal sealed class PairApplyTargetContext(
     IPairTargetEffectAdmission effectAdmission,
     PairIntegrationEffectReceipts effectReceipts,
     string? targetDisplayName = null,
-    PairPenumbraSession? penumbraSession = null,
-    Action<PairTarget, PairChangeType>? captureRedrawBaseline = null)
+    PairPenumbraSession? penumbraSession = null)
 {
     private readonly IPairTargetEffectAdmission _effectAdmission = effectAdmission;
 
@@ -122,11 +121,8 @@ internal sealed class PairApplyTargetContext(
     public PairPenumbraSession? PenumbraSession { get; } = penumbraSession;
     public CancellationToken CancellationToken { get; } = cancellationToken;
 
-    /// <summary> captures redraw ordering inside target validation immediately before sync apply </summary>
-    /// <param name="target"> actor admitted by the current target validation </param>
-    /// <param name="cause"> field about to mutate the actor or its Penumbra state </param>
-    public void CaptureRedrawBaseline(PairTarget target, PairChangeType cause)
-        => captureRedrawBaseline?.Invoke(target, cause);
+    /// <summary> Validates captured local file preferences immediately before Penumbra changes the mod paths. </summary>
+    public Func<bool>? CanWriteModPaths { get; init; }
 
     public bool IsHandlerLifetimeCurrent()
     {

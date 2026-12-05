@@ -53,7 +53,7 @@ public sealed partial class FileCacheManager
     {
         CacheInventory inventory = CacheInventory;
         if (!force && (DateTime.UtcNow - _lastUsageCheckpointUtc < UsageCheckpointInterval
-                || ShouldDeferCheckpointForDownloads()))
+                || HasDownloadActivity()))
             return;
         RestoreCacheUsage(token);
         CacheInventory.State state = inventory.Snapshot;

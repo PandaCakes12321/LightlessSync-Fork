@@ -18,11 +18,13 @@ internal interface IServerInfoBarEntry
 
     void Register(IDtrBar bar);
 
-    void Update(AtkUnitBasePtr addon, LightlessConfig config);
+    void Update(LightlessConfig config);
+
+    void RefreshNativeTooltip(AtkUnitBasePtr addon);
 
     void Hide(AtkUnitBasePtr addon);
 
-    void Remove();
+    void Remove(AtkUnitBasePtr addon = default);
 }
 
 internal abstract class ServerInfoBarEntry<TState>(string title) : IServerInfoBarEntry where TState : struct, IEquatable<TState>
@@ -51,32 +53,39 @@ internal abstract class ServerInfoBarEntry<TState>(string title) : IServerInfoBa
         _entry = entry;
     }
 
-    public void Update(AtkUnitBasePtr addon, LightlessConfig config)
+    public void Update(LightlessConfig config)
     {
-        if (_entry is null)
+        if (_entry is not { } entry)
             return;
         _config = config;
-        if (!_entry.Shown)
-            _entry.Shown = true;
-        if (_entry.UserHidden)
-            return;
-
-        var state = ReadState(config);
-        if (_state is not { } previous || !state.Equals(previous))
+        if (!entry.UserHidden)
         {
-            var next = Format(state);
-            if (_state is null || !string.Equals(next.Text, _content.Text, StringComparison.Ordinal) || next.Colors != _content.Colors)
-                _entry.Text = next.Colors.Format(next.Text);
-            if (_state is null || !string.Equals(next.Tooltip, _content.Tooltip, StringComparison.Ordinal))
+            var state = ReadState(config);
+            if (_state is not { } previous || !state.Equals(previous))
             {
-                _entry.Tooltip = (SeString)next.Tooltip;
-                _refreshTooltip = _state.HasValue;
+                var next = Format(state);
+                if (!string.Equals(next.Text, _content.Text, StringComparison.Ordinal) || next.Colors != _content.Colors)
+                    entry.Text = next.Colors.Format(next.Text);
+                if (!string.Equals(next.Tooltip, _content.Tooltip, StringComparison.Ordinal))
+                {
+                    entry.Tooltip = (SeString)next.Tooltip;
+                    _refreshTooltip = _state.HasValue;
+                }
+                _content = next;
+                _state = state;
             }
-            _content = next;
-            _state = state;
         }
-        if (_refreshTooltip)
-            _refreshTooltip = !ServerInfoBarTooltip.TryUpdate(addon, _entry, _entry.Tooltip);
+        if (!entry.Shown)
+            entry.Shown = true;
+    }
+
+    public void RefreshNativeTooltip(AtkUnitBasePtr addon)
+    {
+        if (_refreshTooltip && _entry is { } entry)
+        {
+            _refreshTooltip = false;
+            _refreshTooltip = !ServerInfoBarTooltip.TryUpdate(addon, entry, entry.Tooltip);
+        }
     }
 
     private void HandleClick(DtrInteractionEvent interaction)
@@ -87,30 +96,34 @@ internal abstract class ServerInfoBarEntry<TState>(string title) : IServerInfoBa
 
     public void Hide(AtkUnitBasePtr addon)
     {
-        if (_entry is not { Shown: true })
+        if (_entry is not { } entry)
             return;
 
-        ServerInfoBarTooltip.TryUpdate(addon, _entry, null);
-        _entry.Shown = false;
-        ClearContent();
-    }
-
-    public void Remove()
-    {
-        if (_entry is null)
-            return;
-
-        _entry.OnClick = null;
-        _entry.Remove();
-        _entry = null;
-        ClearContent();
-    }
-
-    private void ClearContent()
-    {
+        bool wasShown = entry.Shown;
+        if (wasShown)
+            entry.Shown = false;
         _config = null;
         _state = null;
         _content = default;
         _refreshTooltip = false;
+        if (wasShown && addon.Address != 0)
+            ServerInfoBarTooltip.TryUpdate(addon, entry, null);
+    }
+
+    public void Remove(AtkUnitBasePtr addon = default)
+    {
+        if (_entry is not { } entry)
+            return;
+
+        try
+        {
+            Hide(addon);
+        }
+        finally
+        {
+            _entry = null;
+            entry.OnClick = null;
+            entry.Remove();
+        }
     }
 }

@@ -90,7 +90,7 @@ namespace LightlessSync.UI
             ImGui.TextUnformatted("Report abuse through the");
             ImGui.SameLine();
             _widgets.Link("Lightless Discord", "https://discord.gg/Lightless");
-            _widgets.SupportLink("Guidelines", "https://docs.lightless-sync.org/sync-guidelines/", FontAwesomeIcon.Tasks);
+            _widgets.SupportLink("Guidelines", UiSharedService.SyncGuidelinesUrl, FontAwesomeIcon.Tasks);
             _widgets.SupportLink("Website", "https://lightless-sync.org/", FontAwesomeIcon.Globe);
             _widgets.SupportLink("Documentation", "https://docs.lightless-sync.org/", FontAwesomeIcon.BookOpen);
             ImGui.Separator();

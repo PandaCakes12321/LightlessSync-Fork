@@ -70,7 +70,7 @@ public class SyncshellAdminUI : WindowMediatorSubscriberBase
 
     // Prune settings fields
     private Task<GroupPruneSettingsDto>? _pruneSettingsTask;
-    private bool _pruneSettingsLoaded;
+    private bool? _pruneSettingsAvailable;
     private bool _autoPruneEnabled;
     private int _autoPruneDays = 14;
     private Task? _pruneSettingsSaveTask;
@@ -481,31 +481,16 @@ public class SyncshellAdminUI : WindowMediatorSubscriberBase
         UiSharedService.TextWrapped("Automatic prune (server-side scheduled cleanup of inactive users).");
         CompletePruneSettingsSave();
 
-        _pruneSettingsTask ??= _apiController.GroupGetPruneSettings(new GroupDto(GroupFullInfo.Group));
-
-        if (!_pruneSettingsLoaded)
+        switch (PollAutoPruneSettings())
         {
-            if (!_pruneSettingsTask!.IsCompleted)
-            {
+            case null:
                 UiSharedService.ColorTextWrapped("Loading prune settings from server...", ImGuiColors.DalamudGrey);
                 return;
-            }
-
-            if (_pruneSettingsTask.IsFaulted || _pruneSettingsTask.IsCanceled)
-            {
-                _ = _pruneSettingsTask.Exception;
+            case false:
                 UiSharedService.ColorTextWrapped("Failed to load auto-prune settings.", UIColors.Get("DimRed"));
-                _pruneSettingsTask = null;
-                _pruneSettingsLoaded = false;
+                if (_uiSharedService.IconTextButton(FontAwesomeIcon.Retweet, "Retry Auto-Prune Settings"))
+                    _pruneSettingsAvailable = null;
                 return;
-            }
-
-            var dto = _pruneSettingsTask.GetAwaiter().GetResult();
-
-            _autoPruneEnabled = dto.AutoPruneEnabled && dto.AutoPruneDays > 0;
-            _autoPruneDays = dto.AutoPruneDays > 0 ? dto.AutoPruneDays : 14;
-
-            _pruneSettingsLoaded = true;
         }
 
         using (ImRaii.Disabled(_pruneSettingsSaveTask is not null))
@@ -546,6 +531,25 @@ public class SyncshellAdminUI : WindowMediatorSubscriberBase
         {
             UiSharedService.ColorTextWrapped(_pruneSettingsSaveError, UIColors.Get("DimRed"));
         }
+    }
+
+    private bool? PollAutoPruneSettings()
+    {
+        if (_pruneSettingsAvailable.HasValue)
+            return _pruneSettingsAvailable;
+
+        var task = _pruneSettingsTask ??= _apiController.GroupGetPruneSettings(new GroupDto(GroupFullInfo.Group));
+        if (!task.IsCompleted)
+            return null;
+
+        _pruneSettingsTask = null;
+        _ = task.Exception;
+        if (!task.IsCompletedSuccessfully || task.Result is not { } settings)
+            return _pruneSettingsAvailable = false;
+
+        _autoPruneEnabled = settings.AutoPruneEnabled && settings.AutoPruneDays > 0;
+        _autoPruneDays = settings.AutoPruneDays > 0 ? settings.AutoPruneDays : 14;
+        return _pruneSettingsAvailable = true;
     }
 
     private void DrawProfile()

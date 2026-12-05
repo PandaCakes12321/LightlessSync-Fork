@@ -8,14 +8,6 @@ using Microsoft.Extensions.Logging;
 
 namespace LightlessSync.Interop.Ipc;
 
-/// <summary>Reports whether a redraw request failed, was unnecessary, or was sent.</summary>
-internal enum PenumbraRedrawOperationResult
-{
-    Failed,
-    Skipped,
-    Applied
-}
-
 public class RedrawManager(
     LightlessMediator lightlessMediator,
     ActorDrawReadinessService actorDrawReadiness)
@@ -24,33 +16,12 @@ public class RedrawManager(
     private readonly Lock _disposalLock = new();
     private CancellationTokenSource _disposalCts = new();
 
-    public async Task RunWithRedrawSlotAsync(Func<CancellationToken, Task> action, CancellationToken token)
-    {
-        using var cancellation = CreateRedrawCancellation(token);
-        using (OperationTimingProfile.MeasureCurrent("redraw.slot_wait"))
-        {
-            await _redrawSemaphore.WaitAsync(cancellation.Token).ConfigureAwait(false);
-        }
-
-        try
-        {
-            cancellation.Token.ThrowIfCancellationRequested();
-            await action(cancellation.Token).ConfigureAwait(false);
-        }
-        finally
-        {
-            _redrawSemaphore.Release();
-        }
-    }
-
-    public async Task<TResult> RunWithRedrawSlotAsync<TResult>(Func<CancellationToken, Task<TResult>> action,
+    internal async Task<TResult> RunWithRedrawSlotAsync<TResult>(Func<CancellationToken, Task<TResult>> action,
         CancellationToken token)
     {
         using var cancellation = CreateRedrawCancellation(token);
         using (OperationTimingProfile.MeasureCurrent("redraw.slot_wait"))
-        {
             await _redrawSemaphore.WaitAsync(cancellation.Token).ConfigureAwait(false);
-        }
 
         try
         {
@@ -63,115 +34,95 @@ public class RedrawManager(
         }
     }
 
-    public Task PenumbraRedrawInternalAsync(
-        ILogger logger,
-        GameObjectHandler handler,
-        Guid applicationId,
-        Action<ICharacter> action,
-        CancellationToken token)
-        => PenumbraRedrawInternalAsync(
-            logger,
-            handler,
-            applicationId,
-            character =>
-            {
-                action(character);
-                return true;
-            },
-            token);
+    internal Task<bool> RunLocalRedrawAsync(ILogger logger, GameObjectHandler handler,
+        Func<ICharacter, bool> action, CancellationToken token)
+        => RunWithRedrawSlotAsync(redrawToken =>
+            ExecuteRedrawAsync(logger, handler, action, redrawToken, trackDrawCompletion: false), token);
 
-    public async Task<bool> PenumbraRedrawInternalAsync(
-        ILogger logger,
-        GameObjectHandler handler,
-        Guid applicationId,
-        Func<ICharacter, bool> action,
-        CancellationToken token)
+    internal async Task<bool> RunPairRedrawAsync(ILogger logger, GameObjectHandler handler,
+        Func<ICharacter, bool> action, CancellationToken token)
     {
-        var result = await PenumbraRedrawInternalAsync(
-                logger,
-                handler,
-                applicationId,
-                character => action(character)
-                    ? PenumbraRedrawOperationResult.Applied
-                    : PenumbraRedrawOperationResult.Failed,
-                token)
+        using var cancellation = CreateRedrawCancellation(token);
+        return await ExecuteRedrawAsync(logger, handler, action, cancellation.Token, trackDrawCompletion: true)
             .ConfigureAwait(false);
-        return result != PenumbraRedrawOperationResult.Failed;
     }
 
-    internal async Task<PenumbraRedrawOperationResult> PenumbraRedrawInternalAsync(
-        ILogger logger,
-        GameObjectHandler handler,
-        Guid applicationId,
-        Func<ICharacter, PenumbraRedrawOperationResult> action,
-        CancellationToken token)
+    private async Task<bool> ExecuteRedrawAsync(ILogger logger, GameObjectHandler handler,
+        Func<ICharacter, bool> action, CancellationToken token, bool trackDrawCompletion)
     {
         var redrawId = Guid.NewGuid();
+        PendingActorRedraw? trackedRedraw = null;
         lightlessMediator.Publish(new PenumbraStartRedrawMessage(redrawId, handler.Address));
 
         try
         {
-            using var disposalCancellation = CreateRedrawCancellation(token);
-            var disposalToken = disposalCancellation.Token;
-            using var actionCts = CancellationTokenSource.CreateLinkedTokenSource(disposalToken);
-            actionCts.CancelAfter(TimeSpan.FromSeconds(15));
-
-            var operationResult = PenumbraRedrawOperationResult.Failed;
+            const int requestTimeoutMs = 15000;
+            const int completionTimeoutMs = 30000;
+            bool requested = false;
             bool invoked;
             using (OperationTimingProfile.MeasureCurrent("redraw.invoke_wait"))
             {
-                invoked = await actorDrawReadiness
-                    .InvokeOnFrameworkWhenNotDrawingAsync(
-                        logger,
-                        handler,
-                        applicationId,
-                        character => operationResult = action(character),
-                        15000,
-                        actionCts.Token)
+                invoked = await actorDrawReadiness.InvokeOnFrameworkWhenNotDrawingAsync(logger, handler,
+                        RequestOnFrameworkThread, requestTimeoutMs, token,
+                        accelerateRedraw: trackDrawCompletion)
                     .ConfigureAwait(false);
             }
 
-            if (!invoked || operationResult == PenumbraRedrawOperationResult.Failed)
-            {
-                actionCts.Token.ThrowIfCancellationRequested();
-                if (!invoked)
-                {
-                    logger.LogDebug("[{applicationId}] Redraw action skipped because target was unavailable or still drawing for {handler}", applicationId, handler);
-                }
-
-                return PenumbraRedrawOperationResult.Failed;
-            }
-
-            if (operationResult == PenumbraRedrawOperationResult.Applied
-                && !disposalToken.IsCancellationRequested)
-            {
-                bool drawCompleted;
-                using (OperationTimingProfile.MeasureCurrent("redraw.post_wait"))
-                {
-                    drawCompleted = await actorDrawReadiness
-                        .WaitUntilNotDrawingAsync(
-                            logger,
-                            handler,
-                            applicationId,
-                            ActorDrawReadinessService.ActorDrawWaitOptions.AfterMutation(30000),
-                            disposalToken)
-                        .ConfigureAwait(false);
-                }
-
-                if (!drawCompleted)
-                {
-                    disposalToken.ThrowIfCancellationRequested();
-                    logger.LogDebug("[{applicationId}] Redraw draw wait did not complete for {handler}", applicationId, handler);
-                    return PenumbraRedrawOperationResult.Failed;
-                }
-            }
-
-            disposalToken.ThrowIfCancellationRequested();
             token.ThrowIfCancellationRequested();
-            return operationResult;
+            if (!invoked || !requested)
+            {
+                if (logger.IsEnabled(LogLevel.Debug))
+                    logger.LogDebug("[{redrawId}] Redraw did not start for {handler} (admitted={admitted})", redrawId, handler, invoked);
+                return false;
+            }
+
+            if (!trackDrawCompletion && logger.IsEnabled(LogLevel.Trace))
+                logger.LogTrace("[{redrawId}] Requested local redraw for {handler}", redrawId, handler);
+
+            bool drawCompleted;
+            using (OperationTimingProfile.MeasureCurrent("redraw.post_wait"))
+            {
+                drawCompleted = trackedRedraw is { } tracked
+                    ? await tracked.WaitForCompletionAsync(TimeSpan.FromMilliseconds(completionTimeoutMs)).ConfigureAwait(false)
+                    : await actorDrawReadiness.WaitUntilNotDrawingAsync(logger, handler,
+                        ActorDrawReadinessService.ActorDrawWaitOptions.AfterMutation(completionTimeoutMs), token)
+                        .ConfigureAwait(false);
+            }
+
+            token.ThrowIfCancellationRequested();
+            if (!drawCompleted && logger.IsEnabled(LogLevel.Debug))
+                logger.LogDebug("[{redrawId}] Redraw wait did not complete for {handler}", redrawId, handler);
+            return drawCompleted;
+
+            void RequestOnFrameworkThread(ICharacter character, GameObjectHandler.ObjectIdentity readyTarget)
+            {
+                if (!trackDrawCompletion)
+                {
+                    requested = action(character);
+                    return;
+                }
+
+                var pending = actorDrawReadiness.TryTrackRedraw(handler, readyTarget, token);
+                if (pending is null)
+                    return;
+
+                try
+                {
+                    requested = action(character);
+                    if (requested)
+                        trackedRedraw = pending;
+                }
+                finally
+                {
+                    if (!requested)
+                        actorDrawReadiness.StopTrackingRedraw(pending);
+                }
+            }
         }
         finally
         {
+            if (trackedRedraw is not null)
+                actorDrawReadiness.StopTrackingRedraw(trackedRedraw);
             lightlessMediator.Queue(new PenumbraEndRedrawMessage(redrawId), executionGuard: null);
         }
     }

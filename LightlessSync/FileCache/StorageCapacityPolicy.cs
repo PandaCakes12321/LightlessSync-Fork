@@ -51,18 +51,8 @@ internal static class StorageCapacityPolicy
         return Math.Clamp(totalSizeBytes / 100, MinimumSafetyReserveBytes, MaximumSafetyReserveBytes);
     }
 
-    public static long EstimateDownloadWorkingSet(
-        IEnumerable<(long EncodedBytes, long RawBytes)> transfers)
-    {
-        var total = 0L;
-        foreach (var (encodedBytes, rawBytes) in transfers)
-        {
-            total = SaturatingAdd(total, Math.Max(0, encodedBytes));
-            total = SaturatingAdd(total, Math.Max(0, rawBytes));
-        }
-
-        return total;
-    }
+    internal static long AddDownloadWorkingSet(long total, long encodedBytes, long rawBytes)
+        => SaturatingAdd(SaturatingAdd(total, encodedBytes), rawBytes);
 
     public static CacheEvictionPlan CreateCacheEvictionPlan(
         long currentCacheSizeBytes,
@@ -89,7 +79,7 @@ internal static class StorageCapacityPolicy
             Math.Min(cacheLimitTarget, storageTarget));
     }
 
-    private static long SaturatingAdd(long left, long right)
+    internal static long SaturatingAdd(long left, long right)
     {
         if (right <= 0)
         {

@@ -3,6 +3,7 @@ using LightlessSync.FileCache;
 using LightlessSync.Services.TextureCompression;
 using LightlessSync.WebAPI.Files.Models;
 using Microsoft.Extensions.Caching.Memory;
+using System.Text;
 
 namespace LightlessSync.WebAPI.Files;
 
@@ -14,17 +15,17 @@ internal sealed class DownloadSourceHistory : IDisposable
     private readonly MemoryCache _cache = new(new MemoryCacheOptions { SizeLimit = 8192 });
     private static readonly MemoryCacheEntryOptions Entry = new() { Size = 1, SlidingExpiration = TimeSpan.FromHours(1) };
 
-    public void RememberTexture(string service, DownloadFileTransfer transfer, DownloadFileDerivedDto file, DownloadedTexture texture)
+    public void RememberTexture(string service, DownloadFileTransfer transfer, string? profile, long archiveSize, DownloadedTexture texture)
     {
         if (!TryGetRouteHashes(transfer, out var hash, out var other)
             || !string.Equals(texture.Hash, hash, StringComparison.Ordinal))
             return;
 
-        var profile = ProfileKey(file);
+        var profileKey = ProfileKey(profile);
         var published = new PublishedTexture(texture, other);
-        _cache.Set((service, profile, file.Size, hash, texture.Policy, TextureKey.Source), published, Entry);
+        _cache.Set((service, profileKey, archiveSize, hash, texture.Policy, TextureKey.Source), published, Entry);
         if (other is not null)
-            _cache.Set((service, profile, file.Size, other, texture.Policy, TextureKey.Alias), published, Entry);
+            _cache.Set((service, profileKey, archiveSize, other, texture.Policy, TextureKey.Alias), published, Entry);
     }
 
     public (string? AlternateHash, DownloadedTextureCandidates Textures) FindSources(string service, DownloadFileTransfer transfer,
@@ -34,8 +35,8 @@ internal sealed class DownloadSourceHistory : IDisposable
             return default;
         if (alternate is not null)
         {
-            _cache.Set((service, alternate), hash, Entry);
-            _cache.Set((service, hash), alternate, Entry);
+            RememberAlias(service, alternate, hash);
+            RememberAlias(service, hash, alternate);
         }
         var expectedSource = alternate ?? _cache.Get<string>((service, hash));
         if (alternate is null && expectedSource is not null && ConflictsWithRoute(service, expectedSource, hash))
@@ -43,9 +44,9 @@ internal sealed class DownloadSourceHistory : IDisposable
         if (file is null)
             return (expectedSource, default);
 
-        var profile = ProfileKey(file);
+        var profile = ProfileKey(file.Profile);
         var key = alternate is null ? TextureKey.Alias : TextureKey.Source;
-        return (expectedSource, new(Find(policy), policy.IsFull ? null : Find(Xubc7TextureOutputPolicy.Full)));
+        return (expectedSource, new(Find(policy), policy.IsFull ? null : Find(policy.FullSize)));
 
         DownloadedTexture? Find(Xubc7TextureOutputPolicy outputPolicy)
         {
@@ -62,25 +63,36 @@ internal sealed class DownloadSourceHistory : IDisposable
         }
     }
 
+    private void RememberAlias(string service, string lookupHash, string mappedHash)
+    {
+        object key = (service, lookupHash);
+        if (!string.Equals(_cache.Get<string>(key), mappedHash, StringComparison.Ordinal))
+            _cache.Set(key, mappedHash, Entry);
+    }
+
     private bool ConflictsWithRoute(string service, string hash, string alternate)
         => _cache.Get<string>((service, hash)) is { } known && !string.Equals(known, alternate, StringComparison.Ordinal);
 
-    private static string ProfileKey(DownloadFileDerivedDto file) => file.Profile?.Trim().ToUpperInvariant() ?? string.Empty;
+    private static string ProfileKey(string? profile) => profile?.Trim().ToUpperInvariant() ?? string.Empty;
 
     private static bool TryGetRouteHashes(DownloadFileTransfer transfer, out string hash, out string? alternate)
     {
         alternate = null;
         if (!FileCacheKey.TryNormalizeHash(transfer.Hash, out hash) || !transfer.CanBeTransferred)
             return false;
-        foreach (var route in transfer.QueueRouteHashes)
+        var routes = transfer.QueueRouteHashes;
+        for (var index = 0; index < routes.Count; ++index)
         {
-            if (!FileCacheKey.TryNormalizeHash(route, out var other))
+            var route = routes[index];
+            var trimmed = route.AsSpan().Trim();
+            var expected = trimmed.Length == hash.Length ? hash : alternate;
+            if (expected is null)
+            {
+                if (!FileCacheKey.TryNormalizeHash(route, out alternate))
+                    return false;
+            }
+            else if (!Ascii.EqualsIgnoreCase(trimmed, expected))
                 return false;
-            if (string.Equals(other, hash, StringComparison.Ordinal) || string.Equals(other, alternate, StringComparison.Ordinal))
-                continue;
-            if (other.Length == hash.Length || alternate is not null)
-                return false;
-            alternate = other;
         }
         return true;
     }

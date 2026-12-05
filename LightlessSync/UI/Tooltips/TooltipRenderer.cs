@@ -40,8 +40,9 @@ internal static class TooltipRenderer
         using var itemSpacing = ImRaii.PushStyle(ImGuiStyleVar.ItemSpacing, (spacing ?? new Vector2(8f, 3f)) * scale);
         using var colors = ImRaii.PushColor(ImGuiCol.Text, TextColor).Push(ImGuiCol.Separator, Rule);
 
+        // Set the next window size if a fixed width is provided
         if (width > 0f)
-            ImGui.SetNextWindowSizeConstraints(new Vector2(width, 0f), new Vector2(width, float.MaxValue));
+            ImGui.SetNextWindowSize(new Vector2(width, 0f));
         using var tooltip = ImRaii.Tooltip();
 
         if (tooltip.Alive)

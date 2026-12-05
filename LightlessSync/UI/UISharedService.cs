@@ -38,6 +38,8 @@ namespace LightlessSync.UI;
 
 public partial class UiSharedService : DisposableMediatorSubscriberBase
 {
+    internal const string SyncGuidelinesUrl = "https://docs.lightless-sync.org/sync-guidelines/";
+    internal const string WorldSyncLabel = "World Sync";
     public const string TooltipSeparator = "--SEP--";
     public static readonly ImGuiWindowFlags PopupWindowFlags = ImGuiWindowFlags.NoResize |
                                                ImGuiWindowFlags.NoScrollbar |
@@ -240,19 +242,20 @@ public partial class UiSharedService : DisposableMediatorSubscriberBase
         DrawLightlessTooltipText(text);
     }
 
+    private static readonly string[] ByteSizeSuffixes = ["B", "KB", "MB", "GB", "TB", "PB", "EB"];
+
     public static string ByteToString(long bytes, bool addSuffix = true)
     {
-        string[] suffix = { "B", "KB", "MB", "GB", "TB", "PB", "EB", "ZB", "YB"};
-        int i = 0;
-        double dblSByte = bytes;
+        int unit = 0;
+        double value = bytes;
 
-        while (dblSByte >= 1024 && i < suffix.Length - 1)
+        while (value >= 1024 && unit < ByteSizeSuffixes.Length - 1)
         {
-            dblSByte /= 1024.0;
-            i++;
+            value /= 1024.0;
+            unit++;
         }
 
-        return addSuffix ? $"{dblSByte:0.00} {suffix[i]}" : $"{dblSByte:0.00}";
+        return addSuffix ? $"{value:0.00} {ByteSizeSuffixes[unit]}" : $"{value:0.00}";
     }
 
     public readonly struct TabOption<T>
@@ -872,17 +875,15 @@ public partial class UiSharedService : DisposableMediatorSubscriberBase
 
     public static bool CheckboxWithBorder(string label, ref bool value, Vector4? borderColor = null, float borderThickness = 1.0f, float rounding = 3.0f)
     {
-        var pos = ImGui.GetCursorScreenPos();
-
+        var min = ImGui.GetCursorScreenPos();
         bool changed = ImGui.Checkbox(label, ref value);
-
-        var boxSize = ImGui.GetFrameHeight();
-        var min = pos;
-        var max = new Vector2(pos.X + boxSize, pos.Y + boxSize);
-
-        var col = ImGui.GetColorU32(borderColor ?? ImGuiColors.DalamudGrey);
-        ImGui.GetWindowDrawList().AddRect(min, max, col, rounding, ImDrawFlags.None, borderThickness);
-
+        var max = min + new Vector2(ImGui.GetFrameHeight());
+        var outset = new Vector2(borderThickness);
+        if (ImGui.IsRectVisible(min - outset, max + outset))
+        {
+            var color = ImGui.GetColorU32(borderColor ?? ImGuiColors.DalamudGrey);
+            ImGui.GetWindowDrawList().AddRect(min, max, color, rounding, ImDrawFlags.None, borderThickness);
+        }
         return changed;
     }
 
@@ -1966,9 +1967,9 @@ private static void SetOptionalContentStart(float? contentStartX)
         return _textureProvider.CreateFromImageAsync(imageData).Result;
     }
 
-    public Task<IDalamudTextureWrap> LoadImageAsync(byte[] imageData, CancellationToken token)
+    internal IDalamudTextureWrap LoadRawImage(RawImageSpecification specification, ReadOnlySpan<byte> pixels)
     {
-        return _textureProvider.CreateFromImageAsync(imageData, cancellationToken: token);
+        return _textureProvider.CreateFromRaw(specification, pixels);
     }
 
     public IDalamudTextureWrap? LoadImageOrNull(byte[] imageData)

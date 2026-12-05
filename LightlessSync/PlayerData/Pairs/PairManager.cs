@@ -134,14 +134,7 @@ public sealed class PairManager : DisposableMediatorSubscriberBase, IPairOutboun
         Mediator.Subscribe<ActorAddressReplacedMessage>(this, HandleActorAddressReplaced);
         Mediator.Subscribe<OwnedObjectSlotChangedMessage>(this, HandleOwnedObjectSlotChanged);
         Mediator.Subscribe<DrawObjectLinkedMessage>(this, HandleDrawObjectLinked);
-        Mediator.Subscribe<PenumbraRedrawMessage>(this, message =>
-        {
-            RouteActivePairHandlers(handler =>
-            {
-                if (handler.PlayerCharacter == message.Address)
-                    handler.InvalidateTriangles();
-            });
-        });
+        Mediator.Subscribe<PenumbraRedrawMessage>(this, HandlePenumbraRedraw);
         // A draw unlink also happens during an ordinary redraw, so it must not remove
         // the handler or its applied state. Actor address events report actual visibility loss.
         Mediator.Subscribe<FrameworkUpdateMessage>(this, _ =>
@@ -159,8 +152,8 @@ public sealed class PairManager : DisposableMediatorSubscriberBase, IPairOutboun
 
     private void SubscribeRuntimeMessages()
     {
-        Mediator.Subscribe<ZoneSwitchStartMessage>(this,
-            _ => RouteActivePairHandlers(static handler => handler.RouteZoneSwitchStart()));
+        Mediator.Subscribe<ActorTrackingResetMessage>(this,
+            _ => RouteActivePairHandlers(static handler => handler.RouteActorTrackingReset()));
         Mediator.Subscribe<ZoneSwitchEndMessage>(this,
             _ => RouteActivePairHandlers(static handler => handler.RouteZoneSwitchEnd()));
         Mediator.Subscribe<ClassJobChangedMessage>(this,
@@ -219,6 +212,9 @@ public sealed class PairManager : DisposableMediatorSubscriberBase, IPairOutboun
         }
     }
 
+    internal ICollection<string> GetJoinedGroupIds()
+        => Volatile.Read(ref _registryState).GroupsByGid.Keys;
+
     internal (Dictionary<string, Pair> PairsByUid,
         Dictionary<string, GroupUserPreferredPermissions> GroupPermissionsByGid) GetPermissionSnapshot()
     {
@@ -240,13 +236,22 @@ public sealed class PairManager : DisposableMediatorSubscriberBase, IPairOutboun
     {
         lock (_registryStateLock)
         {
-            return _registryState.GroupsByGid.Values
-                .Where(group => string.Equals(group.OwnerUID, uid, StringComparison.Ordinal)
-                    || group.GroupUserInfo.IsModerator())
-                .Select(static group => group.Group)
-                .ToArray();
+            return [.. GetManagedGroups(_registryState.GroupsByGid.Values, uid)];
         }
     }
+
+    internal static IEnumerable<GroupData> GetManagedGroups(IEnumerable<GroupFullInfoDto> groups, string uid)
+    {
+        foreach (var group in groups)
+            if (CanManageGroup(group, uid))
+                yield return group.Group;
+    }
+
+    internal static bool CanManageGroup(GroupFullInfoDto group, string uid)
+        => string.Equals(group.OwnerUID, uid, StringComparison.Ordinal) || group.GroupUserInfo.IsModerator();
+
+    internal bool CanManageGroup(string gid, string uid)
+        => TryGetGroup(gid, out var group) && CanManageGroup(group, uid);
 
     internal Pair[] GetDirectPairs()
     {
@@ -465,12 +470,7 @@ public sealed class PairManager : DisposableMediatorSubscriberBase, IPairOutboun
         }
     }
 
-    private bool TryGetGroup(GroupData group, out GroupFullInfoDto dto)
-    {
-        return Volatile.Read(ref _registryState).GroupsByGid.TryGetValue(group.GID, out dto!);
-    }
-
-    internal bool TryGetGroupByGid(string gid, out GroupFullInfoDto group)
+    private bool TryGetGroup(string gid, out GroupFullInfoDto group)
     {
         return Volatile.Read(ref _registryState).GroupsByGid.TryGetValue(gid, out group!);
     }
@@ -1293,7 +1293,7 @@ public sealed class PairManager : DisposableMediatorSubscriberBase, IPairOutboun
     {
         lock (_registryStateLock)
         {
-            if (!TryGetGroup(dto.Group, out var group) ||
+            if (!TryGetGroup(dto.Group.GID, out var group) ||
                 !TryGetPairByUid(dto.UID, out var pair) ||
                 !pair.UserPair.Groups.Contains(dto.Group.GID, StringComparer.Ordinal))
             {
@@ -1804,7 +1804,7 @@ public sealed class PairManager : DisposableMediatorSubscriberBase, IPairOutboun
     {
         lock (_registryStateLock)
         {
-            if (!TryGetGroup(groupData, out var group))
+            if (!TryGetGroup(groupData.GID, out var group))
             {
                 return;
             }
@@ -2052,6 +2052,34 @@ public sealed class PairManager : DisposableMediatorSubscriberBase, IPairOutboun
         }
     }
 
+    private void HandlePenumbraRedraw(PenumbraRedrawMessage message)
+    {
+        if (message.Address == nint.Zero)
+            return;
+
+        if (_actorObjectService.TryGetTrackedDescriptor(message.Address, out var descriptor)
+            && descriptor.ObjectIndex == message.ObjTblIdx && !string.IsNullOrWhiteSpace(descriptor.HashedContentId))
+        {
+            if (TryGetOnlinePairByIdent(descriptor.HashedContentId, out var pair)
+                && TryLeaseActiveHandler(pair, out var lease, out var handler))
+            {
+                using (lease)
+                {
+                    if (handler.PlayerCharacter == message.Address)
+                        handler.InvalidateTriangles();
+                }
+            }
+
+            return;
+        }
+
+        RouteActivePairHandlers(handler =>
+        {
+            if (handler.PlayerCharacter == message.Address)
+                handler.InvalidateTriangles();
+        });
+    }
+
     private void HandleDrawObjectLinked(DrawObjectLinkedMessage msg)
     {
         if (!_actorObjectService.DrawHooksActive ||
@@ -2083,7 +2111,8 @@ public sealed class PairManager : DisposableMediatorSubscriberBase, IPairOutboun
 
     private void HandleActorAddressUntracked(ActorAddressUntrackedMessage msg)
     {
-        if (msg.Address == nint.Zero || msg.ObjectKind != Dalamud.Game.ClientState.Objects.Enums.ObjectKind.Pc)
+        if (_actorObjectService.IsZoneTransitionActive || msg.Address == nint.Zero
+            || msg.ObjectKind != Dalamud.Game.ClientState.Objects.Enums.ObjectKind.Pc)
         {
             return;
         }

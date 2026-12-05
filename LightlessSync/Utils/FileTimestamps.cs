@@ -18,14 +18,11 @@ internal static partial class FileTimestamps
             return;
         }
 
-        var fullPath = WindowsFilePath.EnsureExtendedPrefix(Path.GetFullPath(path));
-
         long creation = creationTime.ToFileTimeUtc();
         long access = lastAccessTimeUtc.ToFileTimeUtc();
         long write = lastWriteTime.ToFileTimeUtc();
 
-        // write attributes only, share reads/writes/deletion, open the reparse point.
-        using var handle = CreateFile(fullPath, 0x100, 7, 0, 3, 0x00200000, 0);
+        using var handle = WindowsFilePath.OpenAttributeHandle(path, WindowsFilePath.AttributeAccess.Write, openReparsePoint: true);
         if (handle.IsInvalid)
         {
             throw new IOException("Could not open file timestamps.", new Win32Exception(Marshal.GetLastPInvokeError()));
@@ -35,10 +32,6 @@ internal static partial class FileTimestamps
             throw new IOException("Could not set file timestamps.", new Win32Exception(Marshal.GetLastPInvokeError()));
         }
     }
-
-    [LibraryImport("kernel32.dll", EntryPoint = "CreateFileW", SetLastError = true, StringMarshalling = StringMarshalling.Utf16)]
-    private static partial SafeFileHandle CreateFile(string path, uint access, uint share, nint security,
-        uint disposition, uint flags, nint template);
 
     [LibraryImport("kernel32.dll", SetLastError = true)]
     [return: MarshalAs(UnmanagedType.Bool)]

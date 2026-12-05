@@ -1,7 +1,10 @@
-using LightlessSync.FileCache;
+using ASCF;
+using LightlessSync.FileFormats.Ascf;
 using LightlessSync.Utils;
 using Lumina.Data.Files;
+using Microsoft.Win32.SafeHandles;
 using OtterTex;
+using System.Buffers.Binary;
 using System.Runtime.InteropServices;
 
 namespace LightlessSync.Services.TextureCompression;
@@ -30,31 +33,43 @@ internal static class TexFileHelper
         public int[] MipSizes { get; }
     }
 
-    public static ScratchImage Load(string path)
+    public static ScratchImage Load(string path, bool topMipOnly = false)
     {
         using var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
-        return Load(stream);
+        return Load(stream, topMipOnly);
     }
 
-    public static ScratchImage Load(Stream stream)
+    public static ScratchImage Load(Stream stream, bool topMipOnly = false)
     {
         if (!TryReadLayout(stream, out var layout))
         {
             throw new InvalidOperationException("TEX file does not contain a valid mip chain.");
         }
 
-        using var reader = new BinaryReader(stream, System.Text.Encoding.UTF8, leaveOpen: true);
-        stream.Position = HeaderSize;
-        var scratch = ScratchImage.Initialize(layout.Meta);
-        ReadPixelData(reader, scratch);
-        return scratch;
+        if (topMipOnly && CanLoadTopMipPartially(layout.Meta)
+            && ReadMipRange(stream, layout, firstMip: 0, lastMip: 0) is { } topMip)
+        {
+            return topMip;
+        }
+
+        return ReadImage(stream, layout.Meta, HeaderSize)!;
     }
 
     public static bool IsValidBc7TexFile(string path)
         => TryReadValidHeader(path, out var header) && header.Format == TexFile.TextureFormat.BC7;
 
+    internal static bool IsValidBc5TexFile(string path)
+        => TryReadValidHeader(path, out var header) && header.Format == TexFile.TextureFormat.BC5;
+
+    internal static bool IsValidBc7TexFile(SafeFileHandle file, long? verifiedLength = null)
+        => TryReadValidHeader(file, verifiedLength ?? RandomAccess.GetLength(file), out var header)
+            && header.Format == TexFile.TextureFormat.BC7;
+
     public static bool IsValidTexFile(string path)
         => TryReadValidHeader(path, out _);
+
+    internal static bool IsValidTexFile(SafeFileHandle file)
+        => TryReadValidHeader(file, RandomAccess.GetLength(file), out _);
 
     private static bool TryReadValidHeader(string path, out TexFile.TexHeader header)
     {
@@ -62,26 +77,34 @@ internal static class TexFileHelper
         try
         {
             using var file = CachePathUtils.OpenExistingForRead(path);
-            if (file is null)
-                return false;
-
-            long length = RandomAccess.GetLength(file);
-            if (length < HeaderSize)
-                return false;
-            Span<byte> bytes = stackalloc byte[HeaderSize];
-            for (int offset = 0; offset < bytes.Length;)
-            {
-                int read = RandomAccess.Read(file, bytes[offset..], offset);
-                if (read == 0)
-                    return false;
-                offset += read;
-            }
-            return ValidateHeader(MemoryMarshal.Read<TexFile.TexHeader>(bytes), length, out header);
+            return file is not null && TryReadValidHeader(file, RandomAccess.GetLength(file), out header);
         }
         catch
         {
             return false;
         }
+    }
+
+    private static bool TryReadValidHeader(SafeFileHandle file, long length, out TexFile.TexHeader header)
+    {
+        header = default;
+        if (length < HeaderSize)
+            return false;
+        Span<byte> bytes = stackalloc byte[HeaderSize];
+        return TryReadHeaderBytes(file, bytes)
+            && ValidateHeader(MemoryMarshal.Read<TexFile.TexHeader>(bytes), length, out header);
+    }
+
+    internal static bool TryReadHeaderBytes(SafeFileHandle file, Span<byte> bytes)
+    {
+        for (int offset = 0; offset < bytes.Length;)
+        {
+            int read = RandomAccess.Read(file, bytes[offset..], offset);
+            if (read == 0)
+                return false;
+            offset += read;
+        }
+        return true;
     }
 
     internal static bool TryReadValidHeader(Stream stream, out TexFile.TexHeader header)
@@ -128,7 +151,7 @@ internal static class TexFileHelper
         return (long)mipOffsets[lastMip] + mipSizes[lastMip] == totalLength;
     }
 
-    internal static unsafe bool TryCopyMipChain(
+    internal static bool TryCopyMipChain(
         Stream source, string stagingPath, int firstMip,
         (ushort Width, ushort Height, byte MipLevels, TexFile.TextureFormat Format) expectedSource,
         CancellationToken cancellationToken, out TexMeta sourceMeta)
@@ -147,29 +170,12 @@ internal static class TexFileHelper
         }
 
         sourceMeta = layout.Meta;
-        var outputMeta = sourceMeta;
-        outputMeta.Width = ReduceDimension(sourceMeta.Width, firstMip);
-        outputMeta.Height = ReduceDimension(sourceMeta.Height, firstMip);
-        outputMeta.MipLevels = layout.MipCount - firstMip;
-        var header = BuildHeader(outputMeta);
-        if (header.Format == TexFile.TextureFormat.Unknown)
-        {
-            return false;
-        }
-
-        var payloadSize = 0;
-        for (var mip = firstMip; mip < layout.MipCount; ++mip)
-        {
-            header.OffsetToSurface[mip - firstMip] = checked((uint)(HeaderSize + payloadSize));
-            payloadSize = checked(payloadSize + layout.MipSizes[mip]);
-        }
-        SetLodOffsets(ref header);
+        var header = CreateCappedHeader(layout, firstMip, out int payloadSize);
         cancellationToken.ThrowIfCancellationRequested();
 
         source.Position = layout.MipOffsets[firstMip];
         using var output = new FileStream(stagingPath, FileMode.CreateNew, FileAccess.Write, FileShare.Read);
-        using var writer = new BinaryWriter(output);
-        WriteHeader(writer, header);
+        WriteHeader(output, header);
         var buffer = System.Buffers.ArrayPool<byte>.Shared.Rent(Math.Min(payloadSize, 1024 * 1024));
         try
         {
@@ -195,20 +201,45 @@ internal static class TexFileHelper
         return true;
     }
 
+    internal static string? WriteCappedMipChain(Stream output, ReadOnlySpan<byte> texture, int firstMip)
+    {
+        if (!TryReadCompleteLayout(texture, texture.Length, out var layout) || !CanLoadMipChainPartially(layout.Meta, firstMip))
+            return null;
+
+        var header = CreateCappedHeader(layout, firstMip, out int payloadSize);
+        return WriteTexture(output, header, texture.Slice((int)layout.MipOffsets[firstMip], payloadSize), Crypto.HashAlgo.Blake3);
+    }
+
+    private static unsafe TexFile.TexHeader CreateCappedHeader(in TexLayout layout, int firstMip, out int payloadSize)
+    {
+        var header = layout.Header;
+        header.Width = (ushort)ReduceDimension(layout.Meta.Width, firstMip);
+        header.Height = (ushort)ReduceDimension(layout.Meta.Height, firstMip);
+        header.MipCount = (byte)(layout.MipCount - firstMip);
+        payloadSize = 0;
+        for (int mip = firstMip; mip < layout.MipCount; ++mip)
+        {
+            header.OffsetToSurface[mip - firstMip] = checked((uint)(HeaderSize + payloadSize));
+            payloadSize = checked(payloadSize + layout.MipSizes[mip]);
+        }
+        for (int mip = header.MipCount; mip < MaxSupportedMipLevels; ++mip)
+            header.OffsetToSurface[mip] = 0;
+        SetLodOffsets(ref header);
+        return header;
+    }
+
     public static bool TryLoadMipChain(string path, int firstMip, out ScratchImage? scratch)
     {
         scratch = null;
+        if (firstMip <= 0)
+            return false;
 
         using var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
-        return TryLoadMipChain(stream, firstMip, out scratch);
-    }
+        if (!TryReadLayout(stream, out var layout) || !CanLoadMipChainPartially(layout.Meta, firstMip))
+            return false;
 
-    public static bool TryLoadTopMip(string path, out ScratchImage? scratch)
-    {
-        scratch = null;
-
-        using var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
-        return TryLoadTopMip(stream, out scratch);
+        scratch = ReadMipRange(stream, layout, firstMip, layout.MipCount - 1);
+        return scratch is not null;
     }
 
     public static void Save(string path, ScratchImage image)
@@ -221,24 +252,18 @@ internal static class TexFileHelper
 
         var mode = File.Exists(path) ? FileMode.Truncate : FileMode.CreateNew;
         using var stream = new FileStream(path, mode, FileAccess.Write, FileShare.Read);
-        using var writer = new BinaryWriter(stream);
-        WriteHeader(writer, header);
-        writer.Write(image.Pixels);
+        WriteTexture(stream, header, image.Pixels, algorithm: null);
         GC.KeepAlive(image);
     }
 
-    public static string? SaveBc7(string path, Xubc7NativeModule.Xubc7Bc7Buffer buffer)
+    public static string SaveBc7(string path, Xubc7NativeModule.Xubc7Bc7Buffer buffer)
     {
         var header = BuildBc7Header(buffer);
         var mode = File.Exists(path) ? FileMode.Truncate : FileMode.CreateNew;
-        using var stream = new FileStream(path, mode, FileAccess.ReadWrite, FileShare.Read);
-        using var digest = FileGenerationIdentityReader.TryRead(stream.SafeFileHandle, out _)
-            ? null : new Blake3.Blake3Stream(stream, false);
-        using var writer = new BinaryWriter((Stream?)digest ?? stream, System.Text.Encoding.UTF8, leaveOpen: true);
-        WriteHeader(writer, header);
-        writer.Write(buffer.Pixels);
+        using var stream = new FileStream(path, mode, FileAccess.Write, FileShare.Read);
+        var digest = WriteTexture(stream, header, buffer.Pixels, Crypto.HashAlgo.Blake3)!;
         GC.KeepAlive(buffer);
-        return digest?.ComputeHash().ToString();
+        return digest;
     }
 
     public static void WarmRuntimeBackends()
@@ -254,78 +279,16 @@ internal static class TexFileHelper
         _ = DXGIFormat.BC7UNorm.BitsPerPixel();
     }
 
-    private static bool TryLoadMipChain(Stream stream, int firstMip, out ScratchImage? scratch)
+    private static ScratchImage? ReadMipRange(Stream stream, in TexLayout layout, int firstMip, int lastMip)
     {
-        scratch = null;
-        if (firstMip < 0)
-        {
-            return false;
-        }
-
-        if (!TryReadLayout(stream, out var layout))
-        {
-            return false;
-        }
-
-        if (!CanLoadMipChainPartially(layout.Meta, firstMip))
-        {
-            return false;
-        }
-
         var adjustedMeta = layout.Meta;
-        adjustedMeta.MipLevels = layout.MipCount - firstMip;
+        adjustedMeta.MipLevels = lastMip - firstMip + 1;
         adjustedMeta.Width = ReduceDimension(layout.Meta.Width, firstMip);
         adjustedMeta.Height = ReduceDimension(layout.Meta.Height, firstMip);
 
-        var expectedSize = 0;
-        for (var mip = firstMip; mip < layout.MipCount; mip++)
-        {
-            expectedSize += layout.MipSizes[mip];
-        }
-
-        scratch = ScratchImage.Initialize(adjustedMeta);
-        if (scratch.Pixels.Length != expectedSize)
-        {
-            scratch.Dispose();
-            scratch = null;
-            return false;
-        }
-
-        stream.Position = layout.MipOffsets[firstMip];
-        using var reader = new BinaryReader(stream, System.Text.Encoding.UTF8, leaveOpen: true);
-        ReadPixelData(reader, scratch);
-        return true;
-    }
-
-    private static bool TryLoadTopMip(Stream stream, out ScratchImage? scratch)
-    {
-        scratch = null;
-
-        if (!TryReadLayout(stream, out var layout))
-        {
-            return false;
-        }
-
-        if (!CanLoadTopMipPartially(layout.Meta))
-        {
-            return false;
-        }
-
-        var adjustedMeta = layout.Meta;
-        adjustedMeta.MipLevels = 1;
-
-        scratch = ScratchImage.Initialize(adjustedMeta);
-        if (scratch.Pixels.Length != layout.MipSizes[0])
-        {
-            scratch.Dispose();
-            scratch = null;
-            return false;
-        }
-
-        stream.Position = layout.MipOffsets[0];
-        using var reader = new BinaryReader(stream, System.Text.Encoding.UTF8, leaveOpen: true);
-        ReadPixelData(reader, scratch);
-        return true;
+        uint offset = layout.MipOffsets[firstMip];
+        int expectedBytes = checked((int)(layout.MipOffsets[lastMip] - offset) + layout.MipSizes[lastMip]);
+        return ReadImage(stream, adjustedMeta, offset, expectedBytes);
     }
 
     internal static bool TryReadLayout(Stream stream, out TexLayout layout)
@@ -334,21 +297,8 @@ internal static class TexFileHelper
 
         try
         {
-            if (!TryReadHeaderMetadata(stream, out var header, out var meta))
-            {
-                return false;
-            }
-            var mipOffsets = new uint[MaxSupportedMipLevels];
-            var mipSizes = new int[MaxSupportedMipLevels];
-            var mipCount = ComputeMipLayout(stream.Length, header, meta, mipOffsets, mipSizes, out _);
-            if (mipCount <= 0)
-            {
-                return false;
-            }
-
-            meta.MipLevels = mipCount;
-            layout = new TexLayout(header, meta, mipCount, mipOffsets, mipSizes);
-            return true;
+            stream.Position = 0;
+            return TryBuildLayout(ReadHeader(stream), stream.Length, requireCompleteChain: false, out layout);
         }
         catch
         {
@@ -363,16 +313,7 @@ internal static class TexFileHelper
             return false;
         try
         {
-            var header = MemoryMarshal.Read<TexFile.TexHeader>(bytes);
-            if (header.Width == 0 || header.Height == 0 || !TryReadHeaderMetadata(header, out var meta))
-                return false;
-            var offsets = new uint[MaxSupportedMipLevels];
-            var sizes = new int[MaxSupportedMipLevels];
-            int count = ComputeMipLayout(length, header, meta, offsets, sizes, out _);
-            if (!HasCompleteMipChain(length, header.MipCount, count, offsets, sizes))
-                return false;
-            layout = new TexLayout(header, meta, count, offsets, sizes);
-            return true;
+            return TryBuildLayout(MemoryMarshal.Read<TexFile.TexHeader>(bytes), length, requireCompleteChain: true, out layout);
         }
         catch (Exception ex) when (ex is OverflowException or InvalidOperationException)
         {
@@ -380,8 +321,25 @@ internal static class TexFileHelper
         }
     }
 
+    private static bool TryBuildLayout(in TexFile.TexHeader header, long length, bool requireCompleteChain, out TexLayout layout)
+    {
+        layout = default;
+        if ((requireCompleteChain && (header.Width == 0 || header.Height == 0)) || !TryReadHeaderMetadata(header, out var meta))
+            return false;
+
+        var offsets = new uint[MaxSupportedMipLevels];
+        var sizes = new int[MaxSupportedMipLevels];
+        int count = ComputeMipLayout(length, header, meta, offsets, sizes, out _);
+        if (count <= 0 || (requireCompleteChain && !HasCompleteMipChain(length, header.MipCount, count, offsets, sizes)))
+            return false;
+
+        meta.MipLevels = count;
+        layout = new TexLayout(header, meta, count, offsets, sizes);
+        return true;
+    }
+
     [System.Diagnostics.CodeAnalysis.SuppressMessage("Code Smell", "S6640", Justification = "TEX stores mip offsets in a fixed native header array.")]
-    internal static unsafe void SaveBc7(Stream stream, in TexMeta meta, ReadOnlySpan<byte> pixels)
+    internal static unsafe string? SaveBc7(Stream stream, in TexMeta meta, ReadOnlySpan<byte> pixels, Crypto.HashAlgo? algorithm)
     {
         if (!CanLoadTopMipPartially(meta) || meta.MipLevels > MaxSupportedMipLevels
             || meta.Width > ushort.MaxValue || meta.Height > ushort.MaxValue
@@ -400,19 +358,37 @@ internal static class TexFileHelper
         if (size != pixels.Length)
             throw new InvalidDataException("BC7 payload does not match its mip layout.");
         SetLodOffsets(ref header);
-        using var writer = new BinaryWriter(stream, System.Text.Encoding.UTF8, leaveOpen: true);
-        WriteHeader(writer, header);
-        writer.Write(pixels);
+        return WriteTexture(stream, header, pixels, algorithm);
     }
 
-    private static bool TryReadHeaderMetadata(Stream stream, out TexFile.TexHeader header, out TexMeta meta)
+    private static string? WriteTexture(Stream stream, in TexFile.TexHeader header, ReadOnlySpan<byte> pixels,
+        Crypto.HashAlgo? algorithm)
     {
-        stream.Position = 0;
-        header = ReadHeader(stream);
-        return TryReadHeaderMetadata(header, out meta);
+        if (!algorithm.HasValue)
+        {
+            WriteHeader(stream, header);
+            stream.Write(pixels);
+            return null;
+        }
+
+        Span<byte> headerBytes = stackalloc byte[HeaderSize];
+        WriteHeader(headerBytes, header);
+        var rawAlgorithm = ClientAscfOptions.GetRawHashAlgorithm(algorithm.Value);
+        using var hasher = new AscfRawContentHasher(rawAlgorithm, preferNativeBlake3: true);
+        stream.Write(headerBytes);
+        hasher.AppendData(headerBytes);
+        const int writeSize = 1024 * 1024;
+        while (!pixels.IsEmpty)
+        {
+            var part = pixels[..Math.Min(pixels.Length, writeSize)];
+            stream.Write(part);
+            hasher.AppendData(part);
+            pixels = pixels[part.Length..];
+        }
+        return Crypto.GetHashHex(hasher, rawAlgorithm);
     }
 
-    private static bool TryReadHeaderMetadata(TexFile.TexHeader header, out TexMeta meta)
+    private static bool TryReadHeaderMetadata(in TexFile.TexHeader header, out TexMeta meta)
     {
         meta = default;
         if (header.MipCount is <= 0 or > MaxSupportedMipLevels
@@ -535,18 +511,11 @@ internal static class TexFileHelper
 
     private static bool CanLoadMipChainPartially(in TexMeta meta, int firstMip)
         => firstMip > 0
-            && meta.Dimension == TexDimension.Tex2D
-            && !meta.IsCubeMap
-            && meta.ArraySize == 1
-            && meta.Depth <= 1
+            && CanLoadTopMipPartially(meta)
             && meta.MipLevels > firstMip;
 
     private static bool CanLoadTopMipPartially(in TexMeta meta)
-        => meta.Dimension == TexDimension.Tex2D
-            && !meta.IsCubeMap
-            && meta.ArraySize == 1
-            && meta.Depth <= 1
-            && meta.MipLevels > 0;
+        => meta.MipLevels > 0 && TextureCompressionCapabilities.IsSingleTexture2D(meta);
 
     private static int ReduceDimension(int value, int iterations)
     {
@@ -562,19 +531,27 @@ internal static class TexFileHelper
     private static int ReduceDimension(int value)
         => value <= 1 ? 1 : Math.Max(1, value / 2);
 
-    private static unsafe void ReadPixelData(BinaryReader reader, ScratchImage image)
+    private static unsafe ScratchImage? ReadImage(Stream stream, TexMeta meta, uint offset, int? expectedBytes = null)
     {
+        stream.Position = offset;
+        ScratchImage image = ScratchImage.Initialize(meta);
         try
         {
-            fixed (byte* destination = image.Pixels)
+            ReadOnlySpan<byte> pixels = image.Pixels;
+            if (expectedBytes is { } expected && pixels.Length != expected)
             {
-                var span = new Span<byte>(destination, image.Pixels.Length);
-                var read = reader.BaseStream.ReadAtLeast(span, span.Length, throwOnEndOfStream: false);
-                if (read < span.Length)
-                {
-                    throw new InvalidDataException($"TEX pixel buffer is truncated (read {read} of {span.Length} bytes).");
-                }
+                image.Dispose();
+                return null;
             }
+
+            fixed (byte* destination = pixels)
+            {
+                var buffer = new Span<byte>(destination, pixels.Length);
+                int read = stream.ReadAtLeast(buffer, buffer.Length, throwOnEndOfStream: false);
+                if (read != buffer.Length)
+                    throw new InvalidDataException($"TEX pixel buffer is truncated (read {read} of {buffer.Length} bytes).");
+            }
+            return image;
         }
         catch
         {
@@ -662,22 +639,26 @@ internal static class TexFileHelper
         header.LodOffset[2] = (byte)Math.Min(header.MipCount - 1, 2);
     }
 
-    private static unsafe void WriteHeader(BinaryWriter writer, in TexFile.TexHeader header)
+    private static void WriteHeader(Stream stream, in TexFile.TexHeader header)
     {
-        writer.Write((uint)header.Type);
-        writer.Write((uint)header.Format);
-        writer.Write(header.Width);
-        writer.Write(header.Height);
-        writer.Write(header.Depth);
-        writer.Write((byte)(header.MipCount | (header.MipUnknownFlag ? 0x80 : 0)));
-        writer.Write(header.ArraySize);
-        writer.Write(header.LodOffset[0]);
-        writer.Write(header.LodOffset[1]);
-        writer.Write(header.LodOffset[2]);
+        Span<byte> bytes = stackalloc byte[HeaderSize];
+        WriteHeader(bytes, header);
+        stream.Write(bytes);
+    }
+
+    private static unsafe void WriteHeader(Span<byte> bytes, in TexFile.TexHeader header)
+    {
+        BinaryPrimitives.WriteUInt32LittleEndian(bytes, (uint)header.Type);
+        BinaryPrimitives.WriteUInt32LittleEndian(bytes[4..], (uint)header.Format);
+        BinaryPrimitives.WriteUInt16LittleEndian(bytes[8..], header.Width);
+        BinaryPrimitives.WriteUInt16LittleEndian(bytes[10..], header.Height);
+        BinaryPrimitives.WriteUInt16LittleEndian(bytes[12..], header.Depth);
+        bytes[14] = (byte)(header.MipCount | (header.MipUnknownFlag ? 0x80 : 0));
+        bytes[15] = header.ArraySize;
+        for (var i = 0; i < 3; i++)
+            BinaryPrimitives.WriteUInt32LittleEndian(bytes[(16 + i * sizeof(uint))..], header.LodOffset[i]);
         for (var i = 0; i < MaxSupportedMipLevels; i++)
-        {
-            writer.Write(header.OffsetToSurface[i]);
-        }
+            BinaryPrimitives.WriteUInt32LittleEndian(bytes[(28 + i * sizeof(uint))..], header.OffsetToSurface[i]);
     }
 
     private static TexDimension ToDimension(this TexFile.Attribute attribute)

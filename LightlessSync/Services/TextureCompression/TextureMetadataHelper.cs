@@ -1,7 +1,9 @@
 using LightlessSync.LightlessConfiguration;
 using LightlessSync.Utils;
 using Penumbra.GameData.Files.Materials;
+using System.Collections.Immutable;
 using MaterialCandidate = LightlessSync.Services.TextureCompression.TextureMaterialLookupService.MaterialCandidate;
+using MaterialMapEntry = LightlessSync.Services.TextureCompression.TextureMaterialLookupService.MaterialMapEntry;
 
 namespace LightlessSync.Services.TextureCompression;
 
@@ -102,26 +104,26 @@ public sealed class TextureMetadataHelper
         => RecommendationCatalog.TryGetValue(target, out info);
 
     public static TextureUsageCategory DetermineCategory(string? gamePath)
-    {
-        var normalized = Normalize(gamePath);
-        if (string.IsNullOrEmpty(normalized))
-            return TextureUsageCategory.Unknown;
+        => ClassifyCategory(Normalize(gamePath));
 
-        var fileName = Path.GetFileName(normalized);
-        if (!string.IsNullOrEmpty(fileName))
-        {
-            if (fileName.StartsWith("bibo", StringComparison.OrdinalIgnoreCase)
-                || fileName.Contains("gen3", StringComparison.OrdinalIgnoreCase)
-                || fileName.Contains("tfgen3", StringComparison.OrdinalIgnoreCase))
-            {
-                return TextureUsageCategory.Customization;
-            }
-        }
+    public static string DetermineSlot(TextureUsageCategory category, string? gamePath)
+        => ClassifySlot(category, Normalize(gamePath));
+
+    internal static (TextureUsageCategory Category, string Slot) DetermineCategoryAndSlot(string? path)
+    {
+        var normalized = Normalize(path);
+        var category = ClassifyCategory(normalized);
+        return (category, ClassifySlot(category, normalized));
+    }
+
+    private static TextureUsageCategory ClassifyCategory(string normalized)
+    {
+        if (normalized.Length == 0)
+            return TextureUsageCategory.Unknown;
 
         if (normalized.Contains("bibo", StringComparison.OrdinalIgnoreCase)
             || normalized.Contains("skin", StringComparison.OrdinalIgnoreCase)
             || normalized.Contains("gen3", StringComparison.OrdinalIgnoreCase)
-            || normalized.Contains("tfgen3", StringComparison.OrdinalIgnoreCase)
             || normalized.Contains("body", StringComparison.OrdinalIgnoreCase))
         {
             return TextureUsageCategory.Customization;
@@ -133,10 +135,12 @@ public sealed class TextureMetadataHelper
                 return category;
         }
 
-        var segments = normalized.Split('/', StringSplitOptions.RemoveEmptyEntries);
-        if (segments.Length >= 2 && string.Equals(segments[0], "chara", StringComparison.OrdinalIgnoreCase))
+        Span<Range> segments = stackalloc Range[3];
+        var path = normalized.AsSpan();
+        if (path.Split(segments, '/', StringSplitOptions.RemoveEmptyEntries) >= 2
+            && path[segments[0]].Equals("chara", StringComparison.OrdinalIgnoreCase))
         {
-            return segments[1] switch
+            return path[segments[1]] switch
             {
                 "equipment" => TextureUsageCategory.Gear,
                 "accessory" => TextureUsageCategory.Accessory,
@@ -149,27 +153,17 @@ public sealed class TextureMetadataHelper
             };
         }
 
-        if (normalized.StartsWith("chara/", StringComparison.OrdinalIgnoreCase)
-            && (normalized.Contains("bibo", StringComparison.OrdinalIgnoreCase)
-                || normalized.Contains("skin", StringComparison.OrdinalIgnoreCase)
-                || normalized.Contains("body", StringComparison.OrdinalIgnoreCase)))
-            return TextureUsageCategory.Customization;
-
         return TextureUsageCategory.Unknown;
     }
 
-    public static string DetermineSlot(TextureUsageCategory category, string? gamePath)
+    private static string ClassifySlot(TextureUsageCategory category, string normalized)
     {
         if (category == TextureUsageCategory.Customization)
-            return GuessCustomizationSlot(gamePath);
-
-        var normalized = Normalize(gamePath);
-        var fileName = Path.GetFileNameWithoutExtension(normalized);
-        var searchSource = $"{normalized} {fileName}".ToLowerInvariant();
+            return GuessCustomizationSlot(normalized);
 
         foreach (var (candidateCategory, token, slot) in SlotTokens)
         {
-            if (candidateCategory == category && searchSource.Contains(token, StringComparison.Ordinal))
+            if (candidateCategory == category && normalized.Contains(token, StringComparison.Ordinal))
                 return slot;
         }
 
@@ -193,11 +187,12 @@ public sealed class TextureMetadataHelper
 
     public TextureMapKind DetermineMapKind(string? gamePath, string? localTexturePath)
     {
-        if (TryDetermineFromMaterials(gamePath, localTexturePath, out var kind))
-            return kind;
-
-        return TextureMapKindResolver.GuessFromFileName(gamePath ?? localTexturePath ?? string.Empty);
+        var lookup = ForTexture(localTexturePath);
+        return lookup.DetermineMapKind(gamePath);
     }
+
+    internal TextureMapLookup ForTexture(string? localTexturePath)
+        => new(this, localTexturePath);
 
     public IReadOnlyList<string> TrackStoredMaterial(string? gamePath, string? localMaterialPath)
         => _materialLookup.TrackStoredMaterial(gamePath, localMaterialPath);
@@ -205,72 +200,103 @@ public sealed class TextureMetadataHelper
     public static bool TryGetTexturePath(MtrlFile material, TextureMapKind kind, out string texturePath)
         => TextureMapKindResolver.TryGetTexturePath(material, kind, out texturePath);
 
-    private bool TryDetermineFromMaterials(string? gamePath, string? localTexturePath, out TextureMapKind kind)
+    internal ref struct TextureMapLookup(TextureMetadataHelper metadata, string? localTexturePath)
+    {
+        // Take one snapshot of each local material while resolving aliases of this texture.
+        private IList<LocalMaterial>? _localMaterials;
+        private bool _canSearchLocalDirectory;
+
+        internal TextureMapKind DetermineMapKind(string? gamePath)
+        {
+            var normalized = TextureMapKindResolver.NormalizeLookupPath(gamePath);
+            if (normalized.Length != 0)
+            {
+                if (metadata._materialLookup.TryGetTrackedKind(normalized, out var kind))
+                    return kind;
+
+                var fileName = Path.GetFileName(normalized.AsSpan());
+                if (metadata.TryDetermineFromGameMaterials(normalized, fileName, out kind)
+                    || TryDetermineFromLocalMaterials(normalized, fileName, out kind))
+                    return kind;
+            }
+
+            return TextureMapKindResolver.GuessFromFileName(gamePath ?? localTexturePath ?? string.Empty);
+        }
+
+        private bool TryDetermineFromLocalMaterials(string normalized, ReadOnlySpan<char> fileName, out TextureMapKind kind)
+        {
+            kind = TextureMapKind.Unknown;
+            var materials = _localMaterials ??= metadata.GetNamedLocalMaterialCandidates(localTexturePath, out _canSearchLocalDirectory);
+            int index = 0;
+            while (true)
+            {
+                for (; index < materials.Count; ++index)
+                {
+                    var material = materials[index];
+                    if (material.Entries.IsDefault)
+                    {
+                        material = material with { Entries = metadata._materialLookup.GetMaterialMap(material.Candidate) };
+                        materials[index] = material;
+                    }
+
+                    if (TextureMaterialLookupService.TryInferKind(material.Entries, normalized, fileName, out kind))
+                        return true;
+                }
+
+                if (!_canSearchLocalDirectory)
+                    return false;
+
+                _canSearchLocalDirectory = false;
+                if (Path.GetDirectoryName(localTexturePath) is not { Length: > 0 } directory)
+                    return false;
+
+                foreach (var candidate in metadata._materialLookup.GetDirectoryMaterialCandidates(directory))
+                    materials.Add(new(candidate));
+            }
+        }
+    }
+
+    private bool TryDetermineFromGameMaterials(string gamePath, ReadOnlySpan<char> fileName, out TextureMapKind kind)
     {
         kind = TextureMapKind.Unknown;
-
-        var normalizedGamePath = TextureMapKindResolver.NormalizeLookupPath(gamePath);
-        if (_materialLookup.TryGetTrackedKind(normalizedGamePath, out kind))
-            return true;
-
-        var candidates = new List<MaterialCandidate>(4);
-        AddGameMaterialCandidates(normalizedGamePath, candidates);
-        AddLocalMaterialCandidates(localTexturePath, candidates);
-
-        if (candidates.Count == 0)
+        if (!TryGetMaterialPathParts(gamePath, out var directory, out var baseName))
             return false;
 
-        var normalizedFileName = Path.GetFileName(normalizedGamePath);
+        if (_materialLookup.TryInferKind(MaterialCandidate.Game(GetMaterialPath(directory, baseName)), gamePath, fileName, out kind))
+            return true;
 
-        foreach (var candidate in candidates)
-        {
-            if (_materialLookup.TryInferKind(candidate, normalizedGamePath, normalizedFileName, out kind))
-                return true;
-        }
-
-        return false;
+        var trimmed = GetTrimmedVariantName(baseName);
+        return !trimmed.IsEmpty
+            && _materialLookup.TryInferKind(MaterialCandidate.Game(GetMaterialPath(directory, trimmed)), gamePath, fileName, out kind);
     }
 
-    private static void AddGameMaterialCandidates(string normalizedGamePath, IList<MaterialCandidate> candidates)
+    private readonly record struct LocalMaterial(MaterialCandidate Candidate, ImmutableArray<MaterialMapEntry> Entries = default);
+
+    private IList<LocalMaterial> GetNamedLocalMaterialCandidates(string? localTexturePath, out bool canSearchLocalDirectory)
     {
-        if (!TryGetMaterialDirectoryAndTextureName(normalizedGamePath, out var directory, out var baseName))
-            return;
+        canSearchLocalDirectory = !string.IsNullOrEmpty(localTexturePath)
+            && !CachePathUtils.IsCacheManagedPath(localTexturePath, _configService.Current.CacheFolder);
+        if (!canSearchLocalDirectory)
+            return Array.Empty<LocalMaterial>();
 
-        candidates.Add(MaterialCandidate.Game($"{directory}/mt_{baseName}.mtrl"));
-
-        if (TryGetTrimmedVariantName(baseName, out var trimmed))
-            candidates.Add(MaterialCandidate.Game($"{directory}/mt_{trimmed}.mtrl"));
-    }
-
-    private void AddLocalMaterialCandidates(string? localTexturePath, IList<MaterialCandidate> candidates)
-    {
-        if (string.IsNullOrEmpty(localTexturePath))
-            return;
-
-        if (CachePathUtils.IsCacheManagedPath(localTexturePath, _configService.Current.CacheFolder))
-            return;
-
-        if (TryGetMaterialDirectoryAndTextureName(localTexturePath, out var materialDirectory, out var baseName))
+        List<LocalMaterial> candidates = [];
+        if (TryGetMaterialPathParts(localTexturePath, out var materialDirectory, out var baseName))
         {
             var localDirectory = materialDirectory.Replace('/', Path.DirectorySeparatorChar);
-            candidates.Add(MaterialCandidate.Local(Path.Combine(localDirectory, $"mt_{baseName}.mtrl")));
+            candidates.Add(new(MaterialCandidate.Local(GetMaterialPath(localDirectory, baseName))));
 
-            if (TryGetTrimmedVariantName(baseName, out var trimmed))
-                candidates.Add(MaterialCandidate.Local(Path.Combine(localDirectory, $"mt_{trimmed}.mtrl")));
+            var trimmed = GetTrimmedVariantName(baseName);
+            if (!trimmed.IsEmpty)
+                candidates.Add(new(MaterialCandidate.Local(GetMaterialPath(localDirectory, trimmed))));
         }
 
-        var textureDirectory = Path.GetDirectoryName(localTexturePath);
-        if (!string.IsNullOrEmpty(textureDirectory) && Directory.Exists(textureDirectory))
-        {
-            foreach (var candidate in _materialLookup.GetDirectoryMaterialCandidates(textureDirectory))
-                candidates.Add(MaterialCandidate.Local(candidate));
-        }
+        return candidates;
     }
 
-    private static bool TryGetMaterialDirectoryAndTextureName(string? texturePath, out string materialDirectory, out string textureName)
+    private static bool TryGetMaterialPathParts(string? texturePath, out string materialDirectory, out ReadOnlySpan<char> textureName)
     {
         materialDirectory = string.Empty;
-        textureName = string.Empty;
+        textureName = default;
 
         if (string.IsNullOrWhiteSpace(texturePath))
             return false;
@@ -281,25 +307,27 @@ public sealed class TextureMetadataHelper
             return false;
 
         var suffix = normalized[(textureIndex + TextureSegment.Length)..];
-        textureName = Path.GetFileNameWithoutExtension(suffix);
-        if (string.IsNullOrEmpty(textureName))
+        textureName = Path.GetFileNameWithoutExtension(suffix.AsSpan());
+        if (textureName.IsEmpty)
             return false;
 
-        var prefix = normalized[..textureIndex];
-        var folder = Path.GetDirectoryName(suffix)?.Replace('\\', '/') ?? string.Empty;
-        materialDirectory = $"{prefix}{MaterialSegment}{folder}".TrimEnd('/');
-        return !string.IsNullOrEmpty(materialDirectory);
+        var prefix = normalized.AsSpan(0, textureIndex);
+        var folder = (Path.GetDirectoryName(suffix)?.Replace('\\', '/')).AsSpan().TrimEnd('/');
+        materialDirectory = folder.IsEmpty ? string.Concat(prefix, MaterialSegment)
+            : string.Concat(prefix, MaterialSegment, folder, "/");
+        return true;
     }
 
-    private static bool TryGetTrimmedVariantName(string textureName, out string trimmed)
-    {
-        trimmed = string.Empty;
-        var index = textureName.IndexOf('_');
-        if (!textureName.StartsWith('v') || index <= 0 || index == textureName.Length - 1)
-            return false;
+    private static string GetMaterialPath(ReadOnlySpan<char> directory, ReadOnlySpan<char> textureName)
+        => string.Concat(directory, "mt_", textureName, ".mtrl");
 
-        trimmed = textureName[(index + 1)..];
-        return true;
+    private static ReadOnlySpan<char> GetTrimmedVariantName(ReadOnlySpan<char> textureName)
+    {
+        if (textureName.IsEmpty || textureName[0] != 'v')
+            return default;
+
+        var index = textureName.IndexOf('_');
+        return index > 0 ? textureName[(index + 1)..] : default;
     }
 
     private static readonly (string Token, TextureCompressionTarget Target)[] FormatTargetTokens =
@@ -338,20 +366,19 @@ public sealed class TextureMetadataHelper
         string? format,
         TextureMapKind mapKind,
         string? texturePath = null)
+        => GetSuggestedTarget(format, mapKind, texturePath, out _);
+
+    internal static (TextureCompressionTarget Target, string Reason)? GetSuggestedTarget(
+        string? format, TextureMapKind mapKind, string? texturePath, out TextureCompressionTarget? current)
     {
-        TextureCompressionTarget? current = null;
-        if (TryMapFormatToTarget(format, out var mapped))
-            current = mapped;
+        current = TryMapFormatToTarget(format, out var mapped) ? mapped : null;
 
         var prefersBc4 = mapKind != TextureMapKind.Unknown && IsFacePaintOrMarkTexture(texturePath);
 
         var suggestion = mapKind switch
         {
-            TextureMapKind.Normal => TextureCompressionTarget.BC7,
-            TextureMapKind.Mask => TextureCompressionTarget.BC7,
             TextureMapKind.Index => TextureCompressionTarget.BC5,
             TextureMapKind.Specular => TextureCompressionTarget.BC3,
-            TextureMapKind.Diffuse => TextureCompressionTarget.BC7,
             _ => TextureCompressionTarget.BC7
         };
 
@@ -370,21 +397,13 @@ public sealed class TextureMetadataHelper
             : "Suggested to balance visual quality and file size.");
     }
 
-    private static string GuessCustomizationSlot(string? gamePath)
+    private static string GuessCustomizationSlot(string normalized)
     {
-        var normalized = Normalize(gamePath);
-        var fileName = Path.GetFileName(normalized);
-
-        if (!string.IsNullOrEmpty(fileName))
-        {
-            if (fileName.StartsWith("bibo", StringComparison.OrdinalIgnoreCase)
-                || fileName.Contains("gen3", StringComparison.OrdinalIgnoreCase)
-                || fileName.Contains("tfgen3", StringComparison.OrdinalIgnoreCase)
-                || fileName.Contains("skin", StringComparison.OrdinalIgnoreCase))
-            {
-                return "Skin";
-            }
-        }
+        var fileName = Path.GetFileName(normalized.AsSpan());
+        if (fileName.StartsWith("bibo", StringComparison.OrdinalIgnoreCase)
+            || fileName.Contains("gen3", StringComparison.OrdinalIgnoreCase)
+            || fileName.Contains("skin", StringComparison.OrdinalIgnoreCase))
+            return "Skin";
 
         if (normalized.Contains("hair", StringComparison.OrdinalIgnoreCase))
             return "Hair";

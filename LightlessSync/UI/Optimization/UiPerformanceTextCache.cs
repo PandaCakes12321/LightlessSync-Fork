@@ -2,7 +2,7 @@ using System.Globalization;
 
 namespace LightlessSync.UI.Optimization;
 
-internal readonly record struct UiPerformanceTextMetrics(long VramBytes, long TriangleCount)
+internal readonly record struct UiPerformanceTextMetrics(long VramBytes, long TriangleCount, bool IsVramPartial = false)
 {
     public bool HasData => VramBytes >= 0 || TriangleCount >= 0;
 }
@@ -42,12 +42,17 @@ internal static class UiPerformanceText
             return FormatTriangleCount(metrics.TriangleCount, includeSuffix: true);
         }
 
-        if (metrics.TriangleCount < 0)
-        {
-            return UiSharedService.ByteToString(metrics.VramBytes);
-        }
+        string vram = FormatVramBytes(metrics.VramBytes, metrics.IsVramPartial);
+        return metrics.TriangleCount < 0 ? vram : $"{vram} / {FormatTriangleCount(metrics.TriangleCount, includeSuffix: true)}";
+    }
 
-        return $"{UiSharedService.ByteToString(metrics.VramBytes)} / {FormatTriangleCount(metrics.TriangleCount, includeSuffix: true)}";
+    public static string FormatVramBytes(long bytes, bool isPartial)
+    {
+        if (bytes < 0)
+            return "n/a";
+
+        string formatted = UiSharedService.ByteToString(bytes);
+        return isPartial ? "≥" + formatted : formatted;
     }
 
     public static string FormatTriangleCount(long triangleCount, bool includeSuffix = false)

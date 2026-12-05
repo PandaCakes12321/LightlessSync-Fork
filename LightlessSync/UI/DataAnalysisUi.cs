@@ -1,6 +1,7 @@
-﻿using Dalamud.Bindings.ImGui;
+using Dalamud.Bindings.ImGui;
 using Dalamud.Interface;
 using Dalamud.Interface.Colors;
+using Dalamud.Interface.Textures;
 using Dalamud.Interface.Textures.TextureWraps;
 using Dalamud.Interface.Utility;
 using Dalamud.Interface.Utility.Raii;
@@ -14,7 +15,9 @@ using LightlessSync.Services.Mediator;
 using LightlessSync.Services.ModelDecimation;
 using LightlessSync.Services.TextureCompression;
 using LightlessSync.UI.Models;
+using LightlessSync.UI.Optimization;
 using LightlessSync.UI.Services;
+using LightlessSync.UI.Tooltips;
 using LightlessSync.Utils;
 using Microsoft.Extensions.Logging;
 using OtterTex;
@@ -22,10 +25,10 @@ using Penumbra.Api.Enums;
 using SixLabors.ImageSharp;
 using SixLabors.ImageSharp.PixelFormats;
 using SixLabors.ImageSharp.Processing;
-using System.Buffers.Binary;
+using System.Buffers;
 using System.Globalization;
 using System.Numerics;
-using LightlessSync.UI.Tooltips;
+using System.Runtime.InteropServices;
 using ImageSharpImage = SixLabors.ImageSharp.Image;
 
 namespace LightlessSync.UI;
@@ -39,6 +42,7 @@ public class DataAnalysisUi : WindowMediatorSubscriberBase
     private const float TextureFilterSplitterWidth = 8f;
     private const float TextureDetailSplitterWidth = 12f;
     private const float TextureDetailSplitterCollapsedWidth = 18f;
+    private const float MinTextureTableWidth = 1100f;
     private const float SelectedFilePanelLogicalHeight = 90f;
     private const float TextureHoverPreviewDelaySeconds = 1.75f;
     private const float TextureHoverPreviewSize = 350f;
@@ -62,19 +66,18 @@ public class DataAnalysisUi : WindowMediatorSubscriberBase
     private readonly RuntimeScopeWorkTracker _shutdownWorkTracker = new();
     private readonly SemaphoreSlim _previewWorker = new(1, 1);
 
-    private readonly List<TextureRow> _textureRows = new();
-    private readonly Dictionary<string, TextureCompressionTarget> _textureSelections = new(StringComparer.OrdinalIgnoreCase);
-    private readonly HashSet<string> _selectedTextureKeys = new(StringComparer.OrdinalIgnoreCase);
+    private readonly Dictionary<string, TextureCompressionTarget> _textureSelections = new(CachePathUtils.LocalPathComparer);
+    private readonly HashSet<string> _markedTexturePaths = new(CachePathUtils.LocalPathComparer);
     private readonly HashSet<string> _selectedModelKeys = new(StringComparer.OrdinalIgnoreCase);
-    private readonly Dictionary<string, TexturePreviewState> _texturePreviews = new(StringComparer.OrdinalIgnoreCase);
-    private readonly Dictionary<string, TextureResolutionInfo?> _textureResolutionCache = new(StringComparer.OrdinalIgnoreCase);
-    private readonly Dictionary<ObjectKind, TextureWorkspaceTab> _textureWorkspaceTabs = new();
+    private readonly Dictionary<string, (string Hash, TexturePreviewState State)> _texturePreviews = new(StringComparer.OrdinalIgnoreCase);
+    private readonly Dictionary<string, TextureDownscaleService.TexHeaderInfo?> _textureResolutionCache = new(StringComparer.OrdinalIgnoreCase);
     private readonly List<string> _storedPathsToRemove = [];
     private List<TextureCompressionReviewItem> _textureCompressionReviewItems = [];
     private TextureCompressionReviewSummary _textureCompressionReviewSummary = TextureCompressionReviewSummary.Empty;
     private readonly Dictionary<string, string> _filePathResolve = [];
 
-    private Dictionary<ObjectKind, Dictionary<string, CharacterAnalyzer.FileDataEntry>>? _cachedAnalysis;
+    private CharacterAnalysisView _analysis = CharacterAnalysisView.Empty;
+    private Task<CharacterAnalysisView>? _analysisViewTask;
     private CancellationTokenSource _conversionCancellationTokenSource = new();
     private CancellationTokenSource _modelDecimationCts = new();
     private CancellationTokenSource _transientRecordCts = new();
@@ -88,7 +91,7 @@ public class DataAnalysisUi : WindowMediatorSubscriberBase
     private float _modelDetailPaneWidth = 720f;
 
     private string _selectedFileTypeTab = string.Empty;
-    private string _selectedHash = string.Empty;
+    private string _selectedFileKey = string.Empty;
     private string _textureSearch = string.Empty;
     private string _modelSearch = string.Empty;
     private string _textureSlotFilter = "All";
@@ -97,13 +100,16 @@ public class DataAnalysisUi : WindowMediatorSubscriberBase
     private string _selectedJobEntry = string.Empty;
     private string _filterGamePath = string.Empty;
     private string _filterFilePath = string.Empty;
-    private string _textureHoverKey = string.Empty;
+    private TextureRow? _hoveredTextureRow;
+    private TextureRow? _textureHover;
 
     private int _conversionTotalJobs;
     private int _modelDecimationCurrentProgress = 0;
     private int _modelDecimationTotalJobs = 0;
 
-    private bool _hasUpdate = false;
+    private int _analysisRefreshRequested;
+    private int _textureSelectionClearPending;
+    private int _modelSelectionClearPending;
     private bool _modalOpen = false;
     private bool _showModal = false;
     private bool _showTextureCompressionReview = false;
@@ -125,7 +131,8 @@ public class DataAnalysisUi : WindowMediatorSubscriberBase
     private bool _showAlreadyAddedTransients = false;
     private bool _acknowledgeReview = false;
 
-    private Task<TextureRowBuildResult>? _textureRowsBuildTask;
+    private TextureAnalysis _textureAnalysis = new([]);
+    private Task<TextureAnalysis>? _textureRowsBuildTask;
     private CancellationTokenSource? _textureRowsBuildCts;
 
     private ObjectKind _selectedObjectTab;
@@ -159,10 +166,7 @@ public class DataAnalysisUi : WindowMediatorSubscriberBase
         _textureCompressionService = textureCompressionService;
         _textureMetadataHelper = textureMetadataHelper;
         _processingQueue = processingQueue;
-        Mediator.Subscribe<CharacterDataAnalyzedMessage>(this, (_) =>
-        {
-            _hasUpdate = true;
-        });
+        Mediator.Subscribe<CharacterDataAnalyzedMessage>(this, _ => RequestAnalysisRefresh());
         WindowBuilder.For(this)
             .SetSizeConstraints(new Vector2(1240, 680), new Vector2(3840, 2160))
             .Apply();
@@ -170,19 +174,7 @@ public class DataAnalysisUi : WindowMediatorSubscriberBase
         shutdownParticipants.Register(ShutdownAsync);
     }
 
-    private sealed class ModelBatchEntrySnapshot
-    {
-        public ModelBatchEntrySnapshot(string label, long triangles, long size)
-        {
-            Label = label;
-            Triangles = triangles;
-            Size = size;
-        }
-
-        public string Label { get; }
-        public long Triangles { get; }
-        public long Size { get; }
-    }
+    private readonly record struct ModelBatchEntrySnapshot(string Label, long Triangles, long Size);
 
     private enum ModelBatchResultState
     {
@@ -219,10 +211,11 @@ public class DataAnalysisUi : WindowMediatorSubscriberBase
 
     protected override void DrawInternal()
     {
+        _hoveredTextureRow = null;
         HandleTextureCompressionReviewModal();
         HandleConversionModal();
-        RefreshAnalysisCache();
         DrawContentTabs();
+        DrawTextureHoverTooltip();
     }
 
     private bool TextureConversionRunning => _conversionTask != null && !_conversionTask.IsCompleted;
@@ -741,20 +734,48 @@ public class DataAnalysisUi : WindowMediatorSubscriberBase
 
     private void RefreshAnalysisCache()
     {
-        if (!_hasUpdate)
+        if (Interlocked.Exchange(ref _textureSelectionClearPending, 0) != 0)
         {
-            return;
+            _markedTexturePaths.Clear();
+            _textureSelections.Clear();
+            InvalidateTextureRows();
+        }
+        if (Interlocked.Exchange(ref _modelSelectionClearPending, 0) != 0)
+            _selectedModelKeys.Clear();
+
+        if (_analysisViewTask is { IsCompleted: true } completed)
+        {
+            _analysisViewTask = null;
+            if (completed.IsCompletedSuccessfully)
+            {
+                _analysis = completed.Result;
+                InvalidateTextureRows();
+                _selectedModelKeys.RemoveWhere(key => !_analysis.Models.ContainsKey(key));
+            }
+            else if (completed.IsFaulted)
+            {
+                _logger.LogWarning(completed.Exception, "Failed to prepare character analysis.");
+            }
         }
 
-        _cachedAnalysis = CloneAnalysis(_characterAnalyzer.LastAnalysis);
-        _hasUpdate = false;
-        InvalidateTextureRows();
-        PruneModelSelections();
+        if (_analysisViewTask is null && Interlocked.Exchange(ref _analysisRefreshRequested, 0) != 0)
+            _shutdownWorkTracker.TryRun(BuildAnalysisViewAsync, out _analysisViewTask);
     }
+
+    private async Task<CharacterAnalysisView> BuildAnalysisViewAsync(CancellationToken token)
+    {
+        var entries = await _characterAnalyzer.CaptureFileAnalysisAsync(token).ConfigureAwait(false);
+        token.ThrowIfCancellationRequested();
+        return new CharacterAnalysisView(entries);
+    }
+
+    private void RequestAnalysisRefresh() => Interlocked.Exchange(ref _analysisRefreshRequested, 1);
 
     private void DrawContentTabs()
     {
         using var tabBar = ImRaii.TabBar("analysisRecordingTabBar");
+        if (!tabBar)
+            return;
         DrawAnalysisTab();
         DrawTransientFilesTab();
     }
@@ -768,6 +789,7 @@ public class DataAnalysisUi : WindowMediatorSubscriberBase
         }
 
         using var id = ImRaii.PushId("analysis");
+        RefreshAnalysisCache();
         DrawAnalysis();
     }
 
@@ -1204,9 +1226,8 @@ public class DataAnalysisUi : WindowMediatorSubscriberBase
             UiSharedService.TextWrapped("This tab shows you all files and their sizes that are currently in use through your character and associated entities in Lightless");
         });
 
-        if (_cachedAnalysis!.Count == 0) return;
-
-        EnsureTextureRows();
+        if (_analysis.Objects.Count == 0)
+            return;
 
         bool isAnalyzing = _characterAnalyzer.IsAnalysisRunning;
         if (isAnalyzing)
@@ -1218,89 +1239,48 @@ public class DataAnalysisUi : WindowMediatorSubscriberBase
                 _characterAnalyzer.CancelAnalyze();
             }
         }
-        else
+        else if (_analysis.Total.HasPendingSizes)
         {
-            if (_cachedAnalysis!.Any(c => c.Value.Any(f => !f.Value.IsComputed)))
-            {
-                UiSharedService.ColorTextWrapped("Some entries in the analysis have file size not determined yet, press the button below to analyze your current data",
-                    UIColors.Get("LightlessYellow"));
-                if (_uiSharedService.IconTextButton(FontAwesomeIcon.PlayCircle, "Start analysis (missing entries)"))
-                {
-                    _ = _characterAnalyzer.ComputeAnalysis(print: false);
-                }
-            }
-            else
-            {
-                if (_uiSharedService.IconTextButton(FontAwesomeIcon.PlayCircle, "Start analysis (recalculate all entries)"))
-                {
-                    _ = _characterAnalyzer.ComputeAnalysis(print: false, recalculate: true);
-                }
-            }
+            UiSharedService.ColorTextWrapped("Some entries in the analysis have file size not determined yet, press the button below to analyze your current data",
+                UIColors.Get("LightlessYellow"));
+            if (_uiSharedService.IconTextButton(FontAwesomeIcon.PlayCircle, "Start analysis (missing entries)"))
+                _ = _characterAnalyzer.ComputeAnalysis(print: false);
         }
+        else if (_uiSharedService.IconTextButton(FontAwesomeIcon.PlayCircle, "Start analysis (recalculate all entries)"))
+            _ = _characterAnalyzer.ComputeAnalysis(print: false, recalculate: true);
 
         ImGui.Separator();
-
-        var totalFileCount = _cachedAnalysis!.Values.Sum(c => c.Values.Count);
-        var totalActualSize = _cachedAnalysis.Sum(c => c.Value.Sum(entry => entry.Value.OriginalSize));
-        var totalCompressedSize = _cachedAnalysis.Sum(c => c.Value.Sum(entry => entry.Value.CompressedSize));
-        var totalTriangles = _cachedAnalysis.Sum(c => c.Value.Sum(entry => entry.Value.Triangles));
-        var breakdown = string.Join(Environment.NewLine,
-            _cachedAnalysis.Values
-                .SelectMany(f => f.Values)
-                .GroupBy(f => f.FileType, StringComparer.Ordinal)
-                .OrderBy(f => f.Key, StringComparer.Ordinal)
-                .Select(f => $"{f.Key}: {f.Count()} files, size: {UiSharedService.ByteToString(f.Sum(v => v.OriginalSize))}, compressed: {UiSharedService.ByteToString(f.Sum(v => v.CompressedSize))}"));
-
-        DrawAnalysisOverview(totalFileCount, totalActualSize, totalCompressedSize, totalTriangles, breakdown);
+        DrawAnalysisOverview(_analysis);
 
         using var tabbar = ImRaii.TabBar("objectSelection");
-        foreach (var kvp in _cachedAnalysis)
+        if (!tabbar)
+            return;
+
+        foreach (var files in _analysis.Objects)
         {
-            using var id = ImRaii.PushId(kvp.Key.ToString());
-            string tabText = kvp.Key.ToString();
-            if (kvp.Value.Any(f => !f.Value.IsComputed)) tabText += " (!)";
-            using var tab = ImRaii.TabItem(tabText + "###" + kvp.Key.ToString());
-            if (tab.Success)
+            using var id = ImRaii.PushId(files.Id);
+            using var tab = ImRaii.TabItem(files.TabLabel);
+            if (!tab)
+                continue;
+
+            if (_selectedObjectTab != files.Kind)
             {
-                var groupedfiles = kvp.Value.Select(v => v.Value).GroupBy(f => f.FileType, StringComparer.Ordinal).OrderBy(k => k.Key, StringComparer.Ordinal).ToList();
-
-                DrawObjectOverview(kvp.Key, kvp.Value, groupedfiles);
-
-                if (_selectedObjectTab != kvp.Key)
-                {
-                    _selectedHash = string.Empty;
-                    _selectedObjectTab = kvp.Key;
-                    _selectedFileTypeTab = string.Empty;
-                }
-
-                var modelGroup = groupedfiles.FirstOrDefault(g => string.Equals(g.Key, "mdl", StringComparison.OrdinalIgnoreCase));
-                var otherFileGroups = groupedfiles
-                    .Where(g => !string.Equals(g.Key, "tex", StringComparison.OrdinalIgnoreCase)
-                        && !string.Equals(g.Key, "mdl", StringComparison.OrdinalIgnoreCase))
-                    .ToList();
-
-                if (!string.IsNullOrEmpty(_selectedFileTypeTab) &&
-                    otherFileGroups.TrueForAll(g => !string.Equals(g.Key, _selectedFileTypeTab, StringComparison.Ordinal)))
-                {
-                    _selectedFileTypeTab = string.Empty;
-                }
-
-                if (string.IsNullOrEmpty(_selectedFileTypeTab) && otherFileGroups.Count > 0)
-                {
-                    _selectedFileTypeTab = otherFileGroups[0].Key;
-                }
-
-                DrawTextureWorkspace(kvp.Key, modelGroup, otherFileGroups);
+                _selectedObjectTab = files.Kind;
+                _selectedFileKey = string.Empty;
+                _selectedFileTypeTab = string.Empty;
             }
+
+            DrawObjectOverview(files);
+            DrawTextureWorkspace(files);
         }
     }
 
     public override void OnOpen()
     {
-        _hasUpdate = true;
-        _selectedHash = string.Empty;
-        _selectedTextureKey = string.Empty;
-        _selectedTextureKeys.Clear();
+        RequestAnalysisRefresh();
+        _selectedFileKey = string.Empty;
+        SelectTexture(string.Empty);
+        _markedTexturePaths.Clear();
         _textureSelections.Clear();
         _selectedModelKeys.Clear();
         ResetTextureFilters();
@@ -1329,11 +1309,11 @@ public class DataAnalysisUi : WindowMediatorSubscriberBase
     {
         foreach (var preview in _texturePreviews.Values)
         {
-            preview.Dispose();
+            preview.State.Dispose();
         }
 
         _texturePreviews.Clear();
-        _textureHoverKey = string.Empty;
+        _hoveredTextureRow = _textureHover = null;
         _textureHoverStartTime = 0;
     }
 
@@ -1370,18 +1350,13 @@ public class DataAnalysisUi : WindowMediatorSubscriberBase
 
     private void EnsureTextureRows()
     {
-        if (_cachedAnalysis == null)
-        {
-            return;
-        }
-
         if (_textureRowsDirty && _textureRowsBuildTask == null)
         {
             _textureRowsBuildCts?.Dispose();
             _textureRowsBuildCts = new();
-            var snapshot = _cachedAnalysis;
+            var snapshot = _analysis.Entries;
             var buildToken = _textureRowsBuildCts.Token;
-            if (!_shutdownWorkTracker.TryRun(token => Task.FromResult(BuildTextureRows(snapshot, token)), buildToken,
+            if (!_shutdownWorkTracker.TryRun(token => Task.FromResult(TextureAnalysis.Build(snapshot, _textureMetadataHelper, token)), buildToken,
                     out _textureRowsBuildTask))
             {
                 _textureRowsBuildTask = null;
@@ -1394,12 +1369,14 @@ public class DataAnalysisUi : WindowMediatorSubscriberBase
         }
 
         var completedTask = _textureRowsBuildTask;
+        bool superseded = _textureRowsBuildCts?.IsCancellationRequested == true;
         _textureRowsBuildTask = null;
         _textureRowsBuildCts?.Dispose();
         _textureRowsBuildCts = null;
 
-        if (completedTask.IsCanceled)
+        if (superseded || completedTask.IsCanceled)
         {
+            _ = completedTask.Exception;
             return;
         }
 
@@ -1414,21 +1391,12 @@ public class DataAnalysisUi : WindowMediatorSubscriberBase
         _textureRowsDirty = false;
     }
 
-    private void ApplyTextureRowBuild(TextureRowBuildResult result)
+    private void ApplyTextureRowBuild(TextureAnalysis result)
     {
-        _textureRows.Clear();
-        _textureRows.AddRange(result.Rows);
+        _textureAnalysis = result;
+        _textureResolutionCache.Clear();
 
-        foreach (var row in _textureRows)
-        {
-            if (row.IsAlreadyCompressed)
-            {
-                _selectedTextureKeys.Remove(row.Key);
-                _textureSelections.Remove(row.Key);
-            }
-        }
-
-        _selectedTextureKeys.RemoveWhere(key => !result.ValidKeys.Contains(key));
+        _markedTexturePaths.RemoveWhere(path => !result.CompressibleFiles.ContainsKey(path));
 
         foreach (var key in _texturePreviews.Keys.ToArray())
         {
@@ -1438,161 +1406,28 @@ public class DataAnalysisUi : WindowMediatorSubscriberBase
             }
         }
 
-        foreach (var key in _textureResolutionCache.Keys.ToArray())
+        foreach (var path in _textureSelections.Keys.ToArray())
         {
-            if (!result.ValidKeys.Contains(key))
+            if (!result.CompressibleFiles.ContainsKey(path))
             {
-                _textureResolutionCache.Remove(key);
-            }
-        }
-
-        foreach (var key in _textureSelections.Keys.ToArray())
-        {
-            if (!result.ValidKeys.Contains(key))
-            {
-                _textureSelections.Remove(key);
+                _textureSelections.Remove(path);
                 continue;
             }
 
-            _textureSelections[key] = _textureCompressionService.NormalizeTarget(_textureSelections[key]);
+            _textureSelections[path] = _textureCompressionService.NormalizeTarget(_textureSelections[path]);
         }
 
         if (!string.IsNullOrEmpty(_selectedTextureKey) && !result.ValidKeys.Contains(_selectedTextureKey))
         {
-            _selectedTextureKey = string.Empty;
+            SelectTexture(string.Empty);
         }
-    }
-
-    private void PruneModelSelections()
-    {
-        if (_cachedAnalysis == null || _selectedModelKeys.Count == 0)
-        {
-            return;
-        }
-
-        var validKeys = _cachedAnalysis.Values
-            .SelectMany(entries => entries.Values)
-            .Where(entry => string.Equals(entry.FileType, "mdl", StringComparison.OrdinalIgnoreCase))
-            .Select(entry => entry.Hash)
-            .ToHashSet(StringComparer.OrdinalIgnoreCase);
-
-        _selectedModelKeys.RemoveWhere(key => !validKeys.Contains(key));
-    }
-
-    private TextureRowBuildResult BuildTextureRows(
-        Dictionary<ObjectKind, Dictionary<string, CharacterAnalyzer.FileDataEntry>> analysis,
-        CancellationToken token)
-    {
-        var rows = new List<TextureRow>();
-        HashSet<string> validKeys = new(StringComparer.OrdinalIgnoreCase);
-
-        foreach (var (objectKind, entries) in analysis)
-        {
-            foreach (var entry in entries.Values)
-            {
-                token.ThrowIfCancellationRequested();
-
-                if (!string.Equals(entry.FileType, "tex", StringComparison.Ordinal))
-                {
-                    continue;
-                }
-
-                if (entry.FilePaths.Count == 0)
-                {
-                    continue;
-                }
-
-                var primaryFile = entry.FilePaths[0];
-                var duplicatePaths = entry.FilePaths.Skip(1).ToList();
-                var primaryGamePath = entry.GamePaths.FirstOrDefault() ?? string.Empty;
-                var classificationPath = string.IsNullOrEmpty(primaryGamePath) ? primaryFile : primaryGamePath;
-                var mapKind = DetermineTextureRowMapKind(entry.GamePaths, primaryFile);
-                var category = TextureMetadataHelper.DetermineCategory(classificationPath);
-                var slot = TextureMetadataHelper.DetermineSlot(category, classificationPath);
-                var format = entry.Format.Value;
-                var suggestion = TextureMetadataHelper.GetSuggestedTarget(format, mapKind, classificationPath);
-                TextureCompressionTarget? currentTarget = TextureMetadataHelper.TryMapFormatToTarget(format, out var mappedTarget)
-                    ? mappedTarget
-                    : null;
-                var displayName = Path.GetFileName(primaryFile);
-
-                var row = new TextureRow(
-                    objectKind,
-                    entry,
-                    primaryFile,
-                    duplicatePaths,
-                    entry.GamePaths.ToList(),
-                    primaryGamePath,
-                    format,
-                    mapKind,
-                    category,
-                    slot,
-                    displayName,
-                    currentTarget,
-                    suggestion?.Target,
-                    suggestion?.Reason);
-
-                validKeys.Add(row.Key);
-                rows.Add(row);
-            }
-        }
-
-        rows.Sort((a, b) =>
-        {
-            var comp = a.ObjectKind.CompareTo(b.ObjectKind);
-            if (comp != 0)
-                return comp;
-
-            comp = string.Compare(a.Slot, b.Slot, StringComparison.OrdinalIgnoreCase);
-            if (comp != 0)
-                return comp;
-
-            return string.Compare(a.DisplayName, b.DisplayName, StringComparison.OrdinalIgnoreCase);
-        });
-
-        return new TextureRowBuildResult(rows, validKeys);
-    }
-
-    private TextureMapKind DetermineTextureRowMapKind(IReadOnlyList<string> gamePaths, string primaryFile)
-    {
-        TextureMapKind? detected = null;
-        foreach (var gamePath in gamePaths)
-        {
-            if (string.IsNullOrWhiteSpace(gamePath))
-            {
-                continue;
-            }
-
-            var kind = _textureMetadataHelper.DetermineMapKind(gamePath, primaryFile);
-            if (kind == TextureMapKind.Unknown)
-            {
-                continue;
-            }
-
-            if (detected is null)
-            {
-                detected = kind;
-                continue;
-            }
-
-            if (detected.Value != kind)
-            {
-                return TextureMapKind.Unknown;
-            }
-        }
-
-        return detected ?? _textureMetadataHelper.DetermineMapKind(gamePaths.FirstOrDefault(), primaryFile);
     }
 
     private void InvalidateTextureRows()
     {
         _textureRowsDirty = true;
         _textureRowsBuildCts?.Cancel();
-        _textureResolutionCache.Clear();
     }
-
-    private static string MakeTextureKey(ObjectKind objectKind, string primaryFilePath) =>
-        $"{objectKind}|{primaryFilePath}".ToLowerInvariant();
 
     private void ResetTextureFilters()
     {
@@ -1603,43 +1438,15 @@ public class DataAnalysisUi : WindowMediatorSubscriberBase
         _textureSearch = string.Empty;
     }
 
-    private static Dictionary<ObjectKind, Dictionary<string, CharacterAnalyzer.FileDataEntry>> CloneAnalysis(
-        Dictionary<ObjectKind, Dictionary<string, CharacterAnalyzer.FileDataEntry>> source)
-    {
-        var clone = new Dictionary<ObjectKind, Dictionary<string, CharacterAnalyzer.FileDataEntry>>(source.Count);
-
-        foreach (var (objectKind, entries) in source)
-        {
-            var entryClone = new Dictionary<string, CharacterAnalyzer.FileDataEntry>(entries.Count, entries.Comparer);
-
-            foreach (var (entryKey, entry) in entries)
-            {
-                entryClone[entryKey] = new CharacterAnalyzer.FileDataEntry(
-                    hash: entry.Hash,
-                    fileType: entry.FileType,
-                    gamePaths: entry.GamePaths?.ToList() ?? [],
-                    filePaths: entry.FilePaths?.ToList() ?? [],
-                    originalSize: entry.OriginalSize,
-                    compressedSize: entry.CompressedSize,
-                    triangles: entry.Triangles,
-                    cacheEntries: entry.CacheEntries
-                );
-            }
-
-            clone[objectKind] = entryClone;
-        }
-
-        return clone;
-    }
-
-    private void DrawAnalysisOverview(int totalFiles, long totalActualSize, long totalCompressedSize, long totalTriangles, string breakdownTooltip)
+    private void DrawAnalysisOverview(CharacterAnalysisView analysis)
     {
         var scale = ImGuiHelpers.GlobalScale;
         var accent = UIColors.Get("LightlessGreen");
         var accentBg = new Vector4(accent.X, accent.Y, accent.Z, 0.18f);
         var accentBorder = new Vector4(accent.X, accent.Y, accent.Z, 0.4f);
         var infoColor = ImGuiColors.DalamudGrey;
-        var diff = totalActualSize - totalCompressedSize;
+        var total = analysis.Total;
+        var diff = total.OriginalSize - total.CompressedSize;
         string? diffText = null;
         Vector4? diffColor = null;
         if (diff > 0)
@@ -1670,10 +1477,10 @@ public class DataAnalysisUi : WindowMediatorSubscriberBase
                     if (ImGui.BeginTable("analysisOverviewTable", 4, ImGuiTableFlags.SizingFixedFit | ImGuiTableFlags.PadOuterX | ImGuiTableFlags.NoBordersInBody | ImGuiTableFlags.NoHostExtendX))
                     {
                         ImGui.TableNextRow();
-                        DrawSummaryCell(FontAwesomeIcon.ListUl, accent, $"{totalFiles:N0}", totalFiles == 1 ? "Tracked file" : "Tracked files", infoColor, scale, tooltip: breakdownTooltip);
-                        DrawSummaryCell(FontAwesomeIcon.FileArchive, ImGuiColors.DalamudGrey, UiSharedService.ByteToString(totalActualSize), "Actual size", infoColor, scale);
-                        DrawSummaryCell(FontAwesomeIcon.CompressArrowsAlt, UIColors.Get("LightlessYellow2"), UiSharedService.ByteToString(totalCompressedSize), "Compressed size", infoColor, scale, diffText, diffColor);
-                        DrawSummaryCell(FontAwesomeIcon.ChartLine, UIColors.Get("LightlessPurple"), totalTriangles.ToString("N0", CultureInfo.InvariantCulture), "Modded triangles", infoColor, scale);
+                        DrawSummaryCell(FontAwesomeIcon.ListUl, accent, $"{total.Count:N0}", total.Count == 1 ? "Tracked file" : "Tracked files", infoColor, scale, tooltip: analysis.Breakdown);
+                        DrawSummaryCell(FontAwesomeIcon.FileArchive, ImGuiColors.DalamudGrey, UiSharedService.ByteToString(total.OriginalSize), "Actual size", infoColor, scale);
+                        DrawSummaryCell(FontAwesomeIcon.CompressArrowsAlt, UIColors.Get("LightlessYellow2"), UiSharedService.ByteToString(total.CompressedSize), "Compressed size", infoColor, scale, diffText, diffColor);
+                        DrawSummaryCell(FontAwesomeIcon.ChartLine, UIColors.Get("LightlessPurple"), total.Triangles.ToString("N0", CultureInfo.InvariantCulture), "Modded triangles", infoColor, scale);
                         ImGui.EndTable();
                     }
                 }
@@ -1683,24 +1490,15 @@ public class DataAnalysisUi : WindowMediatorSubscriberBase
         ImGuiHelpers.ScaledDummy(6);
     }
 
-    private void DrawObjectOverview(
-        ObjectKind objectKind,
-        IReadOnlyDictionary<string, CharacterAnalyzer.FileDataEntry> entries,
-        IReadOnlyList<IGrouping<string, CharacterAnalyzer.FileDataEntry>> groupedFiles)
+    private void DrawObjectOverview(CharacterAnalysisView.ObjectFiles files)
     {
         var scale = ImGuiHelpers.GlobalScale;
         var accent = UIColors.Get("LightlessPurple");
         var accentBg = new Vector4(accent.X, accent.Y, accent.Z, 0.16f);
         var accentBorder = new Vector4(accent.X, accent.Y, accent.Z, 0.32f);
         var infoColor = ImGuiColors.DalamudGrey;
-        var fileCount = entries.Count;
-        var actualSize = entries.Sum(c => c.Value.OriginalSize);
-        var compressedSize = entries.Sum(c => c.Value.CompressedSize);
-        var triangles = entries.Sum(c => c.Value.Triangles);
-        var breakdown = string.Join(Environment.NewLine,
-            groupedFiles.Select(f =>
-                $"{f.Key}: {f.Count()} files, size: {UiSharedService.ByteToString(f.Sum(v => v.OriginalSize))}, compressed: {UiSharedService.ByteToString(f.Sum(v => v.CompressedSize))}"));
-
+        var objectKind = files.Kind;
+        var (fileCount, actualSize, compressedSize, triangles, _) = files.Total;
         var savings = actualSize - compressedSize;
         string? compressedExtra = null;
         Vector4? compressedExtraColor = null;
@@ -1715,16 +1513,11 @@ public class DataAnalysisUi : WindowMediatorSubscriberBase
             compressedExtraColor = UIColors.Get("DimRed");
         }
 
-        long actualVram = 0;
-        var vramGroup = groupedFiles.SingleOrDefault(v => string.Equals(v.Key, "tex", StringComparison.Ordinal));
-        if (vramGroup != null)
-        {
-            actualVram = vramGroup.Sum(f => f.OriginalSize);
-        }
+        long actualVram = files.TextureGroup?.Total.OriginalSize ?? 0;
 
         string? vramExtra = null;
         Vector4? vramExtraColor = null;
-        var vramSub = vramGroup != null ? "VRAM usage" : "VRAM usage (no textures)";
+        var vramSub = files.TextureGroup != null ? "VRAM usage" : "VRAM usage (no textures)";
         var showThresholds = _playerPerformanceConfig.Current.WarnOnExceedingThresholds
                               || _playerPerformanceConfig.Current.ShowPerformanceIndicator;
         if (showThresholds && actualVram > 0)
@@ -1786,7 +1579,7 @@ public class DataAnalysisUi : WindowMediatorSubscriberBase
                     if (ImGui.BeginTable($"objectOverviewTable##{objectKind}", 5, ImGuiTableFlags.SizingFixedFit | ImGuiTableFlags.PadOuterX | ImGuiTableFlags.NoBordersInBody | ImGuiTableFlags.NoHostExtendX))
                     {
                         ImGui.TableNextRow();
-                        DrawSummaryCell(FontAwesomeIcon.ClipboardList, accent, $"{fileCount:N0}", $"{objectKind} files", infoColor, scale, tooltip: breakdown);
+                        DrawSummaryCell(FontAwesomeIcon.ClipboardList, accent, $"{fileCount:N0}", $"{objectKind} files", infoColor, scale, tooltip: files.Breakdown);
                         DrawSummaryCell(FontAwesomeIcon.FileArchive, ImGuiColors.DalamudGrey, UiSharedService.ByteToString(actualSize), "Actual size", infoColor, scale);
                         DrawSummaryCell(FontAwesomeIcon.CompressArrowsAlt, UIColors.Get("LightlessYellow2"), UiSharedService.ByteToString(compressedSize), "Compressed size", infoColor, scale, compressedExtra, compressedExtraColor);
                         DrawSummaryCell(FontAwesomeIcon.Memory, UIColors.Get("LightlessBlue"), UiSharedService.ByteToString(actualVram), vramSub, infoColor, scale, vramExtra, vramExtraColor);
@@ -1799,41 +1592,6 @@ public class DataAnalysisUi : WindowMediatorSubscriberBase
 
         ImGuiHelpers.ScaledDummy(4);
     }
-
-    private enum TextureWorkspaceTab
-    {
-        Textures,
-        Models,
-        OtherFiles
-    }
-
-    private sealed record TextureRow(
-        ObjectKind ObjectKind,
-        CharacterAnalyzer.FileDataEntry Entry,
-        string PrimaryFilePath,
-        IReadOnlyList<string> DuplicateFilePaths,
-        IReadOnlyList<string> GamePaths,
-        string PrimaryGamePath,
-        string Format,
-        TextureMapKind MapKind,
-        TextureUsageCategory Category,
-        string Slot,
-        string DisplayName,
-        TextureCompressionTarget? CurrentTarget,
-        TextureCompressionTarget? SuggestedTarget,
-        string? SuggestionReason)
-    {
-        public string Key { get; } = MakeTextureKey(ObjectKind, PrimaryFilePath);
-        public string Hash => Entry.Hash;
-        public long OriginalSize => Entry.OriginalSize;
-        public long CompressedSize => Entry.CompressedSize;
-        public bool IsComputed => Entry.IsComputed;
-        public bool IsAlreadyCompressed => CurrentTarget.HasValue;
-    }
-
-    private sealed record TextureRowBuildResult(
-        List<TextureRow> Rows,
-        HashSet<string> ValidKeys);
 
     private readonly record struct TextureCompressionReviewSummary(
         int FileCount,
@@ -1859,153 +1617,56 @@ public class DataAnalysisUi : WindowMediatorSubscriberBase
         TextureCompressionTarget Target,
         long OriginalSize);
 
-    private readonly struct TextureResolutionInfo
+    private void DrawTextureWorkspace(CharacterAnalysisView.ObjectFiles files)
     {
-        public TextureResolutionInfo(ushort width, ushort height, ushort depth, ushort mipLevels)
+        var objectKind = files.Kind;
+        var modelGroup = files.ModelGroup;
+        var otherFileGroups = files.OtherGroups;
+        if (modelGroup is null && otherFileGroups.Count == 0)
         {
-            Width = width;
-            Height = height;
-            Depth = depth;
-            MipLevels = mipLevels;
-        }
-
-        public ushort Width { get; }
-        public ushort Height { get; }
-        public ushort Depth { get; }
-        public ushort MipLevels { get; }
-    }
-
-    private void DrawTextureWorkspace(
-        ObjectKind objectKind,
-        IGrouping<string, CharacterAnalyzer.FileDataEntry>? modelGroup,
-        IReadOnlyList<IGrouping<string, CharacterAnalyzer.FileDataEntry>> otherFileGroups)
-    {
-        if (!_textureWorkspaceTabs.ContainsKey(objectKind))
-        {
-            _textureWorkspaceTabs[objectKind] = TextureWorkspaceTab.Textures;
-        }
-
-        var hasModels = modelGroup != null;
-        var hasOther = otherFileGroups.Count > 0;
-        if (!hasModels && !hasOther)
-        {
-            _textureWorkspaceTabs[objectKind] = TextureWorkspaceTab.Textures;
             DrawTextureTabContent(objectKind);
             return;
         }
 
         using var tabBar = ImRaii.TabBar($"textureWorkspaceTabs##{objectKind}");
+        if (!tabBar)
+            return;
 
         using (var texturesTab = ImRaii.TabItem($"Textures###textures_{objectKind}"))
         {
             if (texturesTab)
-            {
-                if (_textureWorkspaceTabs[objectKind] != TextureWorkspaceTab.Textures)
-                {
-                    _textureWorkspaceTabs[objectKind] = TextureWorkspaceTab.Textures;
-                }
                 DrawTextureTabContent(objectKind);
-            }
         }
 
-        if (hasModels && modelGroup != null)
+        if (modelGroup is not null)
         {
             using var modelsTab = ImRaii.TabItem($"Models###models_{objectKind}");
             if (modelsTab)
-            {
-                if (_textureWorkspaceTabs[objectKind] != TextureWorkspaceTab.Models)
-                {
-                    _textureWorkspaceTabs[objectKind] = TextureWorkspaceTab.Models;
-                }
                 DrawModelWorkspace(modelGroup);
-            }
         }
 
-        if (hasOther)
+        if (otherFileGroups.Count > 0)
         {
             using var otherFilesTab = ImRaii.TabItem($"Other file types###other_{objectKind}");
             if (otherFilesTab)
-            {
-                if (_textureWorkspaceTabs[objectKind] != TextureWorkspaceTab.OtherFiles)
-                {
-                    _textureWorkspaceTabs[objectKind] = TextureWorkspaceTab.OtherFiles;
-                }
                 DrawOtherFileWorkspace(otherFileGroups);
-            }
         }
     }
 
     private void DrawTextureTabContent(ObjectKind objectKind)
     {
+        EnsureTextureRows();
         var scale = ImGuiHelpers.GlobalScale;
-        if (_textureRowsBuildTask != null && !_textureRowsBuildTask.IsCompleted && _textureRows.Count == 0)
+        if (_textureRowsBuildTask is { IsCompleted: false } && _textureAnalysis.Rows.Count == 0)
         {
             UiSharedService.ColorText("Building texture list.", ImGuiColors.DalamudGrey);
             return;
         }
-        var objectRows = _textureRows.Where(row => row.ObjectKind == objectKind).ToList();
-        var hasAnyTextureRows = objectRows.Count > 0;
-        var availableCategories = objectRows.Select(row => row.Category)
-            .Distinct()
-            .OrderBy(c => c.ToString(), StringComparer.Ordinal)
-            .ToList();
-        var availableSlots = objectRows
-            .Select(row => row.Slot)
-            .Distinct(StringComparer.OrdinalIgnoreCase)
-            .OrderBy(s => s, StringComparer.OrdinalIgnoreCase)
-            .ToList();
-        var availableMapKinds = objectRows.Select(row => row.MapKind)
-            .Distinct()
-            .OrderBy(m => m.ToString(), StringComparer.Ordinal)
-            .ToList();
-
-        var totalTextureCount = objectRows.Count;
-        var totalTextureOriginal = objectRows.Sum(row => row.OriginalSize);
-        var totalTextureCompressed = objectRows.Sum(row => row.CompressedSize);
-
-        IEnumerable<TextureRow> filtered = objectRows;
-
-        if (_textureCategoryFilter is { } categoryFilter)
-        {
-            filtered = filtered.Where(row => row.Category == categoryFilter);
-        }
-
-        if (!string.Equals(_textureSlotFilter, "All", StringComparison.Ordinal))
-        {
-            filtered = filtered.Where(row => string.Equals(row.Slot, _textureSlotFilter, StringComparison.OrdinalIgnoreCase));
-        }
-
-        if (_textureMapFilter is { } mapFilter)
-        {
-            filtered = filtered.Where(row => row.MapKind == mapFilter);
-        }
-
-        if (_textureTargetFilter is { } targetFilter)
-        {
-            filtered = filtered.Where(row =>
-                (row.CurrentTarget != null && row.CurrentTarget == targetFilter) ||
-                (row.CurrentTarget == null && row.SuggestedTarget == targetFilter));
-        }
-
-        if (!string.IsNullOrWhiteSpace(_textureSearch))
-        {
-            var term = _textureSearch.Trim();
-            filtered = filtered.Where(row =>
-                row.DisplayName.Contains(term, StringComparison.OrdinalIgnoreCase) ||
-                row.PrimaryGamePath.Contains(term, StringComparison.OrdinalIgnoreCase) ||
-                row.Hash.Contains(term, StringComparison.OrdinalIgnoreCase));
-        }
-
-        var rows = filtered.ToList();
-
-        if (!string.IsNullOrEmpty(_selectedTextureKey)
-            && rows.All(r => !string.Equals(r.Key, _selectedTextureKey, StringComparison.Ordinal)))
-        {
-            _selectedTextureKey = rows.FirstOrDefault()?.Key ?? string.Empty;
-        }
-
-        var totalOriginal = rows.Sum(r => r.OriginalSize);
-        var totalCompressed = rows.Sum(r => r.CompressedSize);
+        var filter = new TextureAnalysis.Filter(objectKind, _textureCategoryFilter, _textureSlotFilter,
+            _textureMapFilter, _textureTargetFilter, _textureSearch);
+        var view = _textureAnalysis.GetView(filter);
+        if (_selectedTextureKey.Length != 0 && view.Find(_selectedTextureKey) is null)
+            SelectTexture(view.Rows.FirstOrDefault()?.Key ?? string.Empty);
 
         var availableSize = ImGui.GetContentRegionAvail();
         var windowPos = ImGui.GetWindowPos();
@@ -2074,13 +1735,7 @@ public class DataAnalysisUi : WindowMediatorSubscriberBase
         {
             if (filters)
             {
-                DrawTextureFilters(
-                    availableCategories,
-                    availableSlots,
-                    availableMapKinds,
-                    totalTextureCount,
-                    totalTextureOriginal,
-                    totalTextureCompressed);
+                DrawTextureFilters(view.Source);
             }
         }
         ImGui.EndGroup();
@@ -2092,11 +1747,12 @@ public class DataAnalysisUi : WindowMediatorSubscriberBase
         var maxFilterResize = Math.Min(MaxTextureFilterPaneWidth, Math.Max(minFilterWidth, availableSize.X - minCenterWidth - detailMinForLayout - totalSplitterWidth - totalSpacing));
         DrawVerticalResizeHandle("##textureFilterSplitter", filterTopLocal.Y, filterHeight, ref _textureFilterPaneWidth, minFilterWidth, maxFilterResize, out _);
 
-        TextureRow? selectedRow;
+        var selectedRow = view.Find(_selectedTextureKey);
         ImGui.BeginGroup();
         using (var tableChild = ImRaii.Child("textureTableArea", new Vector2(centerWidth, 0), false))
         {
-            selectedRow = DrawTextureTable(rows, totalOriginal, totalCompressed, hasAnyTextureRows);
+            if (tableChild)
+                selectedRow = DrawTextureTable(view);
         }
         ImGui.EndGroup();
 
@@ -2130,20 +1786,19 @@ public class DataAnalysisUi : WindowMediatorSubscriberBase
             ImGui.BeginGroup();
             using (var detailChild = ImRaii.Child("textureDetailPane", new Vector2(detailWidth, 0), true))
             {
-                DrawTextureDetail(selectedRow);
+                if (detailChild)
+                    DrawTextureDetail(selectedRow);
             }
             ImGui.EndGroup();
         }
     }
 
-    private void DrawTextureFilters(
-        IReadOnlyList<TextureUsageCategory> categories,
-        IReadOnlyList<string> slots,
-        IReadOnlyList<TextureMapKind> mapKinds,
-        int totalTextureCount,
-        long totalTextureOriginal,
-        long totalTextureCompressed)
+    private void DrawTextureFilters(TextureAnalysis.ObjectTextures source)
     {
+        var categories = source.Categories;
+        var slots = source.Slots;
+        var mapKinds = source.Maps;
+        int totalTextureCount = source.Rows.Count;
         var scale = ImGuiHelpers.GlobalScale;
         var accent = UIColors.Get("LightlessBlue");
         var accentBg = new Vector4(accent.X, accent.Y, accent.Z, 0.14f);
@@ -2169,8 +1824,8 @@ public class DataAnalysisUi : WindowMediatorSubscriberBase
                         {
                             ImGui.TableNextRow();
                             DrawSummaryCell(FontAwesomeIcon.Images, accent, $"{totalTextureCount:N0}", totalTextureCount == 1 ? "tex file" : "tex files", infoColor, scale);
-                            DrawSummaryCell(FontAwesomeIcon.FileArchive, ImGuiColors.DalamudGrey, UiSharedService.ByteToString(totalTextureOriginal), "Actual size", infoColor, scale);
-                            DrawSummaryCell(FontAwesomeIcon.CompressArrowsAlt, UIColors.Get("LightlessYellow2"), UiSharedService.ByteToString(totalTextureCompressed), "Compressed size", infoColor, scale);
+                            DrawSummaryCell(FontAwesomeIcon.FileArchive, ImGuiColors.DalamudGrey, UiSharedService.ByteToString(source.OriginalSize), "Actual size", infoColor, scale);
+                            DrawSummaryCell(FontAwesomeIcon.CompressArrowsAlt, UIColors.Get("LightlessYellow2"), UiSharedService.ByteToString(source.CompressedSize), "Compressed size", infoColor, scale);
                             ImGui.EndTable();
                         }
                     }
@@ -2379,7 +2034,7 @@ public class DataAnalysisUi : WindowMediatorSubscriberBase
         }
     }
 
-    private void DrawModelWorkspace(IGrouping<string, CharacterAnalyzer.FileDataEntry> modelGroup)
+    private void DrawModelWorkspace(CharacterAnalysisView.FileGroup modelGroup)
     {
         var scale = ImGuiHelpers.GlobalScale;
         ImGuiHelpers.ScaledDummy(0);
@@ -2404,9 +2059,7 @@ public class DataAnalysisUi : WindowMediatorSubscriberBase
                 warningRectValid = true;
                 using (ImRaii.Disabled(showWarning || showResultSummary))
                 {
-                    var originalTotal = modelGroup.Sum(c => c.OriginalSize);
-                    var compressedTotal = modelGroup.Sum(c => c.CompressedSize);
-                    var triangleTotal = modelGroup.Sum(c => c.Triangles);
+                    var modelTotals = modelGroup.Total;
 
                     var availableWidth = ImGui.GetContentRegionAvail().X;
                     var splitSpacingX = 4f * scale;
@@ -2465,16 +2118,16 @@ public class DataAnalysisUi : WindowMediatorSubscriberBase
                                         {
                                             ImGui.TableNextRow();
                                             DrawSummaryCell(FontAwesomeIcon.LayerGroup, countColor,
-                                                modelGroup.Count().ToString("N0", CultureInfo.InvariantCulture),
+                                                modelTotals.Count.ToString("N0", CultureInfo.InvariantCulture),
                                                 "Model files", infoColor, scale);
                                             DrawSummaryCell(FontAwesomeIcon.FileArchive, actualColor,
-                                                UiSharedService.ByteToString(originalTotal),
+                                                UiSharedService.ByteToString(modelTotals.OriginalSize),
                                                 "Actual size", infoColor, scale);
                                             DrawSummaryCell(FontAwesomeIcon.CompressArrowsAlt, compressedColor,
-                                                UiSharedService.ByteToString(compressedTotal),
+                                                UiSharedService.ByteToString(modelTotals.CompressedSize),
                                                 "Compressed size", infoColor, scale);
                                             DrawSummaryCell(FontAwesomeIcon.ProjectDiagram, triColor,
-                                                triangleTotal.ToString("N0", CultureInfo.InvariantCulture),
+                                                modelTotals.Triangles.ToString("N0", CultureInfo.InvariantCulture),
                                                 "Triangles", infoColor, scale);
                                         }
                                     }
@@ -2558,7 +2211,7 @@ public class DataAnalysisUi : WindowMediatorSubscriberBase
         }
     }
 
-    private void DrawOtherFileWorkspace(IReadOnlyList<IGrouping<string, CharacterAnalyzer.FileDataEntry>> otherFileGroups)
+    private void DrawOtherFileWorkspace(IReadOnlyList<CharacterAnalysisView.FileGroup> otherFileGroups)
     {
         if (otherFileGroups.Count == 0)
         {
@@ -2570,7 +2223,7 @@ public class DataAnalysisUi : WindowMediatorSubscriberBase
         ImGuiHelpers.ScaledDummy(8);
         var accent = UIColors.Get("LightlessBlue");
         var sectionAvail = ImGui.GetContentRegionAvail().Y;
-        IGrouping<string, CharacterAnalyzer.FileDataEntry>? activeGroup = null;
+        var activeGroup = otherFileGroups[0];
 
         using (ImRaii.PushStyle(ImGuiStyleVar.ChildBorderSize, MathF.Max(1f, ImGui.GetStyle().ChildBorderSize)))
         using (ImRaii.PushStyle(ImGuiStyleVar.ChildRounding, 6f * scale))
@@ -2584,37 +2237,29 @@ public class DataAnalysisUi : WindowMediatorSubscriberBase
                 ImGuiHelpers.ScaledDummy(4);
 
                 using var tabBar = ImRaii.TabBar("otherFileTabs", ImGuiTabBarFlags.NoCloseWithMiddleMouseButton);
+                if (!tabBar)
+                    return;
+
                 foreach (var fileGroup in otherFileGroups)
                 {
-                    string tabLabel = $"{fileGroup.Key} [{fileGroup.Count()}]";
-                    var requiresCompute = fileGroup.Any(k => !k.IsComputed);
+                    var totals = fileGroup.Total;
+                    var requiresCompute = totals.HasPendingSizes;
                     using var tabCol = ImRaii.PushColor(ImGuiCol.Tab, UiSharedService.Color(UIColors.Get("LightlessYellow")), requiresCompute);
-                    if (requiresCompute)
-                    {
-                        tabLabel += " (!)";
-                    }
-
                     var textCol = ImRaii.PushColor(ImGuiCol.Text, UiSharedService.Color(new Vector4(0, 0, 0, 1)),
                         requiresCompute && !string.Equals(_selectedFileTypeTab, fileGroup.Key, StringComparison.Ordinal));
-                    var tabItem = ImRaii.TabItem(tabLabel + "###other_" + fileGroup.Key);
+                    using var tabItem = ImRaii.TabItem(fileGroup.TabLabel);
                     textCol.Dispose();
 
                     if (!tabItem)
-                    {
-                        tabItem.Dispose();
                         continue;
-                    }
 
                     activeGroup = fileGroup;
 
                     if (!string.Equals(_selectedFileTypeTab, fileGroup.Key, StringComparison.Ordinal))
                     {
                         _selectedFileTypeTab = fileGroup.Key;
-                        _selectedHash = string.Empty;
+                        _selectedFileKey = string.Empty;
                     }
-
-                    var originalTotal = fileGroup.Sum(c => c.OriginalSize);
-                    var compressedTotal = fileGroup.Sum(c => c.CompressedSize);
 
                     var badgeBg = new Vector4(accent.X, accent.Y, accent.Z, 0.18f);
                     var badgeBorder = new Vector4(accent.X, accent.Y, accent.Z, 0.35f);
@@ -2643,13 +2288,13 @@ public class DataAnalysisUi : WindowMediatorSubscriberBase
                                 {
                                     ImGui.TableNextRow();
                                     DrawSummaryCell(FontAwesomeIcon.LayerGroup, countColor,
-                                        fileGroup.Count().ToString("N0", CultureInfo.InvariantCulture),
+                                        totals.Count.ToString("N0", CultureInfo.InvariantCulture),
                                         $"{fileGroup.Key} files", infoColor, scale);
                                     DrawSummaryCell(FontAwesomeIcon.FileArchive, actualColor,
-                                        UiSharedService.ByteToString(originalTotal),
+                                        UiSharedService.ByteToString(totals.OriginalSize),
                                         "Actual size", infoColor, scale);
                                     DrawSummaryCell(FontAwesomeIcon.CompressArrowsAlt, compressedColor,
-                                        UiSharedService.ByteToString(compressedTotal),
+                                        UiSharedService.ByteToString(totals.CompressedSize),
                                         "Compressed size", infoColor, scale);
                                 }
                             }
@@ -2664,14 +2309,8 @@ public class DataAnalysisUi : WindowMediatorSubscriberBase
                         DrawTable(fileGroup);
                     }
 
-                    tabItem.Dispose();
                 }
             }
-        }
-
-        if (activeGroup == null && otherFileGroups.Count > 0)
-        {
-            activeGroup = otherFileGroups[0];
         }
 
         DrawSelectedFileDetails(activeGroup);
@@ -3114,7 +2753,6 @@ public class DataAnalysisUi : WindowMediatorSubscriberBase
     private void DrawModelBatchActions()
     {
         var scale = ImGuiHelpers.GlobalScale;
-        PruneModelSelections();
         var selectionCount = _selectedModelKeys.Count;
         var decimationRunning = _modelDecimationTask != null && !_modelDecimationTask.IsCompleted;
 
@@ -3171,14 +2809,10 @@ public class DataAnalysisUi : WindowMediatorSubscriberBase
         }
     }
 
-    private void DrawModelDetailPane(IGrouping<string, CharacterAnalyzer.FileDataEntry> modelGroup)
+    private void DrawModelDetailPane(CharacterAnalysisView.FileGroup modelGroup)
     {
         var scale = ImGuiHelpers.GlobalScale;
-        CharacterAnalyzer.FileDataEntry? selected = null;
-        if (!string.IsNullOrEmpty(_selectedHash))
-        {
-            selected = modelGroup.FirstOrDefault(entry => string.Equals(entry.Hash, _selectedHash, StringComparison.Ordinal));
-        }
+        var selected = modelGroup.Find(_selectedFileKey);
 
         UiSharedService.ColorText("Model Details", UIColors.Get("LightlessPurple"));
         if (selected != null)
@@ -3357,12 +2991,8 @@ public class DataAnalysisUi : WindowMediatorSubscriberBase
         }
     }
 
-    private void DrawSelectedFileDetails(IGrouping<string, CharacterAnalyzer.FileDataEntry>? fileGroup)
+    private void DrawSelectedFileDetails(CharacterAnalysisView.FileGroup? fileGroup)
     {
-        var hasGroup = fileGroup != null;
-        var selectionInGroup = hasGroup && !string.IsNullOrEmpty(_selectedHash) &&
-            fileGroup!.Any(entry => string.Equals(entry.Hash, _selectedHash, StringComparison.Ordinal));
-
         var scale = ImGuiHelpers.GlobalScale;
         var accent = UIColors.Get("LightlessBlue");
         var accentBg = new Vector4(accent.X, accent.Y, accent.Z, 0.12f);
@@ -3380,10 +3010,7 @@ public class DataAnalysisUi : WindowMediatorSubscriberBase
                 return;
             }
 
-            if (!selectionInGroup ||
-                _cachedAnalysis == null ||
-                !_cachedAnalysis.TryGetValue(_selectedObjectTab, out var objectEntries) ||
-                !objectEntries.TryGetValue(_selectedHash, out var item))
+            if (fileGroup?.Find(_selectedFileKey) is not { } item)
             {
                 UiSharedService.ColorText("Select a file row to view details.", ImGuiColors.DalamudGrey);
                 return;
@@ -3391,13 +3018,13 @@ public class DataAnalysisUi : WindowMediatorSubscriberBase
 
             UiSharedService.ColorText("Selected file:", UIColors.Get("LightlessBlue"));
             ImGui.SameLine();
-            UiSharedService.ColorText(_selectedHash, UIColors.Get("LightlessYellow"));
+            UiSharedService.ColorText(item.Hash, UIColors.Get("LightlessYellow"));
 
             ImGuiHelpers.ScaledDummy(2);
 
             UiSharedService.ColorText("Local file path:", UIColors.Get("LightlessBlue"));
             ImGui.SameLine();
-            UiSharedService.TextWrapped(item.FilePaths[0]);
+            UiSharedService.TextWrapped(item.FilePaths.FirstOrDefault() ?? "Unavailable");
             if (item.FilePaths.Count > 1)
             {
                 ImGui.SameLine();
@@ -3409,7 +3036,7 @@ public class DataAnalysisUi : WindowMediatorSubscriberBase
 
             UiSharedService.ColorText("Used by game path:", UIColors.Get("LightlessBlue"));
             ImGui.SameLine();
-            UiSharedService.TextWrapped(item.GamePaths[0]);
+            UiSharedService.TextWrapped(item.GamePaths.FirstOrDefault() ?? "Unavailable");
             if (item.GamePaths.Count > 1)
             {
                 ImGui.SameLine();
@@ -3421,8 +3048,11 @@ public class DataAnalysisUi : WindowMediatorSubscriberBase
         }
     }
 
-    private TextureRow? DrawTextureTable(IReadOnlyList<TextureRow> rows, long totalOriginal, long totalCompressed, bool hasAnyTextureRows)
+    private TextureRow? DrawTextureTable(TextureAnalysis.View view)
     {
+        var rows = view.Rows;
+        long totalOriginal = view.OriginalSize;
+        long totalCompressed = view.CompressedSize;
         var scale = ImGuiHelpers.GlobalScale;
         if (rows.Count > 0)
         {
@@ -3482,7 +3112,7 @@ public class DataAnalysisUi : WindowMediatorSubscriberBase
         }
         else
         {
-            if (hasAnyTextureRows)
+            if (view.Source.Rows.Count > 0)
             {
                 UiSharedService.TextWrapped("No textures match the current filters. Try clearing filters or refreshing the analysis session.");
             }
@@ -3495,7 +3125,7 @@ public class DataAnalysisUi : WindowMediatorSubscriberBase
         UiSharedService.TextWrapped("Mark textures using the checkbox to add them to the compression queue. You can adjust the target format for each texture before starting the batch compression.");
 
         bool conversionRunning = _conversionTask != null && !_conversionTask.IsCompleted;
-        var activeSelectionCount = _textureRows.Count(row => _selectedTextureKeys.Contains(row.Key) && !row.IsAlreadyCompressed);
+        int activeSelectionCount = _markedTexturePaths.Count;
         bool hasSelection = activeSelectionCount > 0;
         using (ImRaii.Disabled(conversionRunning || !hasSelection))
         {
@@ -3506,11 +3136,11 @@ public class DataAnalysisUi : WindowMediatorSubscriberBase
             }
         }
         ImGui.SameLine();
-        using (ImRaii.Disabled(_selectedTextureKeys.Count == 0 && _textureSelections.Count == 0))
+        using (ImRaii.Disabled(!hasSelection && _textureSelections.Count == 0))
         {
             if (_uiSharedService.IconTextButton(FontAwesomeIcon.Broom, "Clear marks", 160f * scale))
             {
-                _selectedTextureKeys.Clear();
+                _markedTexturePaths.Clear();
                 _textureSelections.Clear();
             }
         }
@@ -3531,85 +3161,8 @@ public class DataAnalysisUi : WindowMediatorSubscriberBase
         UiSharedService.AttachToolTip("Hold CTRL to open the compression popup preview.");
 #endif
 
-        using (var table = ImRaii.Table("textureDataTable", 9,
-                   ImGuiTableFlags.RowBg | ImGuiTableFlags.ScrollY | ImGuiTableFlags.SizingStretchProp | ImGuiTableFlags.BordersOuter | ImGuiTableFlags.BordersInnerV | ImGuiTableFlags.Sortable,
-                   new Vector2(-1, 0)))
-        {
-            if (table)
-            {
-                ImGui.TableSetupColumn("##select", ImGuiTableColumnFlags.WidthFixed | ImGuiTableColumnFlags.NoSort, 32f * scale);
-                ImGui.TableSetupColumn("Texture", ImGuiTableColumnFlags.WidthFixed | ImGuiTableColumnFlags.NoSort, 310f * scale);
-                ImGui.TableSetupColumn("Slot", ImGuiTableColumnFlags.NoSort);
-                ImGui.TableSetupColumn("Map", ImGuiTableColumnFlags.NoSort);
-                ImGui.TableSetupColumn("Format", ImGuiTableColumnFlags.NoSort);
-                ImGui.TableSetupColumn("Recommended", ImGuiTableColumnFlags.NoSort);
-                ImGui.TableSetupColumn("Target", ImGuiTableColumnFlags.WidthFixed | ImGuiTableColumnFlags.NoSort, 140f * scale);
-                ImGui.TableSetupColumn("Original", ImGuiTableColumnFlags.PreferSortDescending);
-                ImGui.TableSetupColumn("Compressed", ImGuiTableColumnFlags.PreferSortDescending);
-                ImGui.TableSetupScrollFreeze(0, 1);
-                DrawTextureTableHeaderRow();
-
-                var targets = _textureCompressionService.SelectableTargets;
-
-                IEnumerable<TextureRow> orderedRows = rows;
-                var sortSpecs = ImGui.TableGetSortSpecs();
-                var sizeSortColumn = -1;
-                var sizeSortDirection = ImGuiSortDirection.Ascending;
-                if (sortSpecs.SpecsCount > 0)
-                {
-                    var spec = sortSpecs.Specs[0];
-                    if (spec.ColumnIndex is 7 or 8)
-                    {
-                        sizeSortColumn = spec.ColumnIndex;
-                        sizeSortDirection = spec.SortDirection;
-                    }
-                }
-
-                var hasSizeSort = sizeSortColumn != -1;
-                var indexedRows = rows.Select((row, idx) => (row, idx));
-
-                if (_textureFormatSortMode != TextureFormatSortMode.None)
-                {
-                    bool compressedFirst = _textureFormatSortMode == TextureFormatSortMode.CompressedFirst;
-                    int GroupKey(TextureRow row) => row.IsAlreadyCompressed == compressedFirst ? 0 : 1;
-                    long SizeKey(TextureRow row) => sizeSortColumn == 7 ? row.OriginalSize : row.CompressedSize;
-
-                    var ordered = indexedRows.OrderBy(pair => GroupKey(pair.row));
-                    if (hasSizeSort)
-                    {
-                        ordered = sizeSortDirection == ImGuiSortDirection.Ascending
-                            ? ordered.ThenBy(pair => SizeKey(pair.row))
-                            : ordered.ThenByDescending(pair => SizeKey(pair.row));
-                    }
-
-                    orderedRows = ordered
-                        .ThenBy(pair => pair.idx)
-                        .Select(pair => pair.row);
-                }
-                else if (hasSizeSort)
-                {
-                    long SizeKey(TextureRow row) => sizeSortColumn == 7 ? row.OriginalSize : row.CompressedSize;
-
-                    orderedRows = sizeSortDirection == ImGuiSortDirection.Ascending
-                        ? indexedRows.OrderBy(pair => SizeKey(pair.row)).ThenBy(pair => pair.idx).Select(pair => pair.row)
-                        : indexedRows.OrderByDescending(pair => SizeKey(pair.row)).ThenBy(pair => pair.idx).Select(pair => pair.row);
-                }
-
-                if (sortSpecs.SpecsCount > 0)
-                {
-                    sortSpecs.SpecsDirty = false;
-                }
-
-                var index = 0;
-                foreach (var row in orderedRows)
-                {
-                    DrawTextureRow(row, targets, index);
-                    index++;
-                }
-            }
-        }
-
-        return rows.FirstOrDefault(r => string.Equals(r.Key, _selectedTextureKey, StringComparison.Ordinal));
+        DrawTextureTableRows(view);
+        return view.Find(_selectedTextureKey);
 
         void DrawSummaryStat(FontAwesomeIcon icon, Vector4 iconColor, string mainText, string subText, Vector4 subColor, string? extraText = null, Vector4? extraColor = null)
         {
@@ -3639,6 +3192,55 @@ public class DataAnalysisUi : WindowMediatorSubscriberBase
         }
     }
 
+    private void DrawTextureTableRows(TextureAnalysis.View view)
+    {
+        float scale = ImGuiHelpers.GlobalScale;
+        float minWidth = MinTextureTableWidth * scale;
+        bool scrollColumns = ImGui.GetContentRegionAvail().X < minWidth + ImGui.GetStyle().ScrollbarSize;
+        var flags = ImGuiTableFlags.RowBg | ImGuiTableFlags.ScrollY | ImGuiTableFlags.SizingStretchProp
+                    | ImGuiTableFlags.BordersOuter | ImGuiTableFlags.BordersInnerV | ImGuiTableFlags.Sortable;
+        if (scrollColumns)
+            flags |= ImGuiTableFlags.ScrollX;
+        using var table = ImRaii.Table("textureDataTable", 9, flags, new Vector2(-1, 0), scrollColumns ? minWidth : 0f);
+        if (!table)
+            return;
+
+        ImGui.TableSetupColumn("##select", ImGuiTableColumnFlags.WidthFixed | ImGuiTableColumnFlags.NoSort, 32f * scale);
+        ImGui.TableSetupColumn("Texture", ImGuiTableColumnFlags.WidthFixed | ImGuiTableColumnFlags.NoSort, 310f * scale);
+        const ImGuiTableColumnFlags Metadata = ImGuiTableColumnFlags.WidthStretch | ImGuiTableColumnFlags.NoSort;
+        ImGui.TableSetupColumn("Slot", Metadata, 0.55f);
+        ImGui.TableSetupColumn("Map", Metadata, 0.85f);
+        ImGui.TableSetupColumn("Format", Metadata, 0.80f);
+        ImGui.TableSetupColumn("Recommended", Metadata, 0.95f);
+        ImGui.TableSetupColumn("Target", ImGuiTableColumnFlags.WidthFixed | ImGuiTableColumnFlags.NoSort, 140f * scale);
+        const ImGuiTableColumnFlags SortableSize = ImGuiTableColumnFlags.WidthStretch | ImGuiTableColumnFlags.PreferSortDescending;
+        ImGui.TableSetupColumn("Original", SortableSize, 0.85f);
+        ImGui.TableSetupColumn("Compressed", SortableSize, 1f);
+        ImGui.TableSetupScrollFreeze(0, 1);
+        DrawTextureTableHeaderRow();
+
+        var sortSpecs = ImGui.TableGetSortSpecs();
+        var column = TextureAnalysis.SizeColumn.None;
+        bool descending = false;
+        if (!sortSpecs.IsNull && sortSpecs.SpecsCount > 0)
+        {
+            var spec = sortSpecs.Specs[0];
+            column = spec.ColumnIndex switch
+            {
+                7 => TextureAnalysis.SizeColumn.Original,
+                8 => TextureAnalysis.SizeColumn.Compressed,
+                _ => TextureAnalysis.SizeColumn.None,
+            };
+            descending = spec.SortDirection != ImGuiSortDirection.Ascending;
+            sortSpecs.SpecsDirty = false;
+        }
+
+        var rows = view.GetOrderedRows(new TextureAnalysis.Order(_textureFormatSortMode, column, descending));
+        float contentHeight = MathF.Max(ImGui.GetFrameHeight(), TextureIconService.GetCategoryRowHeight());
+        contentHeight = MathF.Max(contentHeight, _uiSharedService.GetIconSize(FontAwesomeIcon.Check).Y);
+        UiVirtualList.DrawTableRows(rows, UiVirtualListOptions.TableRows(contentHeight), (row, _) => DrawTextureRow(row));
+    }
+
     private void DrawTextureTableHeaderRow()
     {
         ImGui.TableNextRow(ImGuiTableRowFlags.Headers);
@@ -3656,13 +3258,14 @@ public class DataAnalysisUi : WindowMediatorSubscriberBase
 
     private static void DrawHeaderCell(int columnIndex, string label)
     {
-        ImGui.TableSetColumnIndex(columnIndex);
-        ImGui.TableHeader(label);
+        if (ImGui.TableSetColumnIndex(columnIndex))
+            ImGui.TableHeader(label);
     }
 
     private void DrawFormatHeaderCell()
     {
-        ImGui.TableSetColumnIndex(4);
+        if (!ImGui.TableSetColumnIndex(4))
+            return;
         ImGui.TableHeader(GetFormatHeaderLabel());
 
         if (ImGui.IsItemClicked(ImGuiMouseButton.Left))
@@ -3733,33 +3336,33 @@ public class DataAnalysisUi : WindowMediatorSubscriberBase
 
     private List<TextureCompressionReviewItem> BuildTextureCompressionReviewItems()
     {
-        var selectedRows = _textureRows
-            .Where(row => _selectedTextureKeys.Contains(row.Key) && !row.IsAlreadyCompressed)
-            .OrderBy(static row => row.ObjectKind)
-            .ThenBy(static row => row.Slot, StringComparer.OrdinalIgnoreCase)
-            .ThenBy(static row => row.DisplayName, StringComparer.OrdinalIgnoreCase)
-            .ToList();
-
-        List<TextureCompressionReviewItem> reviewItems = [];
-        foreach (var row in selectedRows)
+        var reviewItems = new List<TextureCompressionReviewItem>(_markedTexturePaths.Count);
+        foreach (var marked in _markedTexturePaths)
         {
-            var desiredTarget = _textureSelections.TryGetValue(row.Key, out var selection)
-                ? selection
-                : row.SuggestedTarget ?? row.CurrentTarget ?? _textureCompressionService.DefaultTarget;
-            var normalizedTarget = _textureCompressionService.NormalizeTarget(desiredTarget);
-            _textureSelections[row.Key] = normalizedTarget;
+            if (!_textureAnalysis.CompressibleFiles.TryGetValue(marked, out var row))
+                continue;
 
             reviewItems.Add(new TextureCompressionReviewItem(
                 row.DisplayName,
                 row.PrimaryFilePath,
-                [.. row.GamePaths],
+                row.GamePaths,
                 row.Format,
                 row.MapKind,
-                normalizedTarget,
+                GetTextureTarget(row),
                 row.OriginalSize));
         }
 
         return reviewItems;
+    }
+
+    private TextureCompressionTarget GetTextureTarget(TextureRow row)
+    {
+        if (!_textureSelections.TryGetValue(row.PrimaryFilePath, out var target))
+        {
+            var source = _textureAnalysis.CompressibleFiles.GetValueOrDefault(row.PrimaryFilePath) ?? row;
+            target = source.SuggestedTarget ?? source.CurrentTarget ?? _textureCompressionService.DefaultTarget;
+        }
+        return _textureCompressionService.NormalizeTarget(target);
     }
 
     private static List<TextureCompressionRequest> BuildTextureCompressionRequests(IReadOnlyList<TextureCompressionReviewItem> reviewItems)
@@ -3803,14 +3406,7 @@ public class DataAnalysisUi : WindowMediatorSubscriberBase
             return;
         }
 
-        if (_cachedAnalysis == null)
-        {
-            return;
-        }
-
-        var selectedEntries = _cachedAnalysis.Values
-            .SelectMany(entries => entries.Values)
-            .Where(entry => string.Equals(entry.FileType, "mdl", StringComparison.OrdinalIgnoreCase))
+        var selectedEntries = _analysis.Models.Values
             .Where(entry => _selectedModelKeys.Contains(entry.Hash))
             .ToList();
 
@@ -3846,21 +3442,19 @@ public class DataAnalysisUi : WindowMediatorSubscriberBase
 
             if (!token.IsCancellationRequested)
             {
-                var affectedPaths = requests
-                    .SelectMany(static request =>
-                    {
-                        IEnumerable<string> paths = request.DuplicateFilePaths;
-                        return new[] { request.PrimaryFilePath }.Concat(paths);
-                    })
-                    .Distinct(StringComparer.OrdinalIgnoreCase)
-                    .ToList();
+                var affectedPaths = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                foreach (var request in requests)
+                {
+                    affectedPaths.Add(request.PrimaryFilePath);
+                    affectedPaths.UnionWith(request.DuplicateFilePaths);
+                }
 
                 if (affectedPaths.Count > 0)
                 {
                     try
                     {
                         await _characterAnalyzer.UpdateFileEntriesAsync(affectedPaths, token, force: true).ConfigureAwait(false);
-                        _hasUpdate = true;
+                        RequestAnalysisRefresh();
                     }
                     catch (OperationCanceledException)
                     {
@@ -3891,9 +3485,7 @@ public class DataAnalysisUi : WindowMediatorSubscriberBase
         }
         finally
         {
-            _selectedTextureKeys.Clear();
-            _textureSelections.Clear();
-            InvalidateTextureRows();
+            Interlocked.Exchange(ref _textureSelectionClearPending, 1);
         }
     }
 
@@ -3957,7 +3549,7 @@ public class DataAnalysisUi : WindowMediatorSubscriberBase
                 try
                 {
                     await _characterAnalyzer.UpdateFileEntriesAsync(affectedPaths, CancellationToken.None, force: true).ConfigureAwait(false);
-                    _hasUpdate = true;
+                    RequestAnalysisRefresh();
                     try
                     {
                         _ipcManager.Penumbra.TryRequestImmediateRedraw(0, RedrawType.Redraw);
@@ -3973,10 +3565,11 @@ public class DataAnalysisUi : WindowMediatorSubscriberBase
                 }
             }
 
-            _modelBatchResultSummary = BuildModelBatchResultSummary(entries, processedHashes, snapshots, wasCancelled, _modelDecimationFailed);
+            _modelBatchResultSummary = await BuildModelBatchResultSummaryAsync(entries, processedHashes, snapshots, wasCancelled, _modelDecimationFailed)
+                .ConfigureAwait(false);
             _showModelBatchResultSummary = _modelBatchResultSummary.ProcessedCount > 0 || wasCancelled || _modelDecimationFailed;
             _modelDecimationCurrentHash = string.Empty;
-            _selectedModelKeys.Clear();
+            Interlocked.Exchange(ref _modelSelectionClearPending, 1);
         }
     }
 
@@ -4089,7 +3682,7 @@ public class DataAnalysisUi : WindowMediatorSubscriberBase
             config.BatchModelDecimationAvoidBodyIntersection);
     }
 
-    private ModelBatchResultSummary BuildModelBatchResultSummary(
+    private async Task<ModelBatchResultSummary> BuildModelBatchResultSummaryAsync(
         IReadOnlyList<CharacterAnalyzer.FileDataEntry> entries,
         HashSet<string> processedHashes,
         IReadOnlyDictionary<string, ModelBatchEntrySnapshot> snapshots,
@@ -4099,6 +3692,16 @@ public class DataAnalysisUi : WindowMediatorSubscriberBase
         var processedEntries = entries
             .Where(entry => processedHashes.Contains(entry.Hash))
             .ToList();
+        var latestEntries = new Dictionary<string, CharacterAnalyzer.FileDataEntry>(processedEntries.Count, StringComparer.OrdinalIgnoreCase);
+        if (processedEntries.Count > 0)
+        {
+            var analysis = await _characterAnalyzer.CaptureFileAnalysisAsync(CancellationToken.None, processedHashes).ConfigureAwait(false);
+            foreach (var objectEntries in analysis.Values)
+            {
+                foreach (var candidate in objectEntries.Values)
+                    latestEntries.TryAdd(candidate.Hash, candidate);
+            }
+        }
 
         var reducedCount = 0;
         var unchangedCount = 0;
@@ -4116,7 +3719,7 @@ public class DataAnalysisUi : WindowMediatorSubscriberBase
                 continue;
             }
 
-            var currentEntry = GetLatestAnalyzedEntry(entry.Hash) ?? entry;
+            var currentEntry = latestEntries.GetValueOrDefault(entry.Hash) ?? entry;
             var currentSize = currentEntry.OriginalSize > 0 ? currentEntry.OriginalSize : currentEntry.CompressedSize;
             trianglesBefore += snapshot.Triangles;
             trianglesAfter += currentEntry.Triangles;
@@ -4166,25 +3769,6 @@ public class DataAnalysisUi : WindowMediatorSubscriberBase
             WasCancelled = wasCancelled,
             Entries = resultEntries,
         };
-    }
-
-    private CharacterAnalyzer.FileDataEntry? GetLatestAnalyzedEntry(string hash)
-    {
-        if (string.IsNullOrWhiteSpace(hash))
-        {
-            return null;
-        }
-
-        foreach (var objectEntries in _characterAnalyzer.LastAnalysis.Values)
-        {
-            var entry = objectEntries.Values.FirstOrDefault(candidate => string.Equals(candidate.Hash, hash, StringComparison.OrdinalIgnoreCase));
-            if (entry is not null)
-            {
-                return entry;
-            }
-        }
-
-        return null;
     }
 
     private static string GetModelBatchEntryLabel(CharacterAnalyzer.FileDataEntry entry)
@@ -4322,58 +3906,31 @@ public class DataAnalysisUi : WindowMediatorSubscriberBase
 
     private (IDalamudTextureWrap? Texture, bool IsLoading, string? Error) GetTexturePreview(TextureRow row)
     {
-        var key = row.Key;
-        if (!_texturePreviews.TryGetValue(key, out var state))
+        if (_texturePreviews.TryGetValue(row.Key, out var existing))
         {
-            state = new TexturePreviewState(_shutdownWorkTracker, token => BuildPreviewAsync(row, token),
-                ex => _logger.LogWarning(ex, "Failed to load preview for {File}", row.PrimaryFilePath));
-            _texturePreviews[key] = state;
+            if (string.Equals(existing.Hash, row.Hash, StringComparison.OrdinalIgnoreCase))
+                return existing.State.GetPreview();
+
+            existing.State.Dispose();
         }
 
+        var path = row.PrimaryFilePath;
+        var state = new TexturePreviewState(_shutdownWorkTracker, token => BuildPreviewAsync(path, token),
+            ex => _logger.LogWarning(ex, "Failed to load preview for {File}", path));
+        _texturePreviews[row.Key] = (row.Hash, state);
         return state.GetPreview();
     }
 
-    private async Task<IDalamudTextureWrap?> BuildPreviewAsync(TextureRow row, CancellationToken token)
+    private async Task<IDalamudTextureWrap?> BuildPreviewAsync(string path, CancellationToken token)
     {
-        const int PreviewMaxDimension = 1024;
-
         token.ThrowIfCancellationRequested();
-
-        if (!File.Exists(row.PrimaryFilePath))
-        {
+        if (!File.Exists(path))
             return null;
-        }
 
         await _previewWorker.WaitAsync(token).ConfigureAwait(false);
         try
         {
-            token.ThrowIfCancellationRequested();
-            using var scratch = TexFileHelper.Load(row.PrimaryFilePath);
-            token.ThrowIfCancellationRequested();
-            using var rgbaScratch = scratch.GetRGBA(out var rgbaInfo).ThrowIfError(rgbaInfo);
-
-            var meta = rgbaInfo.Meta;
-            var width = meta.Width;
-            var height = meta.Height;
-            var bytesPerPixel = meta.Format.BitsPerPixel() / 8;
-            var requiredLength = width * height * bytesPerPixel;
-
-            token.ThrowIfCancellationRequested();
-
-            using var image = ImageSharpImage.LoadPixelData<Rgba32>(rgbaScratch.Pixels[..requiredLength], width, height);
-
-            if (Math.Max(width, height) > PreviewMaxDimension)
-            {
-                var dominant = Math.Max(width, height);
-                var scale = PreviewMaxDimension / (float)dominant;
-                var targetWidth = Math.Max(1, (int)MathF.Round(width * scale));
-                var targetHeight = Math.Max(1, (int)MathF.Round(height * scale));
-                image.Mutate(ctx => ctx.Resize(targetWidth, targetHeight, KnownResamplers.Lanczos3));
-            }
-
-            using var ms = new MemoryStream();
-            await image.SaveAsPngAsync(ms, cancellationToken: token).ConfigureAwait(false);
-            return await _uiSharedService.LoadImageAsync(ms.ToArray(), token).ConfigureAwait(false);
+            return LoadTexturePreview(path, token);
         }
         finally
         {
@@ -4381,82 +3938,110 @@ public class DataAnalysisUi : WindowMediatorSubscriberBase
         }
     }
 
+    private IDalamudTextureWrap LoadTexturePreview(string path, CancellationToken token)
+    {
+        token.ThrowIfCancellationRequested();
+        using var source = TexFileHelper.Load(path, topMipOnly: true);
+        var format = source.Meta.Format;
+        if (format == DXGIFormat.B8G8R8A8UNorm)
+            return UploadTexturePreview<Bgra32>(source, format, token);
+
+        using var converted = format == DXGIFormat.R8G8B8A8UNorm
+            ? null : TextureDirectColorHelper.ConvertToRgba(source, token);
+        return UploadTexturePreview<Rgba32>(converted ?? source, DXGIFormat.R8G8B8A8UNorm, token);
+    }
+
+    private IDalamudTextureWrap UploadTexturePreview<TPixel>(ScratchImage source, DXGIFormat format, CancellationToken token)
+        where TPixel : unmanaged, IPixel<TPixel>
+    {
+        const int PreviewMaxDimension = 1024;
+
+        token.ThrowIfCancellationRequested();
+        var image = source.GetImage(0, 0, 0);
+        int largestDimension = Math.Max(image.Width, image.Height);
+        if (largestDimension <= PreviewMaxDimension)
+        {
+            var raw = new RawImageSpecification(image.Width, image.Height, (int)format, image.RowPitch);
+            return _uiSharedService.LoadRawImage(raw, source.Pixels[..image.SlicePitch]);
+        }
+
+        var scale = PreviewMaxDimension / (float)largestDimension;
+        int width = Math.Max(1, (int)MathF.Round(image.Width * scale));
+        int height = Math.Max(1, (int)MathF.Round(image.Height * scale));
+        using var preview = ResizeTexturePreview<TPixel>(image, width, height);
+        token.ThrowIfCancellationRequested();
+
+        var specification = new RawImageSpecification(width, height, (int)format);
+        int byteCount = checked(specification.Pitch * height);
+        if (preview.DangerousTryGetSinglePixelMemory(out var contiguous))
+            return _uiSharedService.LoadRawImage(specification, MemoryMarshal.AsBytes(contiguous.Span)[..byteCount]);
+
+        byte[] buffer = ArrayPool<byte>.Shared.Rent(byteCount);
+        try
+        {
+            var previewPixels = buffer.AsSpan(0, byteCount);
+            preview.CopyPixelDataTo(previewPixels);
+            return _uiSharedService.LoadRawImage(specification, previewPixels);
+        }
+        finally
+        {
+            ArrayPool<byte>.Shared.Return(buffer);
+        }
+    }
+
+    [System.Diagnostics.CodeAnalysis.SuppressMessage("Code Smell", "S6640", Justification = "The caller owns the source until the synchronous resize completes.")]
+    private static unsafe Image<TPixel> ResizeTexturePreview<TPixel>(OtterTex.Image image, int width, int height)
+        where TPixel : unmanaged, IPixel<TPixel>
+    {
+        using var source = ImageSharpImage.WrapMemory<TPixel>((void*)image.Pixels, image.SlicePitch, image.Width, image.Height, image.RowPitch);
+        return source.Clone(ctx => ctx.Resize(width, height, KnownResamplers.Lanczos3));
+    }
+
     private void ResetPreview(string key)
     {
-        if (_texturePreviews.Remove(key, out var state))
+        if (_texturePreviews.Remove(key, out var preview))
         {
-            state.Dispose();
+            preview.State.Dispose();
         }
     }
 
-    private void ClearHoverPreview(TextureRow row)
+    private void SelectTexture(string key)
     {
-        if (string.Equals(_selectedTextureKey, row.Key, StringComparison.Ordinal))
-        {
+        if (string.Equals(_selectedTextureKey, key, StringComparison.Ordinal))
             return;
-        }
 
-        ResetPreview(row.Key);
+        if (!string.Equals(_selectedTextureKey, _textureHover?.Key, StringComparison.Ordinal))
+            ResetPreview(_selectedTextureKey);
+        _selectedTextureKey = key;
     }
 
-    private TextureResolutionInfo? GetTextureResolution(TextureRow row)
+    private void SetTextureHover(TextureRow? row, double time)
+    {
+        var previous = _textureHover;
+        _textureHover = row;
+        if (ReferenceEquals(previous, row) || previous is not null && row is not null
+            && string.Equals(previous.Key, row.Key, StringComparison.Ordinal)
+            && string.Equals(previous.Hash, row.Hash, StringComparison.OrdinalIgnoreCase))
+            return;
+
+        if (previous is not null && !string.Equals(previous.Key, _selectedTextureKey, StringComparison.Ordinal))
+            ResetPreview(previous.Key);
+        _textureHoverStartTime = time;
+    }
+
+    private TextureDownscaleService.TexHeaderInfo? GetTextureResolution(TextureRow row)
     {
         if (_textureResolutionCache.TryGetValue(row.Key, out var cached))
-        {
             return cached;
-        }
 
-        var info = TryReadTextureResolution(row.PrimaryFilePath, out var resolved)
-            ? resolved
-            : (TextureResolutionInfo?)null;
+        TextureDownscaleService.TexHeaderInfo? info = TextureDownscaleService.TryReadTexHeader(row.PrimaryFilePath, out var resolved)
+            && resolved.Width > 0 && resolved.Height > 0
+            ? resolved : null;
         _textureResolutionCache[row.Key] = info;
         return info;
     }
 
-    private static bool TryReadTextureResolution(string path, out TextureResolutionInfo info)
-    {
-        info = default;
-
-        try
-        {
-            Span<byte> buffer = stackalloc byte[16];
-            using var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
-            var read = stream.Read(buffer);
-            if (read < buffer.Length)
-            {
-                return false;
-            }
-
-            var width = BinaryPrimitives.ReadUInt16LittleEndian(buffer[8..10]);
-            var height = BinaryPrimitives.ReadUInt16LittleEndian(buffer[10..12]);
-            var depth = BinaryPrimitives.ReadUInt16LittleEndian(buffer[12..14]);
-            var mipLevels = BinaryPrimitives.ReadUInt16LittleEndian(buffer[14..16]);
-
-            if (width == 0 || height == 0)
-            {
-                return false;
-            }
-
-            if (depth == 0)
-            {
-                depth = 1;
-            }
-
-            if (mipLevels == 0)
-            {
-                mipLevels = 1;
-            }
-
-            info = new TextureResolutionInfo(width, height, depth, mipLevels);
-            return true;
-        }
-        catch
-        {
-            return false;
-        }
-    }
-
-    private static string FormatTextureResolution(TextureResolutionInfo info)
+    private static string FormatTextureResolution(TextureDownscaleService.TexHeaderInfo info)
         => info.Depth > 1
             ? $"{info.Width} x {info.Height} x {info.Depth}"
             : $"{info.Width} x {info.Height}";
@@ -4528,225 +4113,140 @@ public class DataAnalysisUi : WindowMediatorSubscriberBase
         }
     }
 
-    private void DrawTextureRow(TextureRow row, IReadOnlyList<TextureCompressionTarget> targets, int index)
+    private void DrawTextureRow(TextureRow row)
     {
         var key = row.Key;
+        using var id = ImRaii.PushId(key).Push(row.Hash);
         bool isSelected = string.Equals(_selectedTextureKey, key, StringComparison.Ordinal);
 
-        ImGui.TableNextRow(ImGuiTableRowFlags.None, 0);
         ApplyTextureRowBackground(row, isSelected);
+        if (ImGui.TableNextColumn())
+            DrawTextureMark(row);
 
-        bool canCompress = !row.IsAlreadyCompressed;
-        if (!canCompress)
+        using (ImRaii.PushColor(ImGuiCol.Text, SelectedTextureRowTextColor, isSelected))
         {
-            _selectedTextureKeys.Remove(key);
-            _textureSelections.Remove(key);
-        }
-
-        ImGui.TableNextColumn();
-        if (canCompress)
-        {
-            bool marked = _selectedTextureKeys.Contains(key);
-            if (UiSharedService.CheckboxWithBorder($"##select{index}", ref marked, UIColors.Get("LightlessPurple"), 1.5f))
+            if (ImGui.TableNextColumn())
             {
-                if (marked)
+                if (ImGui.Selectable(row.DisplayName, isSelected))
+                    SelectTexture(isSelected ? string.Empty : key);
+                if (ImGui.IsItemHovered(ImGuiHoveredFlags.AllowWhenDisabled | ImGuiHoveredFlags.AllowWhenBlockedByActiveItem))
+                    _hoveredTextureRow = row;
+            }
+
+            if (ImGui.TableNextColumn())
+                DrawTextureSlotLabel(row.Slot);
+
+            if (ImGui.TableNextColumn())
+                DrawTextureMapLabel(row.MapKind);
+
+            if (ImGui.TableNextColumn())
+            {
+                ImGui.TextUnformatted(row.Format);
+                if (!row.IsAlreadyCompressed)
                 {
-                    _selectedTextureKeys.Add(key);
-                }
-                else
-                {
-                    _selectedTextureKeys.Remove(key);
+                    ImGui.SameLine(0f, 4f * ImGuiHelpers.GlobalScale);
+                    var color = isSelected ? SelectedTextureRowTextColor : UIColors.Get("LightlessYellow");
+                    _uiSharedService.IconText(FontAwesomeIcon.ExclamationTriangle, color);
+                    UiSharedService.AttachToolTip("Run compression to reduce file size.");
                 }
             }
-            UiSharedService.AttachToolTip("Mark texture for batch compression.");
+
+            if (ImGui.TableNextColumn())
+            {
+                ImGui.TextUnformatted(row.SuggestedTarget?.ToString() ?? "-");
+                if (row.SuggestedTarget.HasValue && !string.IsNullOrEmpty(row.SuggestionReason))
+                    UiSharedService.AttachToolTip(row.SuggestionReason);
+            }
         }
-        else
+
+        if (ImGui.TableNextColumn())
+            DrawTextureTarget(row);
+
+        using (ImRaii.PushColor(ImGuiCol.Text, SelectedTextureRowTextColor, isSelected))
+        {
+            if (ImGui.TableNextColumn())
+                ImGui.TextUnformatted(UiSharedService.ByteToString(row.OriginalSize));
+            if (ImGui.TableNextColumn())
+                ImGui.TextUnformatted(UiSharedService.ByteToString(row.CompressedSize));
+        }
+    }
+
+    private void DrawTextureMark(TextureRow row)
+    {
+        if (row.IsAlreadyCompressed)
         {
             _uiSharedService.IconText(FontAwesomeIcon.Check, ImGuiColors.DalamudWhite);
             UiSharedService.AttachToolTip("Already stored in a compressed format; additional compression is disabled.");
+            return;
         }
 
-        var nameHovered = DrawSelectableColumn(isSelected, () =>
+        var path = row.PrimaryFilePath;
+        bool marked = _markedTexturePaths.Contains(path);
+        if (UiSharedService.CheckboxWithBorder("##select", ref marked, UIColors.Get("LightlessPurple"), 1.5f))
         {
-            var selectableLabel = $"{row.DisplayName}##texName{index}";
-            if (ImGui.Selectable(selectableLabel, isSelected))
-            {
-                _selectedTextureKey = isSelected ? string.Empty : key;
-            }
-
-            return null;
-        });
-
-        _ = DrawSelectableColumn(isSelected, () =>
-        {
-            DrawTextureSlotLabel(row.Slot);
-            return null;
-        });
-        _ = DrawSelectableColumn(isSelected, () =>
-        {
-            DrawTextureMapLabel(row.MapKind);
-            return null;
-        });
-        _ = DrawSelectableColumn(isSelected, () =>
-        {
-            Action? tooltipAction = null;
-            ImGui.TextUnformatted(row.Format);
-            if (!row.IsAlreadyCompressed)
-            {
-                ImGui.SameLine(0f, 4f * ImGuiHelpers.GlobalScale);
-                var iconColor = isSelected ? SelectedTextureRowTextColor : UIColors.Get("LightlessYellow");
-                _uiSharedService.IconText(FontAwesomeIcon.ExclamationTriangle, iconColor);
-                tooltipAction = () => UiSharedService.AttachToolTip("Run compression to reduce file size.");
-            }
-            return tooltipAction;
-        });
-
-        _ = DrawSelectableColumn(isSelected, () =>
-        {
-            if (row.SuggestedTarget.HasValue)
-            {
-                ImGui.TextUnformatted(row.SuggestedTarget.Value.ToString());
-                if (!string.IsNullOrEmpty(row.SuggestionReason))
-                {
-                    var reason = row.SuggestionReason;
-                    return () => UiSharedService.AttachToolTip(reason);
-                }
-            }
+            if (marked)
+                _markedTexturePaths.Add(path);
             else
-            {
-                ImGui.TextUnformatted("-");
-            }
-
-            return null;
-        });
-
-        ImGui.TableNextColumn();
-        if (canCompress)
-        {
-            var desiredTarget = _textureSelections.TryGetValue(key, out var storedTarget)
-                ? storedTarget
-                : row.SuggestedTarget ?? row.CurrentTarget ?? _textureCompressionService.DefaultTarget;
-            var currentSelection = _textureCompressionService.NormalizeTarget(desiredTarget);
-            if (!_textureSelections.TryGetValue(key, out _) || storedTarget != currentSelection)
-            {
-                _textureSelections[key] = currentSelection;
-            }
-            var comboLabel = currentSelection.ToString();
-            ImGui.SetNextItemWidth(-1);
-            if (ImGui.BeginCombo($"##target{index}", comboLabel))
-            {
-                foreach (var target in targets)
-                {
-                    bool targetSelected = currentSelection == target;
-                    if (ImGui.Selectable(target.ToString(), targetSelected))
-                    {
-                        _textureSelections[key] = target;
-                        currentSelection = target;
-                    }
-                    if (TextureMetadataHelper.TryGetRecommendationInfo(target, out var targetInfo))
-                    {
-                        UiSharedService.AttachToolTip($"{targetInfo.Title}{UiSharedService.TooltipSeparator}{targetInfo.Description}");
-                    }
-                    if (targetSelected)
-                    {
-                        ImGui.SetItemDefaultFocus();
-                    }
-                }
-
-                ImGui.EndCombo();
-            }
+                _markedTexturePaths.Remove(path);
         }
-        else
+        UiSharedService.AttachToolTip("Mark texture for batch compression.");
+    }
+
+    private void DrawTextureTarget(TextureRow row)
+    {
+        if (row.IsAlreadyCompressed)
         {
-            var label = row.CurrentTarget?.ToString() ?? row.Format;
-            ImGui.TextUnformatted(label);
+            ImGui.TextUnformatted(row.CurrentTarget?.ToString() ?? row.Format);
             UiSharedService.AttachToolTip("This texture is already compressed and cannot be processed again.");
+            return;
         }
 
-        _ = DrawSelectableColumn(isSelected, () =>
-        {
-            ImGui.TextUnformatted(UiSharedService.ByteToString(row.OriginalSize));
-            return null;
-        });
-        _ = DrawSelectableColumn(isSelected, () =>
-        {
-            ImGui.TextUnformatted(UiSharedService.ByteToString(row.CompressedSize));
-            return null;
-        });
+        var current = GetTextureTarget(row);
+        ImGui.SetNextItemWidth(-1);
+        using var combo = ImRaii.Combo("##target", current.ToString());
+        if (!combo)
+            return;
 
-        DrawTextureRowHoverTooltip(row, nameHovered);
+        foreach (var target in _textureCompressionService.SelectableTargets)
+        {
+            bool selected = current == target;
+            if (ImGui.Selectable(target.ToString(), selected))
+                _textureSelections[row.PrimaryFilePath] = target;
+            if (ImGui.IsItemHovered() && TextureMetadataHelper.TryGetRecommendationInfo(target, out var info))
+                UiSharedService.DrawLightlessTooltipText($"{info.Title}{UiSharedService.TooltipSeparator}{info.Description}");
+            if (selected)
+                ImGui.SetItemDefaultFocus();
+        }
     }
 
-    private static bool DrawSelectableColumn(bool isSelected, Func<Action?> draw)
+    private void DrawTextureHoverTooltip()
     {
-        ImGui.TableNextColumn();
-        if (isSelected)
+        var row = _hoveredTextureRow;
+        double now = row is null ? 0 : ImGui.GetTime();
+        SetTextureHover(row, now);
+        if (row is null)
+            return;
+
+        double elapsed = now - _textureHoverStartTime;
+        UiSharedService.DrawLightlessTooltip(() =>
         {
-            ImGui.PushStyleColor(ImGuiCol.Text, SelectedTextureRowTextColor);
-        }
-
-        var after = draw();
-        var hovered = ImGui.IsItemHovered(ImGuiHoveredFlags.AllowWhenDisabled | ImGuiHoveredFlags.AllowWhenBlockedByActiveItem);
-
-        if (isSelected)
-        {
-            ImGui.PopStyleColor();
-        }
-
-        after?.Invoke();
-        return hovered;
-    }
-
-    private void DrawTextureRowHoverTooltip(TextureRow row, bool isHovered)
-    {
-        if (!isHovered)
-        {
-            if (string.Equals(_textureHoverKey, row.Key, StringComparison.Ordinal))
+            ImGui.SetWindowFontScale(1f);
+            using (new ImRaiiScope.TextWrapScope(ImGui.GetCursorPosX() + ImGui.GetFontSize() * 35f))
             {
-                _textureHoverKey = string.Empty;
-                _textureHoverStartTime = 0;
-                ClearHoverPreview(row);
+                ImGui.TextUnformatted(row.PrimaryFilePath);
+                if (row.GamePaths.Count > 0)
+                {
+                    ImGui.Separator();
+                    ImGui.TextUnformatted(string.Join(Environment.NewLine, row.GamePaths));
+                }
             }
-            return;
-        }
-
-        var now = ImGui.GetTime();
-        if (!string.Equals(_textureHoverKey, row.Key, StringComparison.Ordinal))
-        {
-            _textureHoverKey = row.Key;
-            _textureHoverStartTime = now;
-        }
-
-        var elapsed = now - _textureHoverStartTime;
-        if (elapsed < TextureHoverPreviewDelaySeconds)
-        {
-            var progress = (float)Math.Clamp(elapsed / TextureHoverPreviewDelaySeconds, 0f, 1f);
-            DrawTextureRowTextTooltip(row, progress);
-            return;
-        }
-
-        DrawTextureRowPreviewTooltip(row);
-    }
-
-    private void DrawTextureRowTextTooltip(TextureRow row, float progress)
-    {
-        UiSharedService.DrawLightlessTooltip(() =>
-        {
-            ImGui.SetWindowFontScale(1f);
-            DrawTextureRowTooltipBody(row);
             ImGuiHelpers.ScaledDummy(4);
-            DrawTextureHoverProgressBar(progress, GetTooltipContentWidth());
-        });
-    }
 
-    private void DrawTextureRowPreviewTooltip(TextureRow row)
-    {
-        UiSharedService.DrawLightlessTooltip(() =>
-        {
-            ImGui.SetWindowFontScale(1f);
-
-            DrawTextureRowTooltipBody(row);
-            ImGuiHelpers.ScaledDummy(4);
+            if (elapsed < TextureHoverPreviewDelaySeconds)
+            {
+                DrawTextureHoverProgressBar((float)Math.Clamp(elapsed / TextureHoverPreviewDelaySeconds, 0, 1));
+                return;
+            }
 
             var previewSize = new Vector2(TextureHoverPreviewSize * ImGuiHelpers.GlobalScale);
             var (previewTexture, previewLoading, previewError) = GetTexturePreview(row);
@@ -4756,67 +4256,22 @@ public class DataAnalysisUi : WindowMediatorSubscriberBase
             }
             else
             {
-                using (ImRaii.Child("textureHoverPreview", previewSize, true))
-                {
+                using var placeholder = ImRaii.Child("textureHoverPreview", previewSize, true);
+                if (placeholder)
                     UiSharedService.TextWrapped(previewLoading ? "Loading preview..." : previewError ?? "Preview unavailable.");
-                }
             }
         });
     }
 
-    private static void DrawTextureRowTooltipBody(TextureRow row)
-    {
-        var text = row.GamePaths.Count > 0
-            ? $"{row.PrimaryFilePath}{UiSharedService.TooltipSeparator}{string.Join(Environment.NewLine, row.GamePaths)}"
-            : row.PrimaryFilePath;
-
-        var wrapWidth = GetTextureHoverTooltipWidth();
-        ImGui.PushTextWrapPos(ImGui.GetCursorPosX() + wrapWidth);
-        if (text.Contains(UiSharedService.TooltipSeparator, StringComparison.Ordinal))
-        {
-            var splitText = text.Split(UiSharedService.TooltipSeparator, StringSplitOptions.RemoveEmptyEntries);
-            for (int i = 0; i < splitText.Length; i++)
-            {
-                ImGui.TextUnformatted(splitText[i]);
-                if (i != splitText.Length - 1)
-                {
-                    ImGui.Separator();
-                }
-            }
-        }
-        else
-        {
-            ImGui.TextUnformatted(text);
-        }
-        ImGui.PopTextWrapPos();
-    }
-
-    private static void DrawTextureHoverProgressBar(float progress, float width)
+    private static void DrawTextureHoverProgressBar(float progress)
     {
         var scale = ImGuiHelpers.GlobalScale;
-        var barHeight = 4f * scale;
-        var barWidth = width > 0f ? width : -1f;
         using (ImRaii.PushStyle(ImGuiStyleVar.FrameRounding, 3f * scale))
         using (ImRaii.PushStyle(ImGuiStyleVar.FramePadding, Vector2.Zero))
         using (ImRaii.PushColor(ImGuiCol.PlotHistogram, UiSharedService.Color(UIColors.Get("LightlessPurple"))))
         {
-            ImGui.ProgressBar(progress, new Vector2(barWidth, barHeight), string.Empty);
+            ImGui.ProgressBar(progress, new Vector2(-1f, 4f * scale), string.Empty);
         }
-    }
-
-    private static float GetTextureHoverTooltipWidth()
-        => ImGui.GetFontSize() * 35f;
-
-    private static float GetTooltipContentWidth()
-    {
-        var min = ImGui.GetWindowContentRegionMin();
-        var max = ImGui.GetWindowContentRegionMax();
-        var width = max.X - min.X;
-        if (width <= 0f)
-        {
-            width = ImGui.GetContentRegionAvail().X;
-        }
-        return width;
     }
 
     private static void ApplyTextureRowBackground(TextureRow row, bool isSelected)
@@ -4873,9 +4328,10 @@ public class DataAnalysisUi : WindowMediatorSubscriberBase
         }
         else
         {
-            using (ImRaii.Child("previewPlaceholder", previewSize, true))
+            using (var placeholder = ImRaii.Child("previewPlaceholder", previewSize, true))
             {
-                UiSharedService.TextWrapped(previewLoading ? "Generating preview..." : previewError ?? "Preview unavailable.");
+                if (placeholder)
+                    UiSharedService.TextWrapped(previewLoading ? "Generating preview..." : previewError ?? "Preview unavailable.");
             }
             if (!previewLoading && _uiSharedService.IconTextButton(FontAwesomeIcon.SyncAlt, "Retry preview", 180f * ImGuiHelpers.GlobalScale))
             {
@@ -4883,14 +4339,7 @@ public class DataAnalysisUi : WindowMediatorSubscriberBase
             }
         }
 
-        var desiredDetailTarget = _textureSelections.TryGetValue(row.Key, out var userTarget)
-            ? userTarget
-            : row.SuggestedTarget ?? row.CurrentTarget ?? _textureCompressionService.DefaultTarget;
-        var selectedTarget = _textureCompressionService.NormalizeTarget(desiredDetailTarget);
-        if (!_textureSelections.TryGetValue(row.Key, out _) || userTarget != selectedTarget)
-        {
-            _textureSelections[row.Key] = selectedTarget;
-        }
+        var selectedTarget = GetTextureTarget(row);
         var hasSelectedInfo = TextureMetadataHelper.TryGetRecommendationInfo(selectedTarget, out var selectedInfo);
 
         using (ImRaii.Child("textureDetailInfo", new Vector2(-1, 0), true, ImGuiWindowFlags.AlwaysVerticalScrollbar))
@@ -5147,37 +4596,15 @@ public class DataAnalysisUi : WindowMediatorSubscriberBase
         }
     }
 
-    private void SortCachedAnalysis<TKey>(
-        ObjectKind objectKind,
-        Func<KeyValuePair<string, CharacterAnalyzer.FileDataEntry>, TKey> selector,
-        bool ascending,
-        IComparer<TKey>? comparer = null)
+    private void DrawTable(CharacterAnalysisView.FileGroup fileGroup)
     {
-        if (_cachedAnalysis == null || !_cachedAnalysis.TryGetValue(objectKind, out var current))
-        {
-            return;
-        }
-
-        var ordered = ascending
-            ? (comparer != null ? current.OrderBy(selector, comparer) : current.OrderBy(selector))
-            : (comparer != null ? current.OrderByDescending(selector, comparer) : current.OrderByDescending(selector));
-
-        _cachedAnalysis[objectKind] = ordered.ToDictionary(pair => pair.Key, pair => pair.Value, StringComparer.Ordinal);
-    }
-
-    private void DrawTable(IGrouping<string, CharacterAnalyzer.FileDataEntry> fileGroup)
-    {
-        var isModel = string.Equals(fileGroup.Key, "mdl", StringComparison.OrdinalIgnoreCase);
-        var tableColumns = isModel ? 6 : 5;
-        var scale = ImGuiHelpers.GlobalScale;
-        var selectionAccent = UIColors.Get("LightlessOrange");
-        using var table = ImRaii.Table("Analysis", tableColumns,
+        bool isModel = fileGroup.IsModel;
+        float scale = ImGuiHelpers.GlobalScale;
+        using var table = ImRaii.Table("Analysis", isModel ? 6 : 5,
             ImGuiTableFlags.Sortable | ImGuiTableFlags.RowBg | ImGuiTableFlags.ScrollY | ImGuiTableFlags.SizingStretchProp | ImGuiTableFlags.BordersOuter | ImGuiTableFlags.BordersInnerV | ImGuiTableFlags.PadOuterX | ImGuiTableFlags.NoHostExtendX,
             new Vector2(-1f, 0f));
-        if (!table.Success)
-        {
+        if (!table)
             return;
-        }
 
         if (isModel)
         {
@@ -5200,228 +4627,101 @@ public class DataAnalysisUi : WindowMediatorSubscriberBase
         ImGui.TableSetupScrollFreeze(0, 1);
         ImGui.TableHeadersRow();
 
+        var column = CharacterAnalysisView.Column.Default;
+        bool ascending = true;
         var sortSpecs = ImGui.TableGetSortSpecs();
-        if (sortSpecs.SpecsDirty && sortSpecs.SpecsCount > 0)
+        if (!sortSpecs.IsNull && sortSpecs.SpecsCount > 0)
         {
             var spec = sortSpecs.Specs[0];
-            bool ascending = spec.SortDirection == ImGuiSortDirection.Ascending;
-
-            var columnIndex = (int)spec.ColumnIndex;
-            if (isModel)
-            {
-                if (columnIndex == 0)
-                {
-                    // checkbox column
-                }
-                else if (columnIndex == 1)
-                {
-                    SortCachedAnalysis(_selectedObjectTab, pair => GetModelDisplayName(pair.Value), ascending, StringComparer.OrdinalIgnoreCase);
-                }
-                else if (columnIndex == 2)
-                {
-                    SortCachedAnalysis(_selectedObjectTab, pair => GetModelSlot(pair.Value), ascending, StringComparer.OrdinalIgnoreCase);
-                }
-                else if (columnIndex == 3)
-                {
-                    SortCachedAnalysis(_selectedObjectTab, pair => pair.Value.Triangles, ascending);
-                }
-                else if (columnIndex == 4)
-                {
-                    SortCachedAnalysis(_selectedObjectTab, pair => pair.Value.OriginalSize, ascending);
-                }
-                else if (columnIndex == 5)
-                {
-                    SortCachedAnalysis(_selectedObjectTab, pair => pair.Value.CompressedSize, ascending);
-                }
-            }
-            else
-            {
-                if (columnIndex == 0)
-                {
-                    SortCachedAnalysis(_selectedObjectTab, pair => pair.Key, ascending, StringComparer.Ordinal);
-                }
-                else if (columnIndex == 1)
-                {
-                    SortCachedAnalysis(_selectedObjectTab, pair => pair.Value.OriginalSize, ascending);
-                }
-                else if (columnIndex == 2)
-                {
-                    SortCachedAnalysis(_selectedObjectTab, pair => pair.Value.CompressedSize, ascending);
-                }
-                else if (columnIndex == 3)
-                {
-                    SortCachedAnalysis(_selectedObjectTab, pair => pair.Value.FilePaths.Count, ascending);
-                }
-                else if (columnIndex == 4)
-                {
-                    SortCachedAnalysis(_selectedObjectTab, pair => pair.Value.GamePaths.Count, ascending);
-                }
-            }
-
+            ReadOnlySpan<CharacterAnalysisView.Column> columns = isModel
+                ? [CharacterAnalysisView.Column.Default, CharacterAnalysisView.Column.Name, CharacterAnalysisView.Column.Slot,
+                    CharacterAnalysisView.Column.Triangles, CharacterAnalysisView.Column.OriginalSize, CharacterAnalysisView.Column.CompressedSize]
+                : [CharacterAnalysisView.Column.Name, CharacterAnalysisView.Column.OriginalSize, CharacterAnalysisView.Column.CompressedSize,
+                    CharacterAnalysisView.Column.FilePaths, CharacterAnalysisView.Column.GamePaths];
+            if ((uint)spec.ColumnIndex < (uint)columns.Length)
+                column = columns[spec.ColumnIndex];
+            ascending = spec.SortDirection != ImGuiSortDirection.Descending;
             sortSpecs.SpecsDirty = false;
         }
 
-        IEnumerable<CharacterAnalyzer.FileDataEntry> entries = fileGroup;
-        if (isModel && !string.IsNullOrWhiteSpace(_modelSearch))
+        var rows = fileGroup.GetRows(new CharacterAnalysisView.RowOrder(column, ascending, isModel ? _modelSearch : string.Empty));
+        float contentHeight = isModel ? ImGui.GetFrameHeight() : ImGui.GetTextLineHeight();
+        UiVirtualList.DrawTableRows(rows, UiVirtualListOptions.TableRows(contentHeight), (row, _) => DrawAnalysisFileRow(row, isModel));
+    }
+
+    private void DrawAnalysisFileRow(CharacterAnalysisView.FileRow row, bool isModel)
+    {
+        var item = row.Entry;
+        bool selected = string.Equals(row.Key, _selectedFileKey, StringComparison.Ordinal);
+        uint defaultTextColor = ImGui.GetColorU32(ImGuiCol.Text);
+        if (selected || !item.IsComputed)
         {
-            var term = _modelSearch.Trim();
-            entries = fileGroup.Where(entry =>
-                entry.Hash.Contains(term, StringComparison.OrdinalIgnoreCase)
-                || GetModelSlot(entry).Contains(term, StringComparison.OrdinalIgnoreCase)
-                || GetModelDisplayName(entry).Contains(term, StringComparison.OrdinalIgnoreCase)
-                || entry.FilePaths.Exists(path => path.Contains(term, StringComparison.OrdinalIgnoreCase))
-                || entry.GamePaths.Exists(path => path.Contains(term, StringComparison.OrdinalIgnoreCase)));
+            uint background = UiSharedService.Color(UIColors.Get(selected ? "LightlessYellow" : "DimRed"));
+            ImGui.TableSetBgColor(ImGuiTableBgTarget.RowBg0, background);
+            ImGui.TableSetBgColor(ImGuiTableBgTarget.RowBg1, background);
         }
 
-        foreach (var item in entries)
+        ImGui.TableNextColumn();
+        if (isModel)
         {
-            var isSelected = string.Equals(item.Hash, _selectedHash, StringComparison.Ordinal);
-            var defaultTextColor = ImGui.GetColorU32(ImGuiCol.Text);
-            if (isModel)
+            using var id = ImRaii.PushId(row.Key);
+            var marked = _selectedModelKeys.Contains(item.Hash);
+            if (UiSharedService.CheckboxWithBorder("##model-select", ref marked, UIColors.Get("LightlessOrange"), 1.5f))
             {
-                ImGui.TableNextColumn();
-                var marked = _selectedModelKeys.Contains(item.Hash);
-                if (UiSharedService.CheckboxWithBorder($"##model-select-{item.Hash}", ref marked, selectionAccent, 1.5f))
-                {
-                    if (marked)
-                    {
-                        _selectedModelKeys.Add(item.Hash);
-                    }
-                    else
-                    {
-                        _selectedModelKeys.Remove(item.Hash);
-                    }
-                }
-
-                using (ImRaii.PushColor(ImGuiCol.Text, defaultTextColor))
-                {
-                    UiSharedService.AttachToolTip("Mark model for batch decimation.");
-                }
+                if (marked)
+                    _selectedModelKeys.Add(item.Hash);
+                else
+                    _selectedModelKeys.Remove(item.Hash);
             }
-            else
-            {
-                ImGui.TableNextColumn();
-            }
-
-            using var textColor = ImRaii.PushColor(ImGuiCol.Text, new Vector4(0, 0, 0, 1), isSelected);
-            using var missingColor = ImRaii.PushColor(ImGuiCol.Text, new Vector4(1, 1, 1, 1), !item.IsComputed);
-            if (isModel)
-            {
-                var slot = GetModelSlot(item);
-                if (!item.IsComputed)
-                {
-                    var warning = UiSharedService.Color(UIColors.Get("DimRed"));
-                    ImGui.TableSetBgColor(ImGuiTableBgTarget.RowBg1, warning);
-                    ImGui.TableSetBgColor(ImGuiTableBgTarget.RowBg0, warning);
-                }
-                if (isSelected)
-                {
-                    var highlight = UiSharedService.Color(UIColors.Get("LightlessYellow"));
-                    ImGui.TableSetBgColor(ImGuiTableBgTarget.RowBg1, highlight);
-                    ImGui.TableSetBgColor(ImGuiTableBgTarget.RowBg0, highlight);
-                }
-
-                ImGui.TableNextColumn();
-                var displayName = GetModelDisplayName(item);
-                ImGui.TextUnformatted(displayName);
-                using (ImRaii.PushColor(ImGuiCol.Text, defaultTextColor))
-                {
-                    UiSharedService.AttachToolTip($"Hash: {item.Hash}");
-                }
-                if (ImGui.IsItemClicked())
-                {
-                    _selectedHash = isSelected ? string.Empty : item.Hash;
-                }
-
-                ImGui.TableNextColumn();
-                _ffxivCategoryIconService.DrawCategoryIcon(slot);
-                ImGui.SameLine(0f, 4f * scale);
-                ImGui.TextUnformatted(slot);
-            }
-            else
-            {
-                if (!item.IsComputed)
-                {
-                    var warning = UiSharedService.Color(UIColors.Get("DimRed"));
-                    ImGui.TableSetBgColor(ImGuiTableBgTarget.RowBg1, warning);
-                    ImGui.TableSetBgColor(ImGuiTableBgTarget.RowBg0, warning);
-                }
-                if (isSelected)
-                {
-                    var highlight = UiSharedService.Color(UIColors.Get("LightlessYellow"));
-                    ImGui.TableSetBgColor(ImGuiTableBgTarget.RowBg1, highlight);
-                    ImGui.TableSetBgColor(ImGuiTableBgTarget.RowBg0, highlight);
-                }
-
-                ImGui.TextUnformatted(item.Hash);
-                if (ImGui.IsItemClicked())
-                {
-                    _selectedHash = isSelected ? string.Empty : item.Hash;
-                }
-            }
-
-            if (isModel)
-            {
-                ImGui.TableNextColumn();
-                ImGui.TextUnformatted(item.Triangles > 0
-                    ? item.Triangles.ToString("N0", CultureInfo.InvariantCulture)
-                    : "Pending");
-
-                ImGui.TableNextColumn();
-                ImGui.TextUnformatted(item.IsComputed ? UiSharedService.ByteToString(item.OriginalSize) : "Pending");
-
-                ImGui.TableNextColumn();
-                ImGui.TextUnformatted(item.IsComputed ? UiSharedService.ByteToString(item.CompressedSize) : "Pending");
-            }
-            else
-            {
-                ImGui.TableNextColumn();
-                var hasOriginal = item.OriginalSize > 0;
-                var hasCompressed = item.CompressedSize > 0;
-                ImGui.TextUnformatted(hasOriginal ? UiSharedService.ByteToString(item.OriginalSize) : "Pending");
-
-                ImGui.TableNextColumn();
-                var compressedLabel = hasCompressed
-                    ? UiSharedService.ByteToString(item.CompressedSize)
-                    : hasOriginal
-                        ? UiSharedService.ByteToString(item.OriginalSize)
-                        : "Pending";
-                ImGui.TextUnformatted(compressedLabel);
-
-                ImGui.TableNextColumn();
-                ImGui.TextUnformatted(item.FilePaths.Count.ToString(CultureInfo.InvariantCulture));
-                if (item.FilePaths.Count > 0)
-                {
-                    UiSharedService.AttachToolTip(string.Join(Environment.NewLine, item.FilePaths));
-                }
-
-                ImGui.TableNextColumn();
-                ImGui.TextUnformatted(item.GamePaths.Count.ToString(CultureInfo.InvariantCulture));
-                if (item.GamePaths.Count > 0)
-                {
-                    UiSharedService.AttachToolTip(string.Join(Environment.NewLine, item.GamePaths));
-                }
-            }
+            UiSharedService.AttachToolTip("Mark model for batch decimation.");
+            ImGui.TableNextColumn();
         }
 
-        static string GetModelDisplayName(CharacterAnalyzer.FileDataEntry entry)
-        {
-            var sourcePath = entry.FilePaths.FirstOrDefault();
-            return string.IsNullOrWhiteSpace(sourcePath)
-                ? entry.Hash
-                : Path.GetFileName(sourcePath);
-        }
+        using var textColor = ImRaii.PushColor(ImGuiCol.Text, new Vector4(0, 0, 0, 1), selected);
+        using var missingColor = ImRaii.PushColor(ImGuiCol.Text, new Vector4(1, 1, 1, 1), !item.IsComputed);
+        ImGui.TextUnformatted(row.Name);
+        if (ImGui.IsItemClicked())
+            _selectedFileKey = selected ? string.Empty : row.Key;
 
-        static string GetModelSlot(CharacterAnalyzer.FileDataEntry entry)
+        if (isModel)
         {
-            var classificationPath = entry.GamePaths.FirstOrDefault();
-            if (string.IsNullOrWhiteSpace(classificationPath))
+            if (ImGui.IsItemHovered(ImGuiHoveredFlags.AllowWhenDisabled))
             {
-                classificationPath = entry.FilePaths.FirstOrDefault();
+                using var tooltipColor = ImRaii.PushColor(ImGuiCol.Text, defaultTextColor);
+                UiSharedService.DrawLightlessTooltipText($"Hash: {item.Hash}");
             }
 
-            var category = TextureMetadataHelper.DetermineCategory(classificationPath);
-            return TextureMetadataHelper.DetermineSlot(category, classificationPath);
+            ImGui.TableNextColumn();
+            _ffxivCategoryIconService.DrawCategoryIcon(row.Slot);
+            ImGui.SameLine(0f, 4f * ImGuiHelpers.GlobalScale);
+            ImGui.TextUnformatted(row.Slot);
+
+            ImGui.TableNextColumn();
+            ImGui.TextUnformatted(item.Triangles > 0 ? item.Triangles.ToString("N0", CultureInfo.InvariantCulture) : "Pending");
+        }
+
+        long original = item.OriginalSize;
+        long compressed = item.CompressedSize;
+        if (!isModel && compressed <= 0)
+            compressed = original;
+        bool showSizes = !isModel || item.IsComputed;
+        ImGui.TableNextColumn();
+        ImGui.TextUnformatted(showSizes && original > 0 ? UiSharedService.ByteToString(original) : "Pending");
+        ImGui.TableNextColumn();
+        ImGui.TextUnformatted(showSizes && compressed > 0 ? UiSharedService.ByteToString(compressed) : "Pending");
+
+        if (!isModel)
+        {
+            DrawPathCount(item.FilePaths);
+            DrawPathCount(item.GamePaths);
+        }
+
+        static void DrawPathCount(IReadOnlyCollection<string> paths)
+        {
+            ImGui.TableNextColumn();
+            ImGui.TextUnformatted(paths.Count.ToString(CultureInfo.InvariantCulture));
+            if (paths.Count > 0 && ImGui.IsItemHovered(ImGuiHoveredFlags.AllowWhenDisabled))
+                UiSharedService.DrawLightlessTooltipText(string.Join(Environment.NewLine, paths));
         }
     }
 }

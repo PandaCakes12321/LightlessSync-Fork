@@ -1,3 +1,4 @@
+using LightlessSync.API.Data.Enum;
 using LightlessSync.LightlessConfiguration;
 using LightlessSync.Services.Diagnostics;
 using Microsoft.Extensions.Logging;
@@ -48,35 +49,39 @@ internal sealed class PairApplyMetricsTracker(
     private long _commitDurationMs;
     private long _redrawDurationMs;
 
-    public void RecordDispatchStart(Guid applicationId)
+    public void RecordDispatchStart(Guid applicationId, PairChangeType changes, bool forceReplay)
     {
         Interlocked.Increment(ref _dispatchCount);
-        logger.LogTrace("[{applicationId}] Dispatch start for {handler}", applicationId, logIdentifier);
+        if (logger.IsEnabled(LogLevel.Trace))
+            logger.LogTrace("[{applicationId}] Dispatch start for {handler} (changes={changes}, forceReplay={forceReplay})",
+                applicationId, logIdentifier, changes, forceReplay);
     }
 
     public void RecordDrop(string reason, Guid applicationId)
     {
         Interlocked.Increment(ref _dropCount);
         Interlocked.Exchange(ref _lastDropReason, reason);
-        logger.LogDebug("[{applicationId}] Dispatch drop for {handler}: {reason}", applicationId, logIdentifier, reason);
+        if (logger.IsEnabled(LogLevel.Debug))
+            logger.LogDebug("[{applicationId}] Dispatch drop for {handler}: {reason}", applicationId, logIdentifier, reason);
     }
 
     public void RecordCancellation(string reason, Guid applicationId)
     {
         Interlocked.Increment(ref _cancelCount);
         Interlocked.Exchange(ref _lastCancelReason, reason);
-        logger.LogDebug("[{applicationId}] Dispatch canceled for {handler}: {reason}", applicationId, logIdentifier, reason);
+        if (logger.IsEnabled(LogLevel.Debug))
+            logger.LogDebug("[{applicationId}] Dispatch canceled for {handler}: {reason}", applicationId, logIdentifier, reason);
     }
 
-    public PairApplyMetricScope BeginStage(Guid applicationId, PairApplyMetricStage stage)
+    public PairApplyMetricScope BeginStage(PairApplyMetricStage stage)
     {
-        return configService.Current.LogPerformance ? new PairApplyMetricScope(this, applicationId, stage) : default;
+        return configService.Current.LogPerformance ? new PairApplyMetricScope(this, stage) : default;
     }
 
     public PairApplyProfileScope BeginProfile(Guid applicationId)
     {
         return configService.Current.LogPerformance
-            ? new PairApplyProfileScope(this, applicationId, new OperationTimingProfile("pair apply", applicationId))
+            ? new PairApplyProfileScope(this, new OperationTimingProfile("pair apply", applicationId))
             : default;
     }
 
@@ -87,7 +92,7 @@ internal sealed class PairApplyMetricsTracker(
             string.IsNullOrWhiteSpace(_lastCancelReason) ? null : _lastCancelReason, CreateStageSnapshot());
     }
 
-    private void RecordStageDuration(Guid applicationId, PairApplyMetricStage stage, long elapsedMs)
+    private void RecordStageDuration(PairApplyMetricStage stage, long elapsedMs)
     {
         switch (stage)
         {
@@ -110,16 +115,21 @@ internal sealed class PairApplyMetricsTracker(
                 throw new ArgumentOutOfRangeException(nameof(stage), stage, null);
         }
 
-        var label = GetStageLabel(stage);
-        OperationTimingProfile.Current?.RecordMilliseconds($"stage.{label}", elapsedMs);
-        logger.LogTrace("[{applicationId}] Dispatch stage complete for {handler}: stage={stage}, elapsedMs={elapsed}",
-            applicationId, logIdentifier, label, elapsedMs);
+        if (OperationTimingProfile.Current is { } profile)
+        {
+            var label = GetStageLabel(stage);
+            profile.RecordMilliseconds($"stage.{label}", elapsedMs);
+            if (logger.IsEnabled(LogLevel.Trace))
+                logger.LogTrace("[{applicationId}] Dispatch stage complete for {handler}: stage={stage}, elapsedMs={elapsed}",
+                    profile.OperationId, logIdentifier, label, elapsedMs);
+        }
     }
 
-    private void LogProfile(Guid applicationId, OperationTimingProfile profile)
+    private void LogProfile(OperationTimingProfile profile)
     {
-        logger.LogInformation("[{applicationId}] Pair apply profile for {handler}: total={totalMs:0.###}ms {summary}",
-            applicationId, logIdentifier, profile.ElapsedMs, profile.FormatSummary());
+        if (logger.IsEnabled(LogLevel.Information))
+            logger.LogInformation("[{applicationId}] Pair apply profile for {handler}: total={totalMs:0.###}ms {summary}",
+                profile.OperationId, logIdentifier, profile.ElapsedMs, profile.FormatSummary());
     }
 
     private PairApplyStageMetricInfo[] CreateStageSnapshot()
@@ -157,35 +167,31 @@ internal sealed class PairApplyMetricsTracker(
     internal readonly struct PairApplyMetricScope : IDisposable
     {
         private readonly PairApplyMetricsTracker? _owner;
-        private readonly Guid _applicationId;
         private readonly PairApplyMetricStage _stage;
         private readonly ValueStopwatch _stopwatch;
 
-        public PairApplyMetricScope(PairApplyMetricsTracker owner, Guid applicationId, PairApplyMetricStage stage)
+        public PairApplyMetricScope(PairApplyMetricsTracker owner, PairApplyMetricStage stage)
         {
             _owner = owner;
-            _applicationId = applicationId;
             _stage = stage;
             _stopwatch = OperationTimingProfile.StartStopwatch();
         }
 
         public void Dispose()
         {
-            _owner?.RecordStageDuration(_applicationId, _stage, _stopwatch.ElapsedMilliseconds);
+            _owner?.RecordStageDuration(_stage, _stopwatch.ElapsedMilliseconds);
         }
     }
 
     internal readonly struct PairApplyProfileScope : IDisposable
     {
         private readonly PairApplyMetricsTracker? _owner;
-        private readonly Guid _applicationId;
         private readonly OperationTimingProfile? _profile;
         private readonly IDisposable? _activation;
 
-        public PairApplyProfileScope(PairApplyMetricsTracker owner, Guid applicationId, OperationTimingProfile profile)
+        public PairApplyProfileScope(PairApplyMetricsTracker owner, OperationTimingProfile profile)
         {
             _owner = owner;
-            _applicationId = applicationId;
             _profile = profile;
             _activation = OperationTimingProfile.Activate(profile);
         }
@@ -195,7 +201,7 @@ internal sealed class PairApplyMetricsTracker(
             _activation?.Dispose();
             if (_owner is not null && _profile is not null)
             {
-                _owner.LogProfile(_applicationId, _profile);
+                _owner.LogProfile(_profile);
             }
         }
     }

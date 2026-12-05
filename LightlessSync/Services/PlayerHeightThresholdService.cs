@@ -1,5 +1,6 @@
 using Dalamud.Plugin.Services;
-using LightlessSync.API.Data;
+using LightlessSync.API.Data.Enum;
+using LightlessSync.PlayerData.Integrations;
 using Microsoft.Extensions.Logging;
 using Penumbra.GameData.Enums;
 using Penumbra.GameData.Files;
@@ -50,16 +51,16 @@ public sealed class PlayerHeightThresholdService
     }
 
     internal async Task<PlayerHeightThresholdResult> EvaluateAsync(
-        CharacterData charaData,
+        PlayerHeightInput input,
         int thresholdPercent,
         bool useFixedHeightThreshold,
         int fixedHeightThresholdCentimeters,
         CancellationToken cancellationToken)
     {
         cancellationToken.ThrowIfCancellationRequested();
-        var inputFingerprint = CreateInputFingerprint(charaData);
+        var inputFingerprint = CreateInputFingerprint(input);
 
-        if (!TryResolveHeightMeasurement(charaData, inputFingerprint, out var height, out var unavailableReason))
+        if (!TryResolveHeightMeasurement(input, inputFingerprint, out var height, out var unavailableReason))
         {
             return PlayerHeightThresholdResult.Unavailable(inputFingerprint, unavailableReason);
         }
@@ -96,7 +97,7 @@ public sealed class PlayerHeightThresholdService
     }
 
     private bool TryResolveHeightMeasurement(
-        CharacterData charaData,
+        PlayerHeightInput input,
         string inputFingerprint,
         out PlayerHeightMeasurement height,
         out PlayerHeightUnavailableReason unavailableReason)
@@ -107,7 +108,7 @@ public sealed class PlayerHeightThresholdService
             return true;
         }
 
-        if (!TryComputeHeightMeasurement(charaData, out height, out unavailableReason))
+        if (!TryComputeHeightMeasurement(input, out height, out unavailableReason))
         {
             return false;
         }
@@ -117,12 +118,12 @@ public sealed class PlayerHeightThresholdService
     }
 
     private bool TryComputeHeightMeasurement(
-        CharacterData charaData,
+        PlayerHeightInput input,
         out PlayerHeightMeasurement height,
         out PlayerHeightUnavailableReason unavailableReason)
     {
         height = default;
-        if (!TryReadGlamourerCustomize(charaData, out var customize, out unavailableReason))
+        if (!TryReadGlamourerCustomize(input.Glamourer, out var customize, out unavailableReason))
         {
             return false;
         }
@@ -133,7 +134,7 @@ public sealed class PlayerHeightThresholdService
             return false;
         }
 
-        if (!TryApplyRspHeightOverrides(charaData.ManipulationData, customize, vanillaBounds, out var effectiveBounds))
+        if (!TryApplyRspHeightOverrides(input.Manipulation, customize, vanillaBounds, out var effectiveBounds))
         {
             unavailableReason = PlayerHeightUnavailableReason.InvalidManipulationData;
             return false;
@@ -145,7 +146,7 @@ public sealed class PlayerHeightThresholdService
             return false;
         }
 
-        if (!TryReadCustomizePlusRootHeightScale(charaData, out var customizePlusRootHeightScale))
+        if (!TryReadCustomizePlusRootHeightScale(input.CustomizePlus, out var customizePlusRootHeightScale))
         {
             unavailableReason = PlayerHeightUnavailableReason.InvalidCustomizePlusData;
             return false;
@@ -291,14 +292,13 @@ public sealed class PlayerHeightThresholdService
     }
 
     private static bool TryReadGlamourerCustomize(
-        CharacterData charaData,
+        string? glamourerData,
         out GlamourerHeightCustomize customize,
         out PlayerHeightUnavailableReason unavailableReason)
     {
         customize = default;
         unavailableReason = PlayerHeightUnavailableReason.MissingGlamourerData;
-        if (!charaData.GlamourerData.TryGetValue(ObjectKind.Player, out var glamourerData)
-            || string.IsNullOrWhiteSpace(glamourerData))
+        if (string.IsNullOrWhiteSpace(glamourerData))
         {
             return false;
         }
@@ -433,11 +433,10 @@ public sealed class PlayerHeightThresholdService
             && valueElement.TryGetInt32(out value);
     }
 
-    private static bool TryReadCustomizePlusRootHeightScale(CharacterData charaData, out float scale)
+    private static bool TryReadCustomizePlusRootHeightScale(string? customizePlusData, out float scale)
     {
         scale = 1f;
-        if (!charaData.CustomizePlusData.TryGetValue(ObjectKind.Player, out var customizePlusData)
-            || string.IsNullOrWhiteSpace(customizePlusData))
+        if (string.IsNullOrWhiteSpace(customizePlusData))
         {
             return true;
         }
@@ -698,21 +697,15 @@ public sealed class PlayerHeightThresholdService
     private static bool IsPositiveFinite(float value)
         => float.IsFinite(value) && value > 0f;
 
-    internal static string CreateInputFingerprint(CharacterData charaData)
+    internal static string CreateInputFingerprint(PlayerHeightInput input)
     {
         using var hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
-        AppendFingerprintValue(
-            hash,
-            charaData.GlamourerData.TryGetValue(ObjectKind.Player, out var glamourerData)
-                ? glamourerData
-                : string.Empty);
-        AppendFingerprintValue(
-            hash,
-            charaData.CustomizePlusData.TryGetValue(ObjectKind.Player, out var customizePlusData)
-                ? customizePlusData
-                : string.Empty);
-        AppendFingerprintValue(hash, charaData.ManipulationData);
-        return Convert.ToHexString(hash.GetHashAndReset());
+        AppendFingerprintValue(hash, input.Glamourer);
+        AppendFingerprintValue(hash, input.CustomizePlus);
+        AppendFingerprintValue(hash, input.Manipulation);
+        Span<byte> digest = stackalloc byte[SHA256.HashSizeInBytes];
+        hash.GetHashAndReset(digest);
+        return Convert.ToHexString(digest);
     }
 
     private static void AppendFingerprintValue(IncrementalHash hash, string? value)
@@ -743,6 +736,22 @@ public sealed class PlayerHeightThresholdService
         float EffectiveRsp,
         float VanillaMaxRsp,
         float CustomizePlusRootHeightScale);
+}
+
+internal readonly record struct PlayerHeightInput(string Glamourer, string CustomizePlus, string Manipulation)
+{
+    public static PlayerHeightInput FromSnapshot(CharacterSyncSnapshot snapshot)
+        => new(snapshot.GetString(PairChangeType.Glamourer, ObjectKind.Player),
+            snapshot.GetString(PairChangeType.CustomizePlus, ObjectKind.Player),
+            snapshot.GetString(PairChangeType.Manipulation, ObjectKind.Player));
+
+    public static PlayerHeightInput FromReceivedPatch(CharacterSyncPatch patch)
+    {
+        patch.TryGetString(PairChangeType.Glamourer, ObjectKind.Player, out var glamourer);
+        patch.TryGetString(PairChangeType.CustomizePlus, ObjectKind.Player, out var customizePlus);
+        patch.TryGetString(PairChangeType.Manipulation, ObjectKind.Player, out var manipulation);
+        return new PlayerHeightInput(glamourer, customizePlus, manipulation);
+    }
 }
 
 internal enum PlayerHeightThresholdStatus

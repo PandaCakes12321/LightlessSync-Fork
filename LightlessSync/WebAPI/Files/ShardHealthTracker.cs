@@ -14,10 +14,14 @@ internal sealed record DownloadRouteCandidate(Uri RequestUri)
 
     public string DirectUrl => RequestUri.AbsoluteUri;
     public string Origin { get; } = RequestUri.GetLeftPart(UriPartial.Authority);
+    internal Xubc7DownloadRange? Xubc7Range { get; init; }
 }
 
 internal readonly record struct DownloadRouteSelection(long Bytes, DownloadRouteKind Kind,
-    DownloadRoutingContext? Context, string? PreferredRegion);
+    DownloadRoutingContext? Context, string? PreferredRegion)
+{
+    internal HashSet<Uri>? Attempted { get; init; }
+}
 
 public sealed class ShardHealthTracker
 {
@@ -93,18 +97,21 @@ public sealed class ShardHealthTracker
             for (int index = 0; index < candidates.Count; ++index)
             {
                 DownloadRouteCandidate candidate = candidates[index];
-                if (GetTier(candidate, GetHost(candidate.Origin), request, now) == 0)
+                if (request.Attempted?.Contains(candidate.RequestUri) != true
+                    && GetTier(candidate, GetHost(candidate.Origin), request, now) == 0)
                     return true;
             }
         }
         return false;
     }
 
-    private void RecordBackoff(HostHealth host, TimeSpan delay)
+    private TimeSpan RecordBackoff(HostHealth host, TimeSpan delay)
     {
-        if (delay <= GetRetryAfter(host)) return;
+        var remaining = GetRetryAfter(host);
+        if (delay <= remaining) return remaining;
         host.RetryStarted = _time.GetTimestamp();
         host.RetryDelay = delay;
+        return delay;
     }
 
     private void UpdateArea(HostHealth host)
@@ -116,7 +123,8 @@ public sealed class ShardHealthTracker
 
     internal TransferReservation Reserve(IReadOnlyList<DownloadRouteCandidate> candidates, DownloadRouteSelection request,
         IReadOnlyList<DownloadRouteCandidate>? alternatives = null)
-        => Select(candidates, request, alternatives, preferredOnly: false)!;
+        => Select(candidates, request, alternatives, preferredOnly: false)
+            ?? throw new ArgumentException("Selection requires an untried download candidate.", nameof(candidates));
 
     internal TransferReservation? TryReservePreferred(IReadOnlyList<DownloadRouteCandidate> candidates,
         DownloadRouteSelection request, IReadOnlyList<DownloadRouteCandidate>? alternatives = null)
@@ -133,44 +141,64 @@ public sealed class ShardHealthTracker
         lock (_sync)
         {
             DateTime now = _time.GetUtcNow().UtcDateTime;
-            Span<int> counts = stackalloc int[3];
-            Span<int> first = stackalloc int[3];
-            Span<int> second = stackalloc int[3];
-            Span<double> firstCost = stackalloc double[3];
-            Span<double> secondCost = stackalloc double[3];
-            counts.Clear();
-            first.Fill(-1);
-            second.Fill(-1);
+            int bestTier = preferredOnly ? 0 : 2;
+            bool bestHasRange = false;
+            int count = 0;
+            (DownloadRouteCandidate Candidate, HostHealth Host)? first = null, second = null;
             for (int index = 0; index < candidates.Count; ++index)
             {
                 DownloadRouteCandidate candidate = candidates[index];
+                if (request.Attempted?.Contains(candidate.RequestUri) == true)
+                    continue;
+
                 HostHealth host = GetHost(candidate.Origin);
                 int tier = GetTier(candidate, host, request, now);
-                Sample sample = host.Samples[(int)request.Kind];
-                double headers = IsRecent(sample.HeaderAt, now) ? sample.HeaderSeconds
-                    : request.Context?.HasContinentHint(candidate.Origin) == true ? 0.075 : 0.1;
-                double rate = IsRecent(sample.BandwidthAt, now) ? sample.BytesPerSecond : 20 * 1024 * 1024;
-                double cost = headers + Math.Max(0, request.Bytes) * (double)(host.ActiveRequests + 1) / rate;
-                int count = ++counts[tier];
+                bool hasRange = tier < 2 && candidate.Xubc7Range is not null;
+                if (tier > bestTier || tier == bestTier && bestHasRange && !hasRange)
+                    continue;
+                if (tier < bestTier || hasRange && !bestHasRange)
+                {
+                    bestTier = tier;
+                    bestHasRange = hasRange;
+                    count = 0;
+                    second = null;
+                }
+
+                ++count;
                 int slot = count <= 2 ? count - 1 : Random.Shared.Next(count);
-                if (slot == 0) { first[tier] = index; firstCost[tier] = cost; }
-                else if (slot == 1) { second[tier] = index; secondCost[tier] = cost; }
+                if (slot == 0) first = (candidate, host);
+                else if (slot == 1) second = (candidate, host);
             }
-            if (preferredOnly && counts[0] == 0) return null;
-            int chosenTier = counts[0] > 0 ? 0 : counts[1] > 0 ? 1 : 2;
-            int selected = first[chosenTier];
-            if (second[chosenTier] >= 0)
+
+            if (first is not { } selected)
+                return null;
+            if (second is { } alternate)
             {
-                int comparison = firstCost[chosenTier].CompareTo(secondCost[chosenTier]);
+                int comparison = GetCost(selected.Candidate, selected.Host, request, now)
+                    .CompareTo(GetCost(alternate.Candidate, alternate.Host, request, now));
                 if (comparison > 0 || comparison == 0 && Random.Shared.Next(2) != 0)
-                    selected = second[chosenTier];
+                    selected = alternate;
             }
-            return new TransferReservation(this, candidates[selected], request, alternatives ?? candidates);
+            return new TransferReservation(this, selected.Candidate, request, alternatives ?? candidates);
         }
     }
 
+    private double GetCost(DownloadRouteCandidate candidate, HostHealth host, DownloadRouteSelection request, DateTime now)
+    {
+        Sample sample = host.Samples[(int)request.Kind];
+        double headers = IsRecent(sample.HeaderAt, now) ? sample.HeaderSeconds
+            : request.Context?.HasContinentHint(candidate.Origin) == true ? 0.075 : 0.1;
+        double rate = IsRecent(sample.BandwidthAt, now) ? sample.BytesPerSecond : 20 * 1024 * 1024;
+        long bytes = candidate.Xubc7Range?.Prefix.EncodedBytes ?? request.Bytes;
+        return headers + Math.Max(0, bytes) * (double)(host.ActiveRequests + 1) / rate;
+    }
+
     internal TransferReservation BeginTransfer(string url, DownloadRouteKind kind)
-        => new(this, new(url), new(0, kind, null, null));
+    {
+        DownloadRouteCandidate candidate = new(url);
+        lock (_sync)
+            return new(this, candidate, new(0, kind, null, null));
+    }
 
     internal sealed class TransferReservation : IDisposable
     {
@@ -179,31 +207,36 @@ public sealed class ShardHealthTracker
         private readonly DownloadRouteKind _kind;
         private readonly DownloadRoutingContext? _context;
         private readonly IReadOnlyList<DownloadRouteCandidate>? _alternatives;
+        private readonly HashSet<Uri>? _attempted;
         private bool _active = true;
         private bool _body;
         private bool _disposed;
+        private volatile bool _originRateLimited;
         private long _started;
         private long _bodyStarted;
         private double _bodyArea;
         public DownloadRouteCandidate Candidate { get; }
+        public bool HasOriginRateLimit => _originRateLimited;
         public bool CanRetryOnAnotherOrigin => HasAlternative(independentCapacity: false);
         public bool CanRetryOnAnotherShard => HasAlternative(independentCapacity: true);
 
         internal TransferReservation(ShardHealthTracker owner, DownloadRouteCandidate candidate,
             DownloadRouteSelection request, IReadOnlyList<DownloadRouteCandidate>? candidates = null)
         {
+            System.Diagnostics.Debug.Assert(owner._sync.IsHeldByCurrentThread);
             _owner = owner;
             Candidate = candidate;
             _kind = request.Kind;
             _context = request.Context;
             _alternatives = candidates;
-            lock (owner._sync)
-            {
-                _host = owner.GetHost(candidate.Origin);
-                owner.UpdateArea(_host);
-                ++_host.ActiveRequests;
-            }
+            _attempted = request.Attempted;
+            _host = owner.GetHost(candidate.Origin);
+            owner.UpdateArea(_host);
+            ++_host.ActiveRequests;
         }
+
+        internal AdaptiveThrottle? GetThrottleFor(ShardHealthTracker owner, Uri uri)
+            => ReferenceEquals(_owner, owner) && ReferenceEquals(Candidate.RequestUri, uri) ? _host.Throttle : null;
 
         private bool HasAlternative(bool independentCapacity)
         {
@@ -216,22 +249,25 @@ public sealed class ShardHealthTracker
                 {
                     DownloadRouteCandidate other = _alternatives[index];
                     if (string.Equals(Candidate.Origin, other.Origin, StringComparison.OrdinalIgnoreCase)
-                        || _owner.IsUnavailable(_owner.GetHost(other.Origin), now)
-                        || independentCapacity && _context?.SharesShard(Candidate.Origin, other.Origin) == true) continue;
+                        || _attempted?.Contains(other.RequestUri) == true
+                        || independentCapacity && _context?.SharesShard(Candidate.Origin, other.Origin) == true
+                        || _owner.IsUnavailable(_owner.GetHost(other.Origin), now)) continue;
                     return true;
                 }
                 return false;
             }
         }
 
-        public void RecordBackoff(TimeSpan delay)
+        public TimeSpan RecordBackoff(TimeSpan delay)
         {
             lock (_owner._sync)
             {
-                _owner.RecordBackoff(_host, delay);
-                if (_context is null) return;
-                foreach (string alias in _context.GetAliases(Candidate.Origin))
-                    _owner.RecordBackoff(_owner.GetHost(alias), delay);
+                _originRateLimited = true;
+                var remaining = _owner.RecordBackoff(_host, delay);
+                if (_context is not null)
+                    foreach (string alias in _context.GetAliases(Candidate.Origin))
+                        _owner.RecordBackoff(_owner.GetHost(alias), delay);
+                return remaining;
             }
         }
 
@@ -248,20 +284,29 @@ public sealed class ShardHealthTracker
 
         public void Pause()
         {
-            lock (_owner._sync)
-            {
-                if (!_active) return;
-                _owner.UpdateArea(_host);
-                --_host.ActiveRequests;
-                if (_body) --_host.Bodies;
-                _active = false;
-                _body = false;
-            }
+            lock (_owner._sync) PauseLocked();
         }
 
-        public void RequestStarted()
+        private void PauseLocked()
         {
-            lock (_owner._sync) _started = _owner._time.GetTimestamp();
+            if (!_active) return;
+            _owner.UpdateArea(_host);
+            --_host.ActiveRequests;
+            if (_body) --_host.Bodies;
+            _active = false;
+            _body = false;
+        }
+
+        public TimeSpan? TryStartRequest()
+        {
+            lock (_owner._sync)
+            {
+                if (_originRateLimited && _owner.GetRetryAfter(_host) is { Ticks: > 0 } remaining)
+                    return remaining;
+
+                _started = _owner._time.GetTimestamp();
+                return null;
+            }
         }
 
         public void HeadersReceived()
@@ -297,7 +342,7 @@ public sealed class ShardHealthTracker
             lock (_owner._sync)
             {
                 if (_disposed) return;
-                Pause();
+                PauseLocked();
                 _disposed = true;
             }
         }
@@ -344,8 +389,9 @@ public sealed class ShardHealthTracker
         }
     }
 
-    internal AdaptiveThrottle GetThrottle(Uri uri)
+    internal AdaptiveThrottle GetThrottle(Uri uri, TransferReservation? reservation = null)
     {
+        if (reservation?.GetThrottleFor(this, uri) is { } throttle) return throttle;
         lock (_sync) return GetHost(uri.GetLeftPart(UriPartial.Authority)).Throttle;
     }
 
@@ -356,16 +402,16 @@ public sealed class ShardHealthTracker
                 host.Throttle.Reset();
     }
 
-    internal bool IsAvailable(DownloadRouteCandidate candidate)
+    internal bool HasAvailableCandidate(IReadOnlyList<DownloadRouteCandidate> candidates)
     {
         lock (_sync)
-            return !IsUnavailable(GetHost(candidate.Origin), _time.GetUtcNow().UtcDateTime);
-    }
-
-    public double GetHostScore(string url)
-    {
-        if (!Uri.TryCreate(url, UriKind.Absolute, out Uri? uri)) return 0;
-        lock (_sync) return GetScore(GetHost(uri.GetLeftPart(UriPartial.Authority)), _time.GetUtcNow().UtcDateTime);
+        {
+            DateTime now = _time.GetUtcNow().UtcDateTime;
+            for (int index = 0; index < candidates.Count; ++index)
+                if (!IsUnavailable(GetHost(candidates[index].Origin), now))
+                    return true;
+        }
+        return false;
     }
 
     private double GetScore(HostHealth host, DateTime now)

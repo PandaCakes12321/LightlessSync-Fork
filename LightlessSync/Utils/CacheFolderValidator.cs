@@ -3,6 +3,7 @@ using LightlessSync.Platform;
 using LightlessSync.Services.TextureCompression;
 using Microsoft.Extensions.Logging;
 using System.ComponentModel;
+using System.IO.Enumeration;
 
 namespace LightlessSync.Utils
 {
@@ -58,36 +59,37 @@ namespace LightlessSync.Utils
 
         private static bool HasOnlyCacheFiles(string folder, string? outputFolder = null)
         {
-            foreach (string entry in Directory.EnumerateFileSystemEntries(folder))
+            var entries = new FileSystemEnumerable<bool>(folder, IsAllowed, new EnumerationOptions
             {
-                FileAttributes attributes = File.GetAttributes(entry);
+                AttributesToSkip = 0,
+                IgnoreInaccessible = false,
+            });
+            return entries.All(static allowed => allowed);
+
+            bool IsAllowed(ref FileSystemEntry entry)
+            {
+                FileAttributes attributes = entry.Attributes;
                 if ((attributes & FileAttributes.ReparsePoint) != 0) return false;
-                string name = Path.GetFileName(entry);
+                var name = entry.FileName;
                 if ((attributes & FileAttributes.Directory) == 0)
-                {
-                    if (!IsCacheFile(name, outputFolder)) return false;
-                }
-                else if (outputFolder is not null) return false;
-                else if (name.Equals(DownloadArtifactPaths.DirectoryName, StringComparison.OrdinalIgnoreCase))
-                {
-                    if (!DownloadArtifactPaths.HasOnlyArtifacts(entry)) return false;
-                }
-                else if (name.Equals(CacheUsagePaths.DirectoryName, StringComparison.OrdinalIgnoreCase))
-                {
-                    if (!CacheUsagePaths.HasOnlyUsageFiles(entry)) return false;
-                }
-                else if (!ManagedAssetPathUtils.IsDerivedDirectory(name)
-                    || !HasOnlyCacheFiles(entry, name)) return false;
+                    return IsCacheFile(name, outputFolder);
+                if (outputFolder is not null) return false;
+                if (name.Equals(DownloadArtifactPaths.DirectoryName, StringComparison.OrdinalIgnoreCase))
+                    return DownloadArtifactPaths.HasOnlyArtifacts(entry.ToFullPath());
+                if (name.Equals(CacheUsagePaths.DirectoryName, StringComparison.OrdinalIgnoreCase))
+                    return CacheUsagePaths.HasOnlyUsageFiles(entry.ToFullPath());
+                return ManagedAssetPathUtils.IsDerivedDirectory(name) && HasOnlyCacheFiles(entry.ToFullPath(), name.ToString());
             }
-            return true;
         }
 
-        private static bool IsCacheFile(string name, string? outputFolder)
+        private static bool IsCacheFile(ReadOnlySpan<char> name, string? outputFolder)
         {
             if (name.Equals("desktop.ini", StringComparison.OrdinalIgnoreCase)
-                || FileCacheKey.TryNormalizeHash(Path.GetFileNameWithoutExtension(name), out _)) return true;
+                || FileCacheKey.IsValidHash(Path.GetFileNameWithoutExtension(name).Trim())) return true;
             int separator = name.IndexOf('.');
-            if (separator <= 0 || !FileCacheKey.TryNormalizeHash(name.AsSpan(0, separator), out string hash)) return false;
+            if (separator <= 0) return false;
+            var hash = name[..separator].Trim();
+            if (!FileCacheKey.IsValidHash(hash)) return false;
             if (string.Equals(outputFolder, TextureDerivedCacheService.Xubc7FolderName, StringComparison.OrdinalIgnoreCase))
                 return Xubc7TextureCacheKey.TryParseConvertedFileName(hash, name, out _);
             return string.Equals(outputFolder, TextureDownscaleService.FolderName, StringComparison.OrdinalIgnoreCase)

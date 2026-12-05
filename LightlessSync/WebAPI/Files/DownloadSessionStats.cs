@@ -34,11 +34,10 @@ public sealed class DownloadSessionStats
         _recentMissingFiles.Clear();
     }
 
-    public void RecordDirectSuccess(long bytes, string? cfCacheStatus)
+    public void RecordDirectSuccess(long bytes)
     {
         Interlocked.Increment(ref _directSuccessCount);
         Interlocked.Add(ref _directBytesDownloaded, bytes);
-        RecordCfCacheStatus(cfCacheStatus);
     }
 
     public void RecordDirectFailure(string hash, string shardUrl, string errorType, string errorDetail)

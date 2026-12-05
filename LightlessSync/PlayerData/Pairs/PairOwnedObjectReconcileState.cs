@@ -5,7 +5,7 @@ using System.Collections.Immutable;
 namespace LightlessSync.PlayerData.Pairs;
 
 internal readonly record struct PairOwnedObjectReconcileWork(
-    CharacterSyncPatch Desired,
+    CharacterSyncSnapshot Desired,
     PairChangeType SelectedTypes,
     long SelectionVersion,
     long HardRedrawVersion)
@@ -24,7 +24,8 @@ internal sealed class PairOwnedObjectReconcileState(ObjectKind objectKind,
     ImmutableArray<CharacterFieldDefinition> bindings, PairChangeType typeMask)
 {
     private readonly Lock _gate = new();
-    private CharacterSyncPatch _desired = CharacterSyncPatch.Empty;
+    private CharacterSyncSnapshot _desired = CharacterSyncSnapshot.Empty;
+    private PairChangeType _knownTypes;
     private PairChangeType _pendingTypes;
 
     // SelectKnown increments this even when the value did not change, so an
@@ -42,7 +43,7 @@ internal sealed class PairOwnedObjectReconcileState(ObjectKind objectKind,
 
         lock (_gate)
         {
-            List<KeyValuePair<CharacterFieldKey, CharacterFieldValue>>? changes = null;
+            CharacterSyncBuilder? builder = null;
             var changed = PairChangeType.None;
             foreach (var field in bindings)
             {
@@ -52,23 +53,24 @@ internal sealed class PairOwnedObjectReconcileState(ObjectKind objectKind,
                     continue;
                 }
 
-                if (_desired.TryGetString(type, objectKind, out var current) &&
-                    string.Equals(current, value, StringComparison.Ordinal))
+                var current = _desired.GetString(type, objectKind);
+                if (!string.Equals(current, value, StringComparison.Ordinal))
+                {
+                    builder ??= new CharacterSyncBuilder(_desired);
+                    builder.SetString(type, objectKind, value);
+                }
+                else if (_knownTypes.Has(type))
                 {
                     continue;
                 }
 
-                changes ??= [];
-                changes.Add(new KeyValuePair<CharacterFieldKey, CharacterFieldValue>(
-                    new CharacterFieldKey(type, objectKind), CharacterFieldValue.From(value)));
                 changed |= type;
             }
 
-            if (changes is not null)
-            {
-                _desired = _desired.Overlay(new CharacterSyncPatch(changes));
-            }
+            if (builder is not null)
+                _desired = builder.Build();
 
+            _knownTypes |= changed;
             _pendingTypes |= changed;
             return changed;
         }
@@ -94,10 +96,7 @@ internal sealed class PairOwnedObjectReconcileState(ObjectKind objectKind,
                 return false;
             }
 
-            var known = bindings
-                .Where(field => (supported & field.Type) != PairChangeType.None &&
-                                _desired.Contains(new CharacterFieldKey(field.Type, objectKind)))
-                .Aggregate(PairChangeType.None, static (types, field) => types | field.Type);
+            var known = supported & _knownTypes;
             if (known == PairChangeType.None)
             {
                 return true;
@@ -121,7 +120,8 @@ internal sealed class PairOwnedObjectReconcileState(ObjectKind objectKind,
     {
         lock (_gate)
         {
-            _desired = CharacterSyncPatch.Empty;
+            _desired = CharacterSyncSnapshot.Empty;
+            _knownTypes = PairChangeType.None;
             _pendingTypes = PairChangeType.None;
             _selectionVersion++;
             _pendingHardRedrawVersion = 0;
@@ -133,6 +133,15 @@ internal sealed class PairOwnedObjectReconcileState(ObjectKind objectKind,
         lock (_gate)
         {
             _pendingHardRedrawVersion = 0;
+        }
+    }
+
+    public bool HasPendingWork
+    {
+        get
+        {
+            lock (_gate)
+                return _pendingTypes != PairChangeType.None || _pendingHardRedrawVersion > 0;
         }
     }
 
@@ -154,6 +163,7 @@ internal sealed class PairOwnedObjectReconcileState(ObjectKind objectKind,
                 _pendingHardRedrawVersion = 0;
             }
 
+            successfulTypes &= work.SelectedTypes;
             if (successfulTypes == PairChangeType.None || work.SelectionVersion != _selectionVersion)
             {
                 return;
@@ -167,9 +177,8 @@ internal sealed class PairOwnedObjectReconcileState(ObjectKind objectKind,
                     continue;
                 }
 
-                if (_desired.TryGetString(type, objectKind, out var current) &&
-                    work.Desired.TryGetString(type, objectKind, out var attempted) &&
-                    string.Equals(current, attempted, StringComparison.Ordinal))
+                if (string.Equals(_desired.GetString(type, objectKind), work.Desired.GetString(type, objectKind),
+                        StringComparison.Ordinal))
                 {
                     _pendingTypes &= ~type;
                 }

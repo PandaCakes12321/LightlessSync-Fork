@@ -15,6 +15,9 @@ internal readonly record struct UiVirtualListOptions(float ItemHeight)
         {
             ItemSpacingY = MathF.Max(0f, itemSpacingY),
         };
+
+    public static UiVirtualListOptions TableRows(float contentHeight)
+        => Rows(MathF.Ceiling(contentHeight + 2f * ImGui.GetStyle().CellPadding.Y));
 }
 
 internal readonly record struct UiVirtualListRange(int First, int Last, float LeadingHeight, float TrailingHeight);

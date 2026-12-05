@@ -87,8 +87,8 @@ public sealed class OptimizationSummaryCard
         var statusIconSpacing = 6f * scale;
         var statusIconWidth = MathF.Max(GetIconWidth(textureStatusVisual.Icon), GetIconWidth(modelStatusVisual.Icon));
         var buttonRowWidth = buttonWidth + statusIconWidth + statusIconSpacing;
-        var vramValue = totals.HasVramData
-            ? UiSharedService.ByteToString(totals.DisplayVramBytes, addSuffix: true)
+        var vramValue = totals.Vram.DisplayBytes is { } displayedVram
+            ? UiSharedService.ByteToString(displayedVram, addSuffix: true)
             : "n/a";
         var triangleValue = totals.Triangles.Metrics is { } triangles
             ? UiPerformanceText.FormatTriangleCount(triangles.Active)
@@ -172,7 +172,7 @@ public sealed class OptimizationSummaryCard
                                     ImGui.Dummy(new Vector2(0f, coreVerticalPad));
                                 }
                                 if (DrawOptimizationStatLine(FontAwesomeIcon.Memory, UIColors.Get("LightlessBlue"), "VRAM", vramValue, scale)
-                                    && BuildVramTooltipData(totals) is { } vramTooltip)
+                                    && BuildVramTooltipData(totals.Vram) is { } vramTooltip)
                                 {
                                     TooltipRenderer.Draw(vramTooltip);
                                 }
@@ -359,23 +359,19 @@ public sealed class OptimizationSummaryCard
         return hovered;
     }
 
-    private static TooltipContent? BuildVramTooltipData(PairPerformanceTotals totals)
+    private static TooltipContent? BuildVramTooltipData(PairVramTotals vram)
     {
-        if (!totals.HasOriginalVram && !totals.HasEffectiveVram)
+        if (!vram.DisplayBytes.HasValue)
             return null;
 
         TooltipContent content = new("Total VRAM usage", FontAwesomeIcon.Memory);
         content.Text("Approximate texture memory across visible users.", TooltipTone.Muted);
-        if (totals.HasOriginalVram)
-            content.Row("Original", UiSharedService.ByteToString(totals.OriginalVramBytes), tone: TooltipTone.Warning);
-        if (totals.HasEffectiveVram)
-            content.Row("Effective", UiSharedService.ByteToString(totals.EffectiveVramBytes), tone: TooltipTone.Positive);
-        if (totals.HasOriginalVram && totals.HasEffectiveVram)
-        {
-            long savedBytes = Math.Max(0L, totals.OriginalVramBytes - totals.EffectiveVramBytes);
-            if (savedBytes > 0)
-                content.Row("Saved", UiSharedService.ByteToString(savedBytes), tone: TooltipTone.Accent);
-        }
+        if (vram.OriginalBytes is { } original)
+            content.Row("Original", UiPerformanceText.FormatVramBytes(original, vram.IsOriginalPartial), tone: TooltipTone.Warning);
+        if (vram.EffectiveBytes is { } effective)
+            content.Row("Effective", UiPerformanceText.FormatVramBytes(effective, vram.IsEffectivePartial), tone: TooltipTone.Positive);
+        if (vram.SavedBytes is > 0 and var saved)
+            content.Row("Saved", UiSharedService.ByteToString(saved), tone: TooltipTone.Accent);
         return content;
     }
 

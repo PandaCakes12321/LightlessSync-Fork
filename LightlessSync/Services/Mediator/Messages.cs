@@ -37,6 +37,7 @@ public record OpenPerformanceSettingsMessage(PerformanceSettingsSection Section)
 public record OpenDiagnosticSettingsMessage() : MessageBase;
 public record DalamudLoginMessage : MessageBase;
 public record DalamudLogoutMessage : MessageBase;
+internal record ActorTrackingResetMessage : SameThreadMessage;
 public record ActorAddressTrackedMessage(
     nint Address,
     ushort ObjectIndex,
@@ -104,7 +105,7 @@ internal record PenumbraCollectionsChangedMessage(PenumbraRuntimeSession Session
 internal record PenumbraDisposedMessage(PenumbraRuntimeSession Session) : MessageBase;
 
 public record CriticalPluginsReadyMessage : MessageBase;
-public record PenumbraRedrawMessage(IntPtr Address, int ObjTblIdx, bool WasRequested) : SameThreadMessage;
+public record PenumbraRedrawMessage(IntPtr Address, int ObjTblIdx) : SameThreadMessage;
 public record GlamourerChangedMessage(IntPtr Address) : MessageBase;
 public record HeelsOffsetMessage : MessageBase;
 
@@ -195,8 +196,9 @@ public record DownloadFinishedMessage(
     GameObjectHandler? Handler,
     long EventId,
     string? OwnerKey = null) : MessageBase;
-public record DownloadClearedMessage(string? DownloadKey = null, GameObjectHandler? Handler = null, string? OwnerKey = null) : MessageBase;
+public record DownloadClearedMessage : MessageBase;
 public record UiToggleMessage(Type UiType) : MessageBase;
+public record ResetUiLayoutMessage : MessageBase;
 public record OpenCompactChatPanelMessage : MessageBase;
 public record OpenCompactLightfinderPanelMessage : MessageBase;
 public record PlayerUploadingMessage(string UploadKey, GameObjectHandler? Handler, bool IsUploading, string? OwnerKey = null) : MessageBase;

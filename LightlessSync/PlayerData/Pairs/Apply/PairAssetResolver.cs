@@ -17,6 +17,8 @@ namespace LightlessSync.PlayerData.Pairs;
 /// <summary> default apply asset resolver for modded dictionary and forbidden hash decisions </summary>
 internal sealed class PairAssetResolver
 {
+    private const int MinimumAliasBatchFileSize = 4 * 1024 * 1024;
+
     private readonly ILogger                      _logger;
     private readonly FileCacheManager             _fileDbManager;
     private readonly FileDownloadManager          _downloadManager;
@@ -47,97 +49,132 @@ internal sealed class PairAssetResolver
     }
 
     public PairAssetResolutionSession CreateResolutionSession(Guid applicationBase, CharacterSyncSnapshot desiredSnapshot,
-        IReadOnlySet<string> originalTextureHashes, IReadOnlySet<string> originalModelHashes,
-        bool allowTextureDownscale = true)
+        PairOriginalAssetOverrides originalAssets,
+        bool allowTextureDownscale = true, bool preferXubc7 = false)
     {
         using var profile = LightlessProfiler.Measure(ProfileZone.PairAssetPlan);
-        var stopwatch = OperationTimingProfile.StartStopwatch();
-        var workItemsByGamePath = new Dictionary<string, PairAssetResolutionWorkItem>(StringComparer.OrdinalIgnoreCase);
-        var sequence = 0;
+        using var timing = OperationTimingProfile.MeasureCurrent("resolve.plan");
+        var workItems = new List<PairAssetResolutionWorkItem>();
+        var seenPaths = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var blockLegacyShader = _configService.Current.BlockCharacterLegacyShpk;
 
-        foreach (var objectKind in PairTrackedObjectKinds.All)
+        var kinds = PairTrackedObjectKinds.All;
+        for (int kindIndex = kinds.Length - 1; kindIndex >= 0; kindIndex--)
         {
+            var objectKind = kinds[kindIndex];
             var replacements = desiredSnapshot.GetFiles(PairChangeType.ModdedPaths, objectKind);
-            foreach (var replacement in replacements)
+            for (int replacementIndex = replacements.Length - 1; replacementIndex >= 0; replacementIndex--)
             {
+                var replacement = replacements[replacementIndex];
                 var fileSwapPath = replacement.FileSwapPath;
                 var hash = replacement.Hash;
+                var status = !string.IsNullOrWhiteSpace(fileSwapPath)
+                    ? PairAssetResolutionStatus.Resolved
+                    : string.IsNullOrWhiteSpace(hash)
+                        ? PairAssetResolutionStatus.Invalid
+                        : PairAssetResolutionStatus.Pending;
 
-                foreach (var gamePath in replacement.GamePaths)
+                var paths = replacement.GamePaths;
+                for (int pathIndex = paths.Length - 1; pathIndex >= 0; pathIndex--)
                 {
-                    if (_configService.Current.BlockCharacterLegacyShpk
-                        && Path.GetFileName(gamePath).Equals("characterlegacy.shpk", StringComparison.OrdinalIgnoreCase))
-                    {
+                    var gamePath = paths[pathIndex];
+                    if (blockLegacyShader && Path.GetFileName(gamePath.AsSpan())
+                        .Equals("characterlegacy.shpk", StringComparison.OrdinalIgnoreCase))
                         continue;
-                    }
-
-                    var status = !string.IsNullOrWhiteSpace(fileSwapPath)
-                        ? PairAssetResolutionStatus.Resolved
-                        : string.IsNullOrWhiteSpace(hash)
-                            ? PairAssetResolutionStatus.Invalid
-                            : PairAssetResolutionStatus.Pending;
-
-                    workItemsByGamePath[gamePath] = new PairAssetResolutionWorkItem(
-                        ++sequence,
-                        objectKind,
-                        gamePath,
-                        hash,
-                        fileSwapPath,
-                        status);
+                    if (seenPaths.Add(gamePath))
+                        workItems.Add(new(objectKind, gamePath, hash, fileSwapPath, status));
                 }
             }
         }
 
-        var workItems = workItemsByGamePath.Values
-            .OrderBy(static item => item.Sequence)
-            .ToList();
-
-        var session = new PairAssetResolutionSession(applicationBase, workItems, originalTextureHashes, originalModelHashes)
+        workItems.Reverse();
+        return new PairAssetResolutionSession(applicationBase, workItems, originalAssets)
         {
             AllowTextureDownscale = allowTextureDownscale,
+            PreferXubc7 = preferXubc7,
         };
-
-        _logger.LogDebug(
-            "[BASE-{appBase}] Prepared asset resolution plan in {time}ms, work items: {count}, hashes: {hashCount}",
-            applicationBase,
-            stopwatch.ElapsedMilliseconds,
-            workItems.Count,
-            session.Groups.Count);
-
-        return session;
     }
 
     internal async ValueTask<bool> TryFindCachedSourcesAsync(PairAssetResolutionSession session, DownloadPreparationResult preparation, CancellationToken token)
     {
         bool found = false;
+        bool canBatch = FileCacheHashService.MaximumRecoveryWorkers > 1 && preparation.Transfers.Count > 1;
+        AliasLookup? first = null;
+        List<AliasLookup>? batch = null;
         foreach (var transfer in preparation.Transfers)
         {
             if (!session.Groups.TryGetValue(transfer.Hash, out var group) || group.CachedSources.HasValue)
                 continue;
-            var (alternateHash, textures) = _downloadManager.FindCacheSources(preparation, transfer);
-            (string Path, FileGenerationSnapshot File)? original = null;
-            if (alternateHash is not null)
+            var (alternateHash, textures, awaitingDerivedRoute) = _downloadManager.FindCacheSources(preparation, transfer);
+            if (alternateHash is null)
             {
-                var extension = group.HasEffectTexture ? ".atex" : group.Items.Find(session.ShouldUseOriginalAsset)?.GamePathExtension;
-                original = await _fileDbManager.FindVerifiedDownloadSourceAsync(transfer.Hash, alternateHash, extension, token).ConfigureAwait(false);
+                found |= StoreCacheSources(group, new(null, textures), awaitingDerivedRoute);
+                continue;
             }
-            group.CachedSources = new(original, textures);
-            found |= original.HasValue || textures != default;
+
+            AliasLookup lookup = new(group, alternateHash, textures, awaitingDerivedRoute);
+            if (canBatch && transfer.TotalRaw >= MinimumAliasBatchFileSize
+                && _fileDbManager.HasDownloadAliasCandidate(alternateHash, group.DownloadAliasExtension))
+            {
+                if (first is { } initial)
+                    (batch ??= [initial]).Add(lookup);
+                else
+                    first = lookup;
+            }
+            else
+                found |= StoreAlias(lookup, await FindAliasAsync(lookup, false, token).ConfigureAwait(false));
         }
+
+        if (batch is not null)
+            found |= await VerifyAliasBatchAsync(batch, token).ConfigureAwait(false);
+        else if (first is { } single)
+            found |= StoreAlias(single, await FindAliasAsync(single, false, token).ConfigureAwait(false));
         return found;
     }
+
+    private async Task<bool> VerifyAliasBatchAsync(List<AliasLookup> batch, CancellationToken token)
+    {
+        await Parallel.ForEachAsync(batch, new ParallelOptions
+        {
+            MaxDegreeOfParallelism = FileCacheHashService.MaximumRecoveryWorkers,
+            CancellationToken = token,
+        }, async (lookup, cancellation) =>
+        {
+            StoreAlias(lookup, await FindAliasAsync(lookup, true, cancellation).ConfigureAwait(false));
+        }).ConfigureAwait(false);
+
+        return batch.Exists(static lookup => lookup.Group.CachedSources is { } sources && HasCacheSource(sources));
+    }
+
+    private ValueTask<(string Path, FileGenerationSnapshot File)?> FindAliasAsync(AliasLookup lookup, bool batch, CancellationToken token)
+        => _fileDbManager.FindVerifiedDownloadSourceAsync(lookup.Group.Hash, lookup.AlternateHash, lookup.Group.DownloadAliasExtension, token, batch);
+
+    private static bool StoreAlias(AliasLookup lookup, (string Path, FileGenerationSnapshot File)? original)
+        => StoreCacheSources(lookup.Group, new(original, lookup.Textures), lookup.AwaitingDerivedRoute);
+
+    private static bool StoreCacheSources(PairAssetResolutionGroup group, DownloadCacheSources sources, bool awaitingDerivedRoute)
+    {
+        bool found = HasCacheSource(sources);
+        if (found || !awaitingDerivedRoute)
+            group.CachedSources = sources;
+        return found;
+    }
+
+    private static bool HasCacheSource(DownloadCacheSources sources)
+        => sources.Original.HasValue || sources.Textures != default;
+
+    private readonly record struct AliasLookup(PairAssetResolutionGroup Group, string AlternateHash, DownloadedTextureCandidates Textures, bool AwaitingDerivedRoute);
 
     public async Task<PairAssetResolutionProgress> RealizePendingAsync(PairAssetResolutionSession session,
         CancellationToken token)
     {
-        var stopwatch = OperationTimingProfile.StartStopwatch();
-        var xubc7OutputSettings = _textureDownscaleService.CaptureXubc7OutputSettings(session.AllowTextureDownscale);
+        var resolveXubc7Policy = _textureDownscaleService.CaptureXubc7OutputPolicy(session.AllowTextureDownscale);
 
         try
         {
             session.SetCacheFolder(_fileDbManager.CacheFolder);
             var pendingGroups = session.Groups.Values
-                .Where(static group => group.Items.Exists(static item => item.NeedsResolution))
+                .Where(static group => group.HasMissingPaths)
                 .ToList();
 
             foreach (var item in session.HashlessWorkItems)
@@ -151,12 +188,10 @@ internal sealed class PairAssetResolver
             }
 
             List<GroupCursor>? deferred = null;
-            await _scheduler.RunAsync(pendingGroups, static group => group.Download.Hash, group =>
+            await _scheduler.RunAsync(pendingGroups, static group => group.Hash, group =>
             {
-                var state = group.State;
-                state.BeginResolutionPass(session.OriginalTextureHashes.Contains(group.Download.Hash)
-                    ? Xubc7TextureOutputPolicy.Full
-                    : _textureDownscaleService.ResolveXubc7OutputPolicy(xubc7OutputSettings, group.Download.GamePaths));
+                group.State.BeginResolutionPass(session.OriginalAssets.Textures.Contains(group.Hash) ? null
+                    : resolveXubc7Policy(group.GamePaths));
                 ResolveGroup(new(group, 0));
             }, token).ConfigureAwait(false);
 
@@ -165,16 +200,12 @@ internal sealed class PairAssetResolver
                 deferred = null;
                 using (OperationTimingProfile.MeasureCurrent("resolve.recovery"))
                 {
-                    var candidates = batch.Select(static work => (work.State.PendingRecoveryPath!, work.Group.Download.Hash)).ToArray();
+                    var candidates = batch.Select(static work => (work.State.PendingRecoveryPath!, work.Group.Hash)).ToArray();
                     var verified = await _fileDbManager.RecoverCacheEntriesAsync(candidates, token).ConfigureAwait(false);
                     for (var i = 0; i < batch.Count; i++)
-                    {
-                        var work = batch[i];
-                        work.State.CompleteRecovery(verified[i]);
-                    }
+                        batch[i].State.CompleteRecovery(verified[i]);
                 }
-                await _scheduler.RunAsync(batch, static work => work.Group.Download.Hash, ResolveGroup, token)
-                    .ConfigureAwait(false);
+                await _scheduler.RunAsync(batch, static work => work.Group.Hash, ResolveGroup, token).ConfigureAwait(false);
             }
 
             void ResolveGroup(GroupCursor work)
@@ -187,7 +218,7 @@ internal sealed class PairAssetResolver
                         continue;
 
                     token.ThrowIfCancellationRequested();
-                    var path = ResolveItem(session, work.Group, item, token);
+                    var (path, status) = ResolveItem(session, work.Group, item, token);
                     if (work.State.PendingRecoveryPath is not null)
                     {
                         lock (pendingGroups)
@@ -197,24 +228,19 @@ internal sealed class PairAssetResolver
 
                     if (path is null)
                     {
-                        if (_downloadManager.IsForbiddenHash(item.Hash))
-                        {
-                            session.SetWorkItemState(item, PairAssetResolutionStatus.Forbidden, string.Empty);
-                            continue;
-                        }
-
-                        session.SetWorkItemState(item, PairAssetResolutionStatus.Missing, string.Empty);
-                        continue;
+                        status = _downloadManager.IsForbiddenHash(item.Hash)
+                            ? PairAssetResolutionStatus.Forbidden : PairAssetResolutionStatus.Missing;
                     }
-
-                    TrackMaterialIfNeeded(item, path);
-                    session.SetWorkItemState(item, PairAssetResolutionStatus.Resolved, path);
+                    else if (item.GamePathExtension.Equals(".mtrl", StringComparison.OrdinalIgnoreCase))
+                    {
+                        _textureDownscaleService.TrackStoredMaterial(item.GamePath, path);
+                    }
+                    work.Group.SetItemState(item, status, path ?? string.Empty);
                 }
             }
         }
         catch (OperationCanceledException) when (token.IsCancellationRequested)
         {
-            _logger.LogDebug("[BASE-{appBase}] Asset resolution canceled", session.ApplicationBase);
             throw;
         }
         catch (Exception ex)
@@ -222,18 +248,7 @@ internal sealed class PairAssetResolver
             _logger.LogError(ex, "[BASE-{appBase}] Something went wrong during asset realization", session.ApplicationBase);
         }
 
-        var result = session.CaptureProgress();
-        if (result.MissingFiles.Count > 0 || result.MissingForbiddenMods > 0)
-        {
-            _logger.LogDebug("[BASE-{appBase}] Unresolved hash summary: missing={missingCount}, forbidden={forbiddenCount}",
-                session.ApplicationBase, result.MissingFiles.Count, result.MissingForbiddenMods);
-        }
-
-        _logger.LogDebug("[BASE-{appBase}] Realized asset plan in {time}ms, missing files: {count}, total files: {total}",
-            session.ApplicationBase, stopwatch.ElapsedMilliseconds, result.MissingFiles.Count,
-            session.ResolvedPathCount);
-
-        return result;
+        return session.CaptureProgress();
     }
 
     private readonly record struct GroupCursor(PairAssetResolutionGroup Group, int Index)
@@ -241,44 +256,44 @@ internal sealed class PairAssetResolver
         public PairAssetHashResolutionState State => Group.State;
     }
 
-    private string? ResolveItem(PairAssetResolutionSession session, PairAssetResolutionGroup group, PairAssetResolutionWorkItem item, CancellationToken token)
+    private (string? Path, PairAssetResolutionStatus Status) ResolveItem(PairAssetResolutionSession session,
+        PairAssetResolutionGroup group, PairAssetResolutionWorkItem item, CancellationToken token)
     {
-        var state = group.State;
         using (LightlessProfiler.Measure(ProfileZone.PairAssetPreferredPath))
         {
-            bool allowDerived = item.IsTexturePath && !session.ShouldUseOriginalAsset(item);
-            bool preferDerived = allowDerived && _configService.Current.PreferXubc7TextureDownloads;
-            if (preferDerived && GetDerivedTexturePath(group, session.AllowTextureDownscale, token) is { } derived)
-                return derived;
-            if (ResolvePreferredPath(session, group, item, GetGroupSourcePath(group)) is { } indexed)
-                return indexed;
-            if (allowDerived && !preferDerived && GetDerivedTexturePath(group, session.AllowTextureDownscale, token) is { } alternate)
-                return alternate;
+            bool allowDerived = item.IsTexturePath && group.State.TexturePolicy.HasValue && !session.ShouldUseOriginalAsset(item);
+            bool preferDerived = allowDerived && (session.PreferXubc7 || _configService.Current.PreferXubc7TextureDownloads);
+            if (preferDerived && GetDerivedTexturePath(session, group, token) is { } derived)
+                return (derived, PairAssetResolutionStatus.Resolved);
+            var source = GetGroupSource(group);
+            if (ResolvePreferredPath(session, group, item, source, sourcePathChecked: source.Length > 0) is { } indexed)
+                return (indexed, PairAssetResolutionStatus.Resolved);
+            if (allowDerived && !preferDerived && GetDerivedTexturePath(session, group, token) is { } alternate)
+                return (alternate, PairAssetResolutionStatus.Resolved);
         }
 
-        if (state.GetVerifiedCachePath(item, _fileDbManager, group.StorageExtension) is not { } fallback)
-            return null;
-        state.SourcePath = fallback;
+        if (group.State.GetVerifiedCachePath(item, _fileDbManager, group.StorageExtension) is not { } fallback)
+            return default;
         using (LightlessProfiler.Measure(ProfileZone.PairAssetFallbackPath))
         {
-            return ResolvePreferredPath(session, group, item, fallback);
+            return (ResolvePreferredPath(session, group, item, fallback), PairAssetResolutionStatus.Resolved);
         }
     }
 
-    private string GetGroupSourcePath(PairAssetResolutionGroup group)
+    private string GetGroupSource(PairAssetResolutionGroup group)
     {
         if (group.State.SourcePath is { } cached)
             return cached;
 
         using var profile = LightlessProfiler.Measure(ProfileZone.PairAssetSourceLookup);
-        var fileCache = _fileDbManager.ResolveDownloadSource(group.Download.Hash, group.SourceKind, group.StorageExtension);
-        return group.State.SourcePath = fileCache?.ResolvedFilepath ?? (group.CachedSources?.Original is { } source
-            && CachePathUtils.IsCacheManagedPath(source.Path, _fileDbManager.CacheFolder)
-            && source.File.IsCurrent(source.Path) ? source.Path : string.Empty);
+        return group.State.SourcePath = _fileDbManager.ResolveDownloadSourcePath(group.Hash, group.SourceKind, group.StorageExtension)
+            ?? (group.CachedSources?.Original is { } source
+                && CachePathUtils.IsCacheManagedPath(source.Path, _fileDbManager.CacheFolder)
+                && source.File.IsCurrent(source.Path) ? source.Path : string.Empty);
     }
 
     internal string? ResolvePreferredPath(PairAssetResolutionSession session, PairAssetResolutionGroup group,
-        PairAssetResolutionWorkItem item, string originalPath)
+        PairAssetResolutionWorkItem item, string originalPath, bool sourcePathChecked = false)
     {
         var hash = item.Hash;
         if (string.IsNullOrWhiteSpace(hash))
@@ -290,15 +305,21 @@ internal sealed class PairAssetResolver
         if (AssetPathClassifier.IsEffectTexturePath(item.GamePath) && !AssetPathClassifier.IsEffectTexturePath(originalPath)
             && CachePathUtils.IsCacheManagedPath(originalPath, _fileDbManager.CacheFolder))
             return null;
+
         var hashState = group.State;
-        var preferredPathKey = group.Items.Count > 1 ? BuildPreferredResolvedPathKey(item, useOriginalAsset) : null;
-        if (preferredPathKey is not null && hashState.GetPreferredResolvedPath(preferredPathKey) is { } cachedPreferredPath)
+        var shared = group.Items.Count > 1;
+        if (!useOriginalAsset && !item.IsTexturePath && !item.IsModelPath)
+            return SourceOrPathExists(originalPath) ? originalPath : null;
+
+        var preferredPathKey = shared ? GetPreferredPathKey(item, useOriginalAsset) : null;
+        if (preferredPathKey is not null
+            && hashState.GetPreferredResolvedPath(preferredPathKey, originalPath, sourcePathChecked) is { } cachedPreferredPath)
             return cachedPreferredPath;
 
         string preferredPath;
         if (useOriginalAsset)
         {
-            if (FindOriginalPath(group, item, originalPath) is not { } original)
+            if (FindOriginalPath(group, item, originalPath, sourcePathChecked) is not { } original)
                 return null;
             preferredPath = original;
         }
@@ -306,103 +327,89 @@ internal sealed class PairAssetResolver
         {
             if (!_textureDerivedCacheService.IsCompatibleSourcePath(hash, originalPath, hashState.TexturePolicy))
                 return null;
-            preferredPath = _textureDownscaleService.GetPreferredPath(hash, originalPath,
-                group.Download.GamePaths, session.AllowTextureDownscale);
-            if (!File.Exists(preferredPath))
-                return null;
-        }
-        else if (item.IsModelPath)
-        {
-            preferredPath = _modelDecimationService.GetPreferredPath(hash, originalPath, item.GamePath);
-            if (!File.Exists(preferredPath))
-                return null;
+            preferredPath = _textureDownscaleService.GetPreferredPath(hash, originalPath, group.GamePaths, session.AllowTextureDownscale);
         }
         else
         {
-            if (!(preferredPathKey is null ? File.Exists(originalPath) : hashState.PathExists(originalPath)))
-                return null;
-            preferredPath = originalPath;
+            preferredPath = _modelDecimationService.GetPreferredPath(hash, originalPath, item.GamePath);
         }
 
+        if (!useOriginalAsset && !SourceOrPathExists(preferredPath))
+            return null;
         if (preferredPathKey is not null)
             hashState.TrackPreferredResolvedPath(preferredPathKey, preferredPath);
         return preferredPath;
+
+        bool SourceOrPathExists(string path)
+            => (sourcePathChecked && string.Equals(path, originalPath, StringComparison.Ordinal))
+                || (shared ? hashState.PathExists(path) : File.Exists(path));
     }
 
-    private void TrackMaterialIfNeeded(PairAssetResolutionWorkItem item, string resolvedPath)
-    {
-        if (!item.GamePathExtension.Equals(".mtrl", StringComparison.OrdinalIgnoreCase))
-        {
-            return;
-        }
-
-        _textureDownscaleService.TrackStoredMaterial(item.GamePath, resolvedPath);
-    }
-
-    private string? FindOriginalPath(PairAssetResolutionGroup group, PairAssetResolutionWorkItem item, string originalPath)
+    private string? FindOriginalPath(PairAssetResolutionGroup group, PairAssetResolutionWorkItem item, string originalPath, bool sourcePathChecked)
     {
         var extension = item.GamePathExtension;
-        if (IsUsableOriginal(originalPath, extension))
+        if (IsUsableOriginal(originalPath, extension, sourcePathChecked))
             return originalPath;
 
-        if (_fileDbManager.FindOriginalWithExtension(item.Hash, extension) is { } alternative)
-            return alternative.ResolvedFilepath;
+        if (_fileDbManager.FindOriginalDownloadSource(item.Hash, extension).Path is { } alternative)
+            return alternative;
 
-        if (string.Equals(group.StorageExtension, ".bin", StringComparison.Ordinal) && _fileDbManager.FindOriginalWithExtension(item.Hash, ".bin", cacheOnly: true) is { } neutral)
-            return neutral.ResolvedFilepath;
+        if (string.Equals(group.StorageExtension, ".bin", StringComparison.Ordinal)
+            && _fileDbManager.FindOriginalDownloadSource(item.Hash, ".bin", cacheOnly: true).Path is { } neutral)
+            return neutral;
 
-        if (item.IsTexturePath && group.HasEffectTexture && IsUsableOriginal(originalPath, ".atex"))
+        if (item.IsTexturePath && group.HasEffectTexture && IsUsableOriginal(originalPath, ".atex", sourcePathChecked))
             return originalPath;
 
         var verified = group.State.GetVerifiedCachePath(item, _fileDbManager, group.StorageExtension);
         return IsUsableOriginal(verified, extension) ? verified : null;
     }
 
-    private string? GetDerivedTexturePath(PairAssetResolutionGroup group, bool allowDownscale, CancellationToken token)
+    private string? GetDerivedTexturePath(PairAssetResolutionSession session, PairAssetResolutionGroup group, CancellationToken token)
     {
         var state = group.State;
         if (state.DerivedTexturePath is { } previous)
             return state.PathExists(previous) ? previous : null;
 
         state.DerivedTexturePath = string.Empty;
-        var hash = group.Download.Hash;
-        var policy = state.TexturePolicy;
+        var hash = group.Hash;
+        if (state.TexturePolicy is not { } policy)
+            return null;
+
         if (!_textureDerivedCacheService.TryGetExistingXubc7Path(hash, policy, out var path))
         {
-            if (group.CachedSources is not { } sources || sources.Textures == default || GetGroupSourcePath(group).Length != 0
-                || _textureDerivedCacheService.FindReusableTexture(sources.Textures, policy, token) is not { } texture)
+            if (group.CachedSources is not { } sources || sources.Textures == default || GetGroupSource(group).Length != 0
+                || _textureDerivedCacheService.FindReusableTexture(sources.Textures, policy, token, session.PreferXubc7) is not { } texture)
                 return null;
             hash = texture.Hash;
             path = texture.Path;
         }
 
-        if (allowDownscale)
+        if (session.AllowTextureDownscale)
         {
-            path = _textureDownscaleService.GetPreferredPath(hash, path, group.Download.GamePaths, true);
+            path = _textureDownscaleService.GetPreferredPath(hash, path, group.GamePaths, true);
             if (!state.PathExists(path))
                 return null;
         }
         return state.DerivedTexturePath = path;
     }
 
-    private bool IsUsableOriginal(string? candidatePath, string expectedExtension)
+    private bool IsUsableOriginal(string? candidatePath, string expectedExtension, bool sourcePathChecked = false)
         => !string.IsNullOrWhiteSpace(candidatePath)
             && !candidatePath.EndsWith(FileCacheManager.WrappedUploadExtension, StringComparison.OrdinalIgnoreCase)
             && !ManagedAssetPathUtils.IsDerivedCachePath(candidatePath, _configService.Current.CacheFolder)
             && (expectedExtension.Length == 0 || ManagedAssetPathUtils.HasExtension(candidatePath, expectedExtension)
                 || (AssetPathClassifier.IsNeutralOriginal(candidatePath, expectedExtension) && CachePathUtils.IsCacheManagedPath(candidatePath, _fileDbManager.CacheFolder)))
-            && File.Exists(candidatePath);
+            && (sourcePathChecked || File.Exists(candidatePath));
 
-    private string BuildPreferredResolvedPathKey(PairAssetResolutionWorkItem item, bool useOriginalAsset)
+    private string GetPreferredPathKey(PairAssetResolutionWorkItem item, bool useOriginalAsset)
         => useOriginalAsset
-            ? $"original|{item.GamePathExtension}"
+            ? item.GamePathExtension
             : item.IsTexturePath
                 ? "texture"
-                : item.IsModelPath
-                    ? _modelDecimationService.IsDecimationAllowedForPath(item.GamePath)
-                        ? "model|allowed"
-                        : "model|excluded"
-                    : "other";
+                : _modelDecimationService.IsDecimationAllowedForPath(item.GamePath)
+                    ? "model|allowed"
+                    : "model|excluded";
 }
 
 /// <summary> Unresolved files and counts after an asset resolution pass. </summary>

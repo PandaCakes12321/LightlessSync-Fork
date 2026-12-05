@@ -6,6 +6,9 @@ namespace LightlessSync.FileFormats.Ascf;
 
 internal static class ClientAscfCodec
 {
+    private const int SmallDecodedFileLimit = 64 * 1024;
+    private const int SmallOutputBufferSize = 4 * 1024;
+
     private static readonly EncodedFileFormatIdentificationOptions Identification = EncodedFileFormatIdentificationOptions.Default with
     {
         AscfReader = ClientAscfOptions.Reader
@@ -43,10 +46,11 @@ internal static class ClientAscfCodec
         string expectedHash,
         IAscfStreamDecodeScheduler scheduler,
         CancellationToken token,
-        AscfDecodedChunkConsumer? consumer = null)
+        AscfDecodedChunkConsumer? consumer = null,
+        long expectedRawSize = 0)
     {
         return DecodeAscfStreamToNewFileAsync(encodedStream, null, outputPath, expectedHash,
-            null, scheduler, token, consumer);
+            null, scheduler, token, consumer, expectedRawSize);
     }
 
     public static async Task<DecodedFile> DecodeBlockPayloadToFileAsync(
@@ -58,7 +62,8 @@ internal static class ClientAscfCodec
         EncodedFileFormat format,
         IAscfStreamDecodeScheduler scheduler,
         CancellationToken token,
-        AscfDecodedChunkConsumer? consumer = null)
+        AscfDecodedChunkConsumer? consumer = null,
+        long expectedRawSize = 0)
     {
         if (encodedLength < 0)
         {
@@ -68,7 +73,7 @@ internal static class ClientAscfCodec
         if (format == EncodedFileFormat.Ascf)
         {
             return await DecodeAscfStreamToNewFileAsync(encodedStream, encodedLength, outputPath, expectedHash,
-                transform, scheduler, token, consumer).ConfigureAwait(false);
+                transform, scheduler, token, consumer, expectedRawSize).ConfigureAwait(false);
         }
 
         if (format == EncodedFileFormat.WrappedLz4)
@@ -99,16 +104,17 @@ internal static class ClientAscfCodec
         AscfBufferTransform? transform,
         IAscfStreamDecodeScheduler scheduler,
         CancellationToken token,
-        AscfDecodedChunkConsumer? consumer)
+        AscfDecodedChunkConsumer? consumer,
+        long expectedRawSize)
     {
         var output = new FileStream(outputPath, FileMode.CreateNew, FileAccess.Write, FileShare.None,
-            ClientAscfOptions.Reader.BufferSize, FileOptions.Asynchronous | FileOptions.SequentialScan);
+            GetOutputBufferSize(expectedRawSize), FileOptions.Asynchronous | FileOptions.SequentialScan);
         try
         {
             await using (output.ConfigureAwait(false))
             {
                 return await DecodeAscfStreamAsync(encodedStream, encodedLength, output, expectedHash,
-                    transform, scheduler, token, consumer).ConfigureAwait(false);
+                    transform, scheduler, token, consumer, expectedRawSize).ConfigureAwait(false);
             }
         }
         catch
@@ -118,6 +124,11 @@ internal static class ClientAscfCodec
         }
     }
 
+    internal static int GetOutputBufferSize(long expectedRawSize)
+        => expectedRawSize is > 0 and <= SmallDecodedFileLimit
+            ? SmallOutputBufferSize
+            : ClientAscfOptions.Reader.BufferSize;
+
     internal static async Task<DecodedFile> DecodeAscfStreamAsync(
         Stream encodedStream,
         long? encodedLength,
@@ -126,10 +137,12 @@ internal static class ClientAscfCodec
         AscfBufferTransform? transform,
         IAscfStreamDecodeScheduler scheduler,
         CancellationToken token,
-        AscfDecodedChunkConsumer? consumer = null)
+        AscfDecodedChunkConsumer? consumer = null,
+        long expectedRawSize = 0)
     {
+        AscfReaderOptions options = ClientAscfOptions.CreateHashingReader(expectedHash, expectedRawSize);
         var result = await AscfFileReader.DecodeReadyStreamToRawStreamAsync(encodedStream, encodedLength,
-            output, transform, ClientAscfOptions.CreateHashingReader(expectedHash), scheduler, consumer, token).ConfigureAwait(false);
+            output, transform, options, scheduler, consumer, token).ConfigureAwait(false);
         return new DecodedFile(result.RawSize, ValidateExpectedHash(result.Hashes, expectedHash));
     }
 

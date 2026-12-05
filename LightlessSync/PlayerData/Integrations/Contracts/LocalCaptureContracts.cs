@@ -755,8 +755,12 @@ internal sealed class LocalModCaptureSidecar(
 
     public ImmutableArray<NormalizedFileReplacement> BuildCanonicalFileReplacements()
     {
-        return NormalizedFileReplacement.Normalize(PhysicalReplacements.Select(static replacement =>
-            ToFileReplacement(replacement).ToFileReplacementDto()));
+        return NormalizedFileReplacement.Merge(PhysicalReplacements.Select(static replacement =>
+        {
+            var path = FileReplacement.NormalizeResolvedPath(replacement.ResolvedPath);
+            var swap = FileReplacement.IsSwapPath(path, replacement.GamePaths) ? path : string.Empty;
+            return NormalizedFileReplacement.Create(replacement.Hash, swap, replacement.GamePaths);
+        }));
     }
 
     /// <summary> Compares content hashes, exact physical paths and normalized game mappings. </summary>

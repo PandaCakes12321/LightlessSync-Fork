@@ -37,62 +37,78 @@ internal sealed class QueuedBlockStreamReader : Stream
 
     public async ValueTask<QueuedBlockEntryHeader?> ReadNextAsync(CancellationToken token)
     {
-        var first = await ReadHeaderByteAsync(token).ConfigureAwait(false);
-        if (first < 0)
-            return null;
-        if ((first ^ _xorMask) != '#')
-            throw new InvalidDataException("Queued block entry does not start with '#'.");
-
+        token.ThrowIfCancellationRequested();
         var hashLength = 0;
         var length = 0L;
         var lengthDigits = 0;
+        var started = false;
         var readingLength = false;
 
         while (true)
         {
-            var value = await ReadHeaderByteAsync(token).ConfigureAwait(false);
-            if (value < 0)
-                throw new EndOfStreamException();
-
-            var readChar = (char)(value ^ _xorMask);
-            if (readChar == ':')
+            if (_bufferOffset == _bufferLength)
             {
-                if (readingLength || hashLength == 0)
-                    throw new InvalidDataException("Queued block entry header is invalid.");
-
-                readingLength = true;
-                continue;
+                _bufferLength = await _source.ReadAsync(_buffer, token).ConfigureAwait(false);
+                _bufferOffset = 0;
+                if (_bufferLength == 0)
+                {
+                    if (!started)
+                        return null;
+                    throw new EndOfStreamException();
+                }
             }
 
-            if (readChar == '#')
-                break;
-
-            if (!readingLength)
+            if (!started)
             {
-                if (hashLength == _hash.Length)
-                    throw new InvalidDataException("Queued block entry hash is too long.");
-
-                _hash[hashLength++] = readChar;
-                continue;
+                _position++;
+                if ((_buffer[_bufferOffset++] ^ _xorMask) != '#')
+                    throw new InvalidDataException("Queued block entry does not start with '#'.");
+                started = true;
             }
 
-            if (!char.IsAsciiDigit(readChar) || lengthDigits++ == MaxLengthDigits)
-                throw new InvalidDataException("Queued block entry length is invalid.");
+            while (_bufferOffset < _bufferLength)
+            {
+                _position++;
+                char readChar = (char)(_buffer[_bufferOffset++] ^ _xorMask);
+                if (readChar == '#')
+                {
+                    if (lengthDigits == 0)
+                        throw new InvalidDataException("Queued block entry length is invalid.");
 
-            try
-            {
-                length = checked((length * 10) + readChar - '0');
-            }
-            catch (OverflowException)
-            {
-                throw new InvalidDataException("Queued block entry length is invalid.");
+                    return new QueuedBlockEntryHeader(new string(_hash, 0, hashLength), length);
+                }
+
+                if (readChar == ':')
+                {
+                    if (readingLength || hashLength == 0)
+                        throw new InvalidDataException("Queued block entry header is invalid.");
+
+                    readingLength = true;
+                }
+                else if (!readingLength)
+                {
+                    if (hashLength == _hash.Length)
+                        throw new InvalidDataException("Queued block entry hash is too long.");
+
+                    _hash[hashLength++] = readChar;
+                }
+                else
+                {
+                    int digit = readChar - '0';
+                    if ((uint)digit > 9 || lengthDigits++ == MaxLengthDigits)
+                        throw new InvalidDataException("Queued block entry length is invalid.");
+
+                    try
+                    {
+                        length = checked(length * 10 + digit);
+                    }
+                    catch (OverflowException ex)
+                    {
+                        throw new InvalidDataException("Queued block entry length is invalid.", ex);
+                    }
+                }
             }
         }
-
-        if (!readingLength || lengthDigits == 0)
-            throw new InvalidDataException("Queued block entry length is invalid.");
-
-        return new QueuedBlockEntryHeader(new string(_hash, 0, hashLength), length);
     }
 
     public async Task DrainEntryAsync(long payloadStart, long payloadLength, CancellationToken token)
@@ -127,11 +143,7 @@ internal sealed class QueuedBlockStreamReader : Stream
 
     public override int Read(byte[] buffer, int offset, int count)
     {
-        ArgumentNullException.ThrowIfNull(buffer);
-        ArgumentOutOfRangeException.ThrowIfNegative(offset);
-        ArgumentOutOfRangeException.ThrowIfNegative(count);
-        if (buffer.Length - offset < count)
-            throw new ArgumentException("The buffer range is invalid.", nameof(buffer));
+        ValidateBufferArguments(buffer, offset, count);
 
         var buffered = ReadBuffered(buffer.AsSpan(offset, count));
         if (buffered > 0)
@@ -146,6 +158,7 @@ internal sealed class QueuedBlockStreamReader : Stream
         Memory<byte> buffer,
         CancellationToken cancellationToken = default)
     {
+        cancellationToken.ThrowIfCancellationRequested();
         var buffered = ReadBuffered(buffer.Span);
         if (buffered > 0)
             return buffered;
@@ -161,27 +174,8 @@ internal sealed class QueuedBlockStreamReader : Stream
         int count,
         CancellationToken cancellationToken)
     {
-        ArgumentNullException.ThrowIfNull(buffer);
-        ArgumentOutOfRangeException.ThrowIfNegative(offset);
-        ArgumentOutOfRangeException.ThrowIfNegative(count);
-        if (buffer.Length - offset < count)
-            throw new ArgumentException("The buffer range is invalid.", nameof(buffer));
-
+        ValidateBufferArguments(buffer, offset, count);
         return ReadAsync(buffer.AsMemory(offset, count), cancellationToken).AsTask();
-    }
-
-    private async ValueTask<int> ReadHeaderByteAsync(CancellationToken token)
-    {
-        if (_bufferOffset == _bufferLength)
-        {
-            _bufferLength = await _source.ReadAsync(_buffer, token).ConfigureAwait(false);
-            _bufferOffset = 0;
-            if (_bufferLength == 0)
-                return -1;
-        }
-
-        _position++;
-        return _buffer[_bufferOffset++];
     }
 
     private int ReadBuffered(Span<byte> destination)

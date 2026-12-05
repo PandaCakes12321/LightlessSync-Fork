@@ -24,6 +24,12 @@ internal sealed class GlobalModFilterUi
         + "This does not change pair permissions or affect what other users receive. Existing cached files are not deleted.\n"
         + "Changing a filter redraws and reapplies currently visible pairs.";
 
+    private const string VanillaModeStatusLabel = "VANILLA MODE ON";
+
+    private const string VanillaModeExplanation = "Vanilla Mode\n\n" +
+                                                  "Makes everyone else appear vanilla (unmodded) to you. You stay connected and your own mods are still sent to others.\n" +
+                                                  "Pulsar still works, unless SFX is filtered above or sound sync is paused for that pair.";
+
     private static readonly Option[] Options =
     [
         new(GlobalModFilter.Sound, FontAwesomeIcon.VolumeUp, "SFX"),
@@ -49,9 +55,21 @@ internal sealed class GlobalModFilterUi
         _mediator        = mediator;
     }
 
+    /// <summary> sets vanilla mode and reapplies every active pair through the filter-changed path </summary>
+    internal static void SetVanillaMode(LightlessConfigService configService, LightlessMediator mediator, bool enabled)
+    {
+        if (configService.Current.GlobalVanillaMode == enabled)
+            return;
+
+        configService.Current.GlobalVanillaMode = enabled;
+        configService.Save();
+        mediator.Publish(new GlobalModFilterChangedMessage());
+    }
+
     public void DrawStatusRow(float width)
     {
-        var filters = _configService.Current.GlobalModFilter;
+        var vanillaMode = _configService.Current.GlobalVanillaMode;
+        var filters = vanillaMode ? GlobalModFilter.None : _configService.Current.GlobalModFilter;
         var activeCount = 0;
         foreach (var option in Options)
         {
@@ -65,7 +83,7 @@ internal sealed class GlobalModFilterUi
         var iconSize = _uiSharedService.GetIconSize(FontAwesomeIcon.Filter);
         var chevronSize = _uiSharedService.GetIconSize(FontAwesomeIcon.ChevronDown);
         var slotWidth = ImGui.GetTextLineHeight() + inset;
-        const string label = "Global mod filter";
+        var label = vanillaMode ? VanillaModeStatusLabel : "Global mod filter";
         var labelWidth = ImGui.CalcTextSize(label).X;
         var textOffset = iconSize.X + inset * 2f;
         var iconsRight = width - chevronSize.X - inset * 2f;
@@ -79,11 +97,16 @@ internal sealed class GlobalModFilterUi
         var max = ImGui.GetItemRectMax();
         var hovered = ImGui.IsItemHovered();
         var draw = ImGui.GetWindowDrawList();
-        var accent = activeCount > 0 ? PopupSurfaceStyle.Accent : PopupSurfaceStyle.Muted;
+        var vanillaColor = UIColors.Get("LightlessYellow");
+        var accent = vanillaMode
+            ? vanillaColor
+            : activeCount > 0 ? PopupSurfaceStyle.Accent : PopupSurfaceStyle.Muted;
+        if (vanillaMode)
+            draw.AddRectFilled(min, max, ImGui.GetColorU32(vanillaColor.WithAlpha(hovered ? 0.22f : 0.14f)));
         draw.AddLine(new Vector2(min.X, max.Y), max, ImGui.GetColorU32(PopupSurfaceStyle.Rule), scale);
         if (showLabel)
             draw.AddText(min + new Vector2(textOffset, (height - ImGui.GetTextLineHeight()) * 0.5f),
-                ImGui.GetColorU32(PopupSurfaceStyle.Muted), label);
+                ImGui.GetColorU32(vanillaMode ? vanillaColor : PopupSurfaceStyle.Muted), label);
 
         string? hoveredType = null;
         using (_uiSharedService.IconFont.Push())
@@ -111,7 +134,10 @@ internal sealed class GlobalModFilterUi
         if (_uiSharedService.LightlessTooltipReady("global_mod_filter_status", hovered))
         {
             TooltipContent tooltip = new("Global mod filter", FontAwesomeIcon.Filter);
-            if (hoveredType is not null)
+            if (vanillaMode)
+                tooltip.Text("Vanilla mode is on.")
+                    .Text("Your own mods are still sent to others.");
+            else if (hoveredType is not null)
                 tooltip.Text(hoveredType + " excluded from all pairs.");
             else if (activeCount == 0)
                 tooltip.Text("No mod types excluded.");
@@ -168,12 +194,59 @@ internal sealed class GlobalModFilterUi
         ImGui.SameLine();
         changed |= DrawOption(ref filters, Options[6]);
 
+        ImGui.Spacing();
+        UiSharedService.ColoredSeparator(UIColors.Get("LightlessPurple").WithAlpha(0.55f));
+        ImGui.Spacing();
+        DrawVanillaModeToggle();
+
         if (!changed)
             return;
 
         _configService.Current.GlobalModFilter = filters;
         _configService.Save();
         _mediator.Publish(new GlobalModFilterChangedMessage());
+    }
+
+    private void DrawVanillaModeToggle()
+    {
+        var isActive = _configService.Current.GlobalVanillaMode;
+        var scale = ImGuiHelpers.GlobalScale;
+        var size = new Vector2(MathF.Max(1f, ImGui.GetContentRegionAvail().X), ButtonSize * scale * 0.8f);
+        var rounding = ButtonRounding * scale;
+        const FontAwesomeIcon icon = FontAwesomeIcon.EyeSlash;
+        var iconSize = _uiSharedService.GetIconSize(icon);
+        var label = isActive ? "Vanilla: ON" : "Vanilla mode";
+        var labelSize = ImGui.CalcTextSize(label);
+        var gap = 6f * scale;
+
+        bool clicked = ImGui.InvisibleButton("##global_vanilla_mode", size);
+        var rectMin = ImGui.GetItemRectMin();
+        var rectMax = ImGui.GetItemRectMax();
+        bool hovered = ImGui.IsItemHovered(ImGuiHoveredFlags.AllowWhenBlockedByActiveItem) || ImGui.IsItemActive();
+        var drawList = ImGui.GetWindowDrawList();
+        var vanillaColor = UIColors.Get("LightlessYellow");
+
+        var fillColor = isActive
+            ? vanillaColor.WithAlpha(hovered ? 1f : 0.88f)
+            : UIColors.Get("ButtonDefault").WithAlpha(hovered ? 0.42f : 0.22f);
+        drawList.AddRectFilled(rectMin, rectMax, ImGui.GetColorU32(fillColor), rounding);
+        if (!isActive)
+        {
+            drawList.AddRect(rectMin, rectMax, ImGui.GetColorU32(vanillaColor.WithAlpha(hovered ? 0.9f : 0.55f)),
+                rounding, ImDrawFlags.None, MathF.Max(1f, scale));
+        }
+
+        var contentColor = ImGui.GetColorU32(isActive ? new Vector4(0f, 0f, 0f, 0.92f) : vanillaColor);
+        var contentX = rectMin.X + MathF.Max(0f, (size.X - iconSize.X - gap - labelSize.X) * 0.5f);
+        using (_uiSharedService.IconFont.Push())
+            drawList.AddText(new Vector2(contentX, rectMin.Y + (size.Y - iconSize.Y) * 0.5f), contentColor,
+                _uiSharedService.GetIconText(icon));
+        drawList.AddText(new Vector2(contentX + iconSize.X + gap, rectMin.Y + (size.Y - labelSize.Y) * 0.5f),
+            contentColor, label);
+
+        _uiSharedService.AttachLightlessToolTip(VanillaModeExplanation, "global_vanilla_mode_tooltip");
+        if (clicked)
+            SetVanillaMode(_configService, _mediator, !isActive);
     }
 
     private bool DrawRow(ref GlobalModFilter filters, int startIndex)

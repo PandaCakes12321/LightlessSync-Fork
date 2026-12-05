@@ -1,4 +1,5 @@
 using LightlessSync.API.Data.Enum;
+using LightlessSync.API.Dto.User;
 
 namespace LightlessSync.Services.TemporarySync;
 
@@ -28,7 +29,8 @@ public enum TemporarySyncObservationStatus : byte
 /// </summary>
 public readonly record struct TemporarySyncObservation(
     TemporarySyncObservationStatus Status,
-    IReadOnlyList<string> ObservedHashedCids)
+    IReadOnlyList<string> ObservedHashedCids,
+    NearbySyncLocation? Location = null)
 {
     public static TemporarySyncObservation Disabled { get; } =
         new(TemporarySyncObservationStatus.Disabled, []);
@@ -36,6 +38,9 @@ public readonly record struct TemporarySyncObservation(
     public static TemporarySyncObservation Unavailable { get; } =
         new(TemporarySyncObservationStatus.Unavailable, []);
 
-    public static TemporarySyncObservation Ready(IReadOnlyList<string> observedHashedCids)
-        => new(TemporarySyncObservationStatus.Ready, observedHashedCids);
+    public static TemporarySyncObservation Ready(IReadOnlyList<string> observedHashedCids, NearbySyncLocation? location = null)
+        => new(TemporarySyncObservationStatus.Ready, observedHashedCids, location);
+
+    internal static bool HaveSamePeers(IReadOnlyList<string> left, IReadOnlyList<string> right)
+        => ReferenceEquals(left, right) || left.SequenceEqual(right, StringComparer.Ordinal);
 }

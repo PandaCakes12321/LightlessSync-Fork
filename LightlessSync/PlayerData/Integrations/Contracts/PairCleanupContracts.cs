@@ -1,5 +1,6 @@
 using LightlessSync.API.Data.Enum;
 using LightlessSync.Interop.Ipc.Framework;
+using LightlessSync.Services.ActorTracking;
 
 namespace LightlessSync.PlayerData.Integrations;
 
@@ -105,6 +106,8 @@ internal sealed class PairCleanupContext(
     public PairIntegrationEffectReceipts EffectReceipts { get; } = effectReceipts;
     public PairPenumbraSession? PenumbraSession { get; } = penumbraSession;
     public PairTarget? Target { get; } = target;
+    internal PairCleanupRedrawWork? RedrawWork { get; init; }
+    internal bool HasPendingOwnedRedraws => RedrawWork is { PendingOwned.Count: > 0 };
 
     public bool ReleasesStructuralSources =>
         Mode == PairCleanupMode.RevertAndReleaseStructuralSources;
@@ -278,7 +281,8 @@ internal sealed class PairCleanupContext(
 
     internal async ValueTask<PairCleanupStepResult> RunRedrawBarrierAsync(CancellationToken cancellationToken)
     {
-        if (!await RevalidateTargetAsync(cancellationToken).ConfigureAwait(false))
+        if (!HasPendingOwnedRedraws
+            && !await RevalidateTargetAsync(cancellationToken).ConfigureAwait(false))
         {
             // If this object has been replaced, there is nothing left to redraw.
             // Keeping its disabled Penumbra source would only leak it.
@@ -286,6 +290,21 @@ internal sealed class PairCleanupContext(
         }
 
         return await effectAdmission.RunCleanupRedrawBarrierAsync(this, cancellationToken).ConfigureAwait(false);
+    }
+}
+
+internal sealed class PairCleanupRedrawWork(Func<PairTarget, IEnumerable<ActorObjectService.ActorDescriptor>> capture)
+{
+    internal List<ActorObjectService.ActorDescriptor> PendingOwned { get; } = [];
+    internal bool PlayerSettled { get; set; }
+
+    internal void CaptureOwned(PairTarget target)
+    {
+        foreach (var actor in capture(target))
+        {
+            if (actor.Lifetime is { } lifetime && !PendingOwned.Exists(candidate => ReferenceEquals(candidate.Lifetime, lifetime)))
+                PendingOwned.Add(actor);
+        }
     }
 }
 

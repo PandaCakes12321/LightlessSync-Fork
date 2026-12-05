@@ -4,23 +4,7 @@ namespace LightlessSync.Services.TextureCompression;
 
 public sealed partial class TextureCompressionService
 {
-    private sealed class CompressionInputLease : IDisposable
-    {
-        private readonly ScratchImage? _ownedInput;
-
-        public CompressionInputLease(ScratchImage input, ScratchImage? ownedInput)
-        {
-            Input = input;
-            _ownedInput = ownedInput;
-        }
-
-        public ScratchImage Input { get; }
-
-        public void Dispose()
-            => _ownedInput?.Dispose();
-    }
-
-    private CompressionInputLease PrepareCompressionInput(
+    private ScratchImage? ConvertCompressionInput(
         ScratchImage source,
         ref TextureTelemetryData telemetry,
         int? restoredMipLevels,
@@ -28,7 +12,7 @@ public sealed partial class TextureCompressionService
     {
         if (TextureDirectColorHelper.IsDirect32BitFormat(source.Meta.Format))
         {
-            return new CompressionInputLease(source, null);
+            return null;
         }
 
         ScratchImage? restoredChain = null;
@@ -45,10 +29,10 @@ public sealed partial class TextureCompressionService
 
             token.ThrowIfCancellationRequested();
             var convertStart = TextureProcessingTelemetry.BeginStage();
-            (restoredChain ?? source).GetRGBA(out converted).ThrowIfError();
+            converted = TextureDirectColorHelper.ConvertToRgba(restoredChain ?? source, token);
             TextureProcessingTelemetry.EndStage(ref telemetry, TextureTelemetryStage.Convert, convertStart);
             token.ThrowIfCancellationRequested();
-            return new CompressionInputLease(converted, converted);
+            return converted;
         }
         catch
         {

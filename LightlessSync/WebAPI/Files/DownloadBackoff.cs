@@ -28,27 +28,27 @@ public static class DownloadBackoff
     }
 
     internal static TimeSpan ForRetry(
-        RetryConditionHeaderValue? retryAfter,
+        TimeSpan? retryAfter,
         int attempt,
         TimeSpan baseDelay,
-        TimeSpan cap)
+        TimeSpan cap,
+        TimeSpan minimumDelay = default)
     {
-        var floor = RetryAfter(retryAfter, cap);
-        return floor is { } value
-            ? JitteredFloor(value, cap)
-            : FullJitter(attempt, baseDelay, cap);
+        if (retryAfter is { } floor)
+            return JitteredFloor(floor < minimumDelay ? minimumDelay : floor, cap);
+
+        var wait = FullJitter(attempt, baseDelay, cap);
+        return wait < minimumDelay ? JitteredFloor(minimumDelay, cap) : wait;
     }
 
-    internal static TimeSpan? OriginRetryAfter(HttpResponseMessage response, TimeSpan fallback, TimeSpan cap)
+    internal static bool IsOriginRateLimit(HttpResponseMessage response)
     {
         if (response.StatusCode != HttpStatusCode.TooManyRequests
             || !response.Headers.TryGetValues(LightlessFiles.RetryScopeResponseHeader, out var scopes))
-            return null;
+            return false;
         using var values = scopes.GetEnumerator();
-        if (!values.MoveNext() || !string.Equals(values.Current, LightlessFiles.RetryScopeOrigin, StringComparison.Ordinal)
-            || values.MoveNext())
-            return null;
-        return RetryAfter(response.Headers.RetryAfter, cap) ?? fallback;
+        return values.MoveNext() && string.Equals(values.Current, LightlessFiles.RetryScopeOrigin, StringComparison.Ordinal)
+            && !values.MoveNext();
     }
 
     /// <summary>

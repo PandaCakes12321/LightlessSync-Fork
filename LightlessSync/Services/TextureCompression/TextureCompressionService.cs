@@ -25,6 +25,7 @@ public sealed partial class TextureCompressionService : IDisposable
 
     public IReadOnlyList<TextureCompressionTarget> SelectableTargets => TextureCompressionCapabilities.SelectableTargets;
     public TextureCompressionTarget DefaultTarget => TextureCompressionCapabilities.DefaultTarget;
+    internal Bc7FEncodeScheduler Bc7fScheduler { get; }
 
     public TextureCompressionService(
         ILogger<TextureCompressionService> logger,
@@ -36,10 +37,11 @@ public sealed partial class TextureCompressionService : IDisposable
         _logger = logger;
         _ipcManager = ipcManager;
         _fileCacheManager = fileCacheManager;
-        _bc7fEncoder = new Bc7FEncoder(_logger);
         _isWine = platformPaths.IsWine;
         _thresholds = thresholds;
         _compressionLimiter = new AdjustableConcurrencyLimiter(_logger, "TextureCompression", thresholds.Current.TextureCompressionConcurrency);
+        Bc7fScheduler = new Bc7FEncodeScheduler(_compressionLimiter);
+        _bc7fEncoder = new Bc7FEncoder(_logger, Bc7fScheduler);
         _thresholds.ThresholdsChanged += HandleThresholdsChanged;
     }
 

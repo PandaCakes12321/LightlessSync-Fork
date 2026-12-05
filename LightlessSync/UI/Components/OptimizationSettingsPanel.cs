@@ -261,12 +261,20 @@ namespace LightlessSync.UI.Components
             Vector2 start = ImGui.GetCursorScreenPos();
             if (section == OptimizationPanelSection.Texture)
             {
-                if (!totals.HasVramData) Help("VRAM usage will appear once character data is available.");
+                PairVramTotals vram = totals.Vram;
+                if (!vram.DisplayBytes.HasValue) Help("VRAM usage will appear once character data is available.");
+                else if (vram.SavedBytes is { } saved && vram.OriginalBytes is { } original && vram.EffectiveBytes is { } effective)
+                {
+                    UiSharedService.TextWrapped($"VRAM  {UiSharedService.ByteToString(original, true)} → {UiSharedService.ByteToString(effective, true)}");
+                    if (saved > 0)
+                        UiSharedService.ColorText($"Saved {UiSharedService.ByteToString(saved, true)}", UIColors.Get("LightlessGreen"));
+                }
                 else
                 {
-                    long saved = Math.Max(0, totals.OriginalVramBytes - totals.EffectiveVramBytes);
-                    UiSharedService.TextWrapped($"VRAM  {UiSharedService.ByteToString(totals.OriginalVramBytes, true)} → {UiSharedService.ByteToString(totals.EffectiveVramBytes, true)}");
-                    UiSharedService.ColorText($"Saved {UiSharedService.ByteToString(saved, true)}", UIColors.Get("LightlessGreen"));
+                    if (vram.OriginalBytes is { } knownOriginal)
+                        UiSharedService.TextWrapped($"Original VRAM  {UiPerformanceText.FormatVramBytes(knownOriginal, vram.IsOriginalPartial)}");
+                    if (vram.EffectiveBytes is { } knownEffective)
+                        UiSharedService.TextWrapped($"Effective VRAM  {UiPerformanceText.FormatVramBytes(knownEffective, vram.IsEffectivePartial)}");
                 }
             }
             else if (totals.Triangles.Metrics is { } triangles)

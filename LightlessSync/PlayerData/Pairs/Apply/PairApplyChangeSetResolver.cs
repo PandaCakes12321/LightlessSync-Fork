@@ -9,31 +9,24 @@ internal sealed class PairApplyChangeSetResolver(CharacterSyncAlgebra characterS
     public PairApplyChangeSet Resolve(CharacterSyncPatch acknowledged, CharacterSyncSnapshot desired,
         PairChangeType selectedTypes, bool forceReplay)
     {
-        Dictionary<ObjectKind, PairChangeType> changes = [];
-        foreach (var field in characterSyncAlgebra.EnumerateBindings(selectedTypes))
+        PairApplyChangeSet changes = default;
+        foreach (var field in characterSyncAlgebra.Bindings)
         {
-            foreach (var objectKind in field.ObjectKinds)
-            {
-                if (!field.IsFile && objectKind != ObjectKind.Player)
-                {
-                    continue;
-                }
+            if (!selectedTypes.Has(field.Type))
+                continue;
 
+            foreach (var objectKind in field.PlayerRealizationKinds)
+            {
                 var key = new CharacterFieldKey(field.Type, objectKind);
                 if (forceReplay || !acknowledged.TryGetValue(key, out var acknowledgedValue) ||
                     !acknowledgedValue.SemanticallyEquals(field.GetValue(desired, objectKind)))
                 {
-                    changes[objectKind] = changes.GetValueOrDefault(objectKind) | field.Type;
+                    changes = changes.Add(objectKind, field.Type);
                 }
             }
         }
 
         // Penumbra realizes every object kind through one player-owned collection.
-        if (changes.Values.Any(static types => types.Has(PairChangeType.ModdedPaths)))
-        {
-            changes[ObjectKind.Player] = changes.GetValueOrDefault(ObjectKind.Player) | PairChangeType.ModdedPaths;
-        }
-
-        return new PairApplyChangeSet(changes);
+        return changes.RequiresModdedPathUpdate ? changes.Add(ObjectKind.Player, PairChangeType.ModdedPaths) : changes;
     }
 }

@@ -17,8 +17,17 @@ public sealed partial class FileCacheManager
         public FileGenerationSnapshot? Verified;
     }
 
+    internal bool HasDownloadAliasCandidate(string candidateHash, string? requiredExtension)
+    {
+        if (_fileCacheIndex.TryGetByHash(FileCacheKey.NormalizeHash(candidateHash), out var entries))
+            foreach (var entry in entries)
+                if (IsDownloadAliasCandidate(entry, requiredExtension))
+                    return true;
+        return false;
+    }
+
     internal async ValueTask<(string Path, FileGenerationSnapshot File)?> FindVerifiedDownloadSourceAsync(
-        string requestedHash, string candidateHash, string? requiredExtension, CancellationToken token)
+        string requestedHash, string candidateHash, string? requiredExtension, CancellationToken token, bool batch = false)
     {
         if (!_fileCacheIndex.TryGetByHash(FileCacheKey.NormalizeHash(candidateHash), out var entries))
             return null;
@@ -26,10 +35,7 @@ public sealed partial class FileCacheManager
         foreach (var entry in entries)
         {
             token.ThrowIfCancellationRequested();
-            if (!IsEligiblePreferredEntry(entry, cacheOnly: true) || entry.HasSeparateTransferSize
-                || (requiredExtension is not null && !ManagedAssetPathUtils.HasExtension(entry.PrefixedFilePath, requiredExtension)
-                    && !AssetPathClassifier.IsNeutralOriginal(entry.PrefixedFilePath, requiredExtension))
-                || IsDerivedCachePath(entry.PrefixedFilePath))
+            if (!IsDownloadAliasCandidate(entry, requiredExtension))
                 continue;
 
             var path = ReplacePathPrefixes(entry).ResolvedFilepath;
@@ -37,8 +43,9 @@ public sealed partial class FileCacheManager
                 continue;
             try
             {
-                var snapshot = await FileCacheHashService.ReadRecoveryHashAsync(path, requestedHash, batch: false, token).ConfigureAwait(false);
-                if (snapshot is { } verified && string.Equals(verified.Hash, requestedHash, StringComparison.OrdinalIgnoreCase))
+                // In-place writes can retain all Windows generation fields. Verify the current bytes.
+                if (await FileCacheHashService.ReadRecoveryHashAsync(path, requestedHash, batch, token).ConfigureAwait(false) is { } verified
+                    && string.Equals(verified.Hash, requestedHash, StringComparison.OrdinalIgnoreCase))
                     return (path, verified.File);
             }
             catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
@@ -48,6 +55,12 @@ public sealed partial class FileCacheManager
         }
         return null;
     }
+
+    private static bool IsDownloadAliasCandidate(FileCacheEntity entry, string? requiredExtension)
+        => IsEligiblePreferredEntry(entry, cacheOnly: true) && !entry.HasSeparateTransferSize
+            && (requiredExtension is null || ManagedAssetPathUtils.HasExtension(entry.PrefixedFilePath, requiredExtension)
+                || AssetPathClassifier.IsNeutralOriginal(entry.PrefixedFilePath, requiredExtension))
+            && !IsDerivedCachePath(entry.PrefixedFilePath);
 
     /// <summary> Verifies unindexed files and returns the file generations that were indexed, in candidate order. </summary>
     internal Task<FileGenerationSnapshot?[]> RecoverCacheEntriesAsync((string Path, string Hash)[] candidates, CancellationToken token)

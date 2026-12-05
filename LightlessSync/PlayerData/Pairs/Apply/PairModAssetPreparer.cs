@@ -16,6 +16,26 @@ using System.Collections.Immutable;
 
 namespace LightlessSync.PlayerData.Pairs
 {
+    /// <summary>Creates asset preparation bound to one pair's runtime lifetime.</summary>
+    internal sealed class PairModAssetPreparerFactory(
+        LightlessMediator mediator,
+        FileDownloadManager downloads,
+        FileCacheManager cache,
+        PairAssetResolver resolver,
+        PlayerPerformanceService performance,
+        PairAssetOptimizationScheduler optimization,
+        PlayerPerformanceConfigService performanceConfig,
+        LightlessConfigService config,
+        TextureDownscaleService textures,
+        PairProcessingLimiter processing)
+    {
+        public PairModAssetPreparer Create(ILogger logger, IPairPerformanceSubject subject, CancellationToken lifetime)
+        {
+            return new PairModAssetPreparer(logger, mediator, downloads, cache, resolver, performance, optimization,
+                performanceConfig, config, textures, processing, subject, lifetime);
+        }
+    }
+
     /// <summary>Resolves, downloads, and optimizes one pair's mod assets before apply.</summary>
     internal sealed class PairModAssetPreparer(
         ILogger logger,
@@ -40,7 +60,19 @@ namespace LightlessSync.PlayerData.Pairs
 
             PairAssetsBlocked Block(PairAssetPreparationFailureKind kind, string reason)
             {
+                LogResolution(null, kind);
                 return new PairAssetsBlocked(new PairAssetPreparationFailure(kind, reason), latestResolution);
+            }
+
+            void LogResolution(int? resolvedPaths, PairAssetPreparationFailureKind? failure)
+            {
+                if (latestResolution is not { } resolution || !logger.IsEnabled(LogLevel.Debug))
+                    return;
+
+                logger.LogDebug(
+                    "[{applicationId}] Asset resolution for {handler} (paths={paths}, missing={missing}, forbidden={forbidden}, invalid={invalid}, failure={failure})",
+                    applicationBase, performanceSubject.GetPairLogIdentifier(), resolvedPaths, resolution.MissingFiles.Count,
+                    resolution.MissingForbiddenMods, resolution.MissingInvalidMods, failure);
             }
 
             if (!plan.ChangeSet.RequiresModdedPathUpdate)
@@ -48,15 +80,14 @@ namespace LightlessSync.PlayerData.Pairs
                 return new PairAssetsReady(plan.DesiredSnapshot, [], PairPostApplyOptimization.Empty);
             }
 
-            var ownerKey = GetOwnerKey(performanceSubject);
-            var priority = GetDownloadPriority(performanceSubject);
-            var optimizationPolicy = CaptureOptimizationPolicy(performanceSubject);
-            var (originalTextureHashes, originalModelHashes) = CaptureOriginalAssetHashes(plan.DesiredSnapshot, performanceSubject);
+            var ownerKey = performanceSubject.GetRuntimeOwnerKey();
+            var priority = performanceSubject.GetDownloadPriority(lightlessConfigService.Current.PrioritizeDirectAndPreferredPairDownloads);
+            var optimizationPolicy = CaptureOptimizationPolicy();
+            var originalAssets = plan.OriginalAssets;
 
             var resolutionSession = assetResolver.CreateResolutionSession(applicationBase, plan.DesiredSnapshot,
-                originalTextureHashes, originalModelHashes, optimizationPolicy.OptimizeTextures);
-            var cachedTransfers = new Dictionary<string, DownloadFileTransfer>(StringComparer.OrdinalIgnoreCase);
-            List<FileReplacementData> pendingReplacements = [];
+                originalAssets, optimizationPolicy.OptimizeTextures, performanceSubject.PreferXubc7Downloads);
+            List<FileReplacementData> pendingReplacements;
             var resolveAttempts = 0;
             var noProgressAttempts = 0;
             IAsyncDisposable? preparationLease = null;
@@ -75,6 +106,8 @@ namespace LightlessSync.PlayerData.Pairs
                 while (true)
                 {
                     cancellationToken.ThrowIfCancellationRequested();
+                    DownloadStateSignal.Observation? downloadState = preparationLease is null
+                        ? null : downloadManager.ObserveDownloadState(ownerKey);
                     using (OperationTimingProfile.MeasureCurrent("download.resolve"))
                     {
                         latestResolution = await assetResolver.RealizePendingAsync(resolutionSession, cancellationToken)
@@ -93,7 +126,7 @@ namespace LightlessSync.PlayerData.Pairs
                             "File transfer not initialized");
                     }
 
-                    if (handler is not { Address: not 0 })
+                    if (handler is not { Address: not 0 } downloadHandler)
                     {
                         return Block(PairAssetPreparationFailureKind.HandlerUnavailable, "Handler not available for download");
                     }
@@ -102,7 +135,8 @@ namespace LightlessSync.PlayerData.Pairs
                     {
                         using (OperationTimingProfile.MeasureCurrent("download.wait_pair_slot"))
                         {
-                            preparationLease = await pairProcessingLimiter.AcquirePreparationAsync(cancellationToken)
+                            preparationLease = await pairProcessingLimiter
+                                .AcquirePreparationAsync(pendingReplacements.Count, cancellationToken)
                                 .ConfigureAwait(false);
                         }
 
@@ -113,43 +147,46 @@ namespace LightlessSync.PlayerData.Pairs
                     using (OperationTimingProfile.MeasureCurrent("download.prepare"))
                     {
                         preparation = await downloadManager
-                            .PrepareDownloadsAsync(handler, pendingReplacements, cachedTransfers, cancellationToken, ownerKey,
-                                optimizationPolicy.OptimizeTextures, hash => resolutionSession.Groups[hash].RequiresOriginal)
+                            .PreparePairDownloadsAsync(downloadHandler, resolutionSession, pendingReplacements,
+                                cancellationToken, ownerKey, downloadState)
                             .ConfigureAwait(false);
                     }
 
                     foreach (var transfer in preparation.DiscoveredTransfers)
                     {
-                        if (!string.IsNullOrWhiteSpace(transfer.Hash))
-                        {
-                            cachedTransfers[transfer.Hash] = transfer;
-                        }
+                        if (transfer.CanBeTransferred && transfer.TotalRaw > 0)
+                            fileCacheManager.UpdateSizeInfo(transfer.Hash, original: transfer.TotalRaw);
                     }
 
                     if (preparation.Disposition == DownloadPreparationDisposition.ExecuteTransfers
                         && await assetResolver.TryFindCachedSourcesAsync(resolutionSession, preparation, cancellationToken).ConfigureAwait(false))
                         continue;
 
-                    resolveAttempts++;
-                    if (preparation.Disposition == DownloadPreparationDisposition.ResolvePending)
-                    {
-                        noProgressAttempts = 0;
-                        continue;
-                    }
-
                     if (preparation.Disposition == DownloadPreparationDisposition.WaitForStateChange)
                     {
                         await ReleasePreparationAsync().ConfigureAwait(false);
-                        var timeout = ResolveWaitTimeout(preparation.WaitReason, ++noProgressAttempts);
+                        var timeout = ResolveWaitTimeout(preparation.WaitReason, noProgressAttempts + 1);
+                        bool changed;
                         using (OperationTimingProfile.MeasureCurrent("download.wait_state"))
                         {
-                            await downloadManager
-                                .WaitForDownloadStateChangeAsync(preparation.ObservedStateVersion, timeout, cancellationToken)
-                                .ConfigureAwait(false);
+                            changed = await preparation.ObservedState.WaitAsync(timeout, cancellationToken).ConfigureAwait(false);
+                        }
+
+                        if (changed && preparation.WaitReason == DownloadPreparationWaitReason.DownloadInProgress)
+                            noProgressAttempts = 0;
+                        else
+                        {
+                            resolveAttempts++;
+                            noProgressAttempts++;
                         }
 
                         continue;
                     }
+
+                    resolveAttempts++;
+                    noProgressAttempts = 0;
+                    if (preparation.Disposition == DownloadPreparationDisposition.ResolvePending)
+                        continue;
 
                     if (preparation.Disposition != DownloadPreparationDisposition.ExecuteTransfers)
                     {
@@ -157,18 +194,9 @@ namespace LightlessSync.PlayerData.Pairs
                             $"Unsupported download preparation disposition: {preparation.Disposition}");
                     }
 
-                    noProgressAttempts = 0;
-                    var transfers = preparation.Transfers.ToList();
+                    var transfers = preparation.Transfers;
                     mediator.Publish(new EventMessage(new Event(performanceSubject.PlayerName, performanceSubject.UserData,
                         nameof(PairHandler), EventSeverity.Informational, $"Starting download for {transfers.Count} files")));
-                    foreach (var transfer in transfers)
-                    {
-                        if (!string.IsNullOrWhiteSpace(transfer.Hash) && transfer.TotalRaw > 0)
-                        {
-                            fileCacheManager.UpdateSizeInfo(transfer.Hash, transfer.TotalRaw);
-                        }
-                    }
-
                     if (!playerPerformanceService.ComputeAndAutoPauseOnVRAMUsageThresholds(performanceSubject, plan.DesiredSnapshot,
                             transfers, false))
                     {
@@ -177,24 +205,18 @@ namespace LightlessSync.PlayerData.Pairs
                             "Auto pause triggered by VRAM usage thresholds");
                     }
 
-                    if (handler is not { Address: not 0 } downloadHandler)
+                    if (downloadHandler.Address == 0)
                     {
                         return Block(PairAssetPreparationFailureKind.HandlerUnavailable, "Handler not available for download");
                     }
 
                     using (OperationTimingProfile.MeasureCurrent("download.execute"))
                     {
-                        DownloadExecutionResult downloadResult = await downloadManager.DownloadFiles(
-                                preparation.Connection
-                                ?? throw new InvalidOperationException("Download preparation has no connection"),
-                                downloadHandler,
-                                pendingReplacements,
-                                transfers,
-                                cancellationToken,
-                                true, true, ownerKey, priority,
-                                preparation.Assets)
-                            .ConfigureAwait(false);
+                        var download = downloadManager.StartPreparedPairDownload(preparation, downloadHandler,
+                            pendingReplacements, ownerKey, priority, cancellationToken);
+                        await download.TransfersFinished.ConfigureAwait(false);
                         await ReleasePreparationAsync().ConfigureAwait(false);
+                        DownloadExecutionResult downloadResult = await download.Completion.ConfigureAwait(false);
                         if (downloadResult.FailureKind == DownloadExecutionFailureKind.StorageUnavailable)
                         {
                             return Block(PairAssetPreparationFailureKind.StorageUnavailable,
@@ -214,42 +236,38 @@ namespace LightlessSync.PlayerData.Pairs
 
             if (pendingReplacements.Count > 0)
             {
-                logger.LogDebug(
-                    "[BASE-{appBase}] Retaining desired mod state for {handler} because {missing} replacement hashes remain unresolved",
-                    applicationBase, GetLogIdentifier(performanceSubject), pendingReplacements.Count);
                 return Block(PairAssetPreparationFailureKind.AssetResolutionPending,
                     "Required character files are still unavailable");
             }
 
             var moddedPaths = resolutionSession.CreateResolvedModdedPathSnapshot();
             var preparedSnapshot = ProjectRealizedFiles(plan.DesiredSnapshot, moddedPaths);
-            var scheduled = ScheduleAssetOptimization(preparedSnapshot, optimizationPolicy, originalTextureHashes,
-                originalModelHashes, pairLifetimeToken);
-            if (scheduled.TextureHashes.Count > 0 && optimizationPolicy.WaitForTexturesBeforeApply)
+            var scheduled = ScheduleAssetOptimization(preparedSnapshot, optimizationPolicy, resolutionSession);
+            if (scheduled.TextureWork.Count > 0 && optimizationPolicy.WaitForTexturesBeforeApply)
             {
+                PairAssetResolutionProgress? refreshed;
                 using (OperationTimingProfile.MeasureCurrent("download.wait_texture_jobs"))
                 {
-                    PairAssetResolutionProgress? refreshed = await PairAwaitedTextureOptimization.RefreshAsync(resolutionSession,
+                    refreshed = await PairAwaitedTextureOptimization.RefreshAsync(resolutionSession,
                             scheduled,
-                            (hashes, token) => textureDownscaleService.WaitForPendingJobsAsync(hashes, token),
+                            textureDownscaleService.WaitForPendingJobsAsync,
                             textureDownscaleService.GetOutputVersion,
                             assetResolver.RealizePendingAsync, cancellationToken)
                         .ConfigureAwait(false);
-                    if (refreshed is { } resolution)
-                    {
-                        latestResolution = resolution;
-                        moddedPaths = resolutionSession.CreateResolvedModdedPathSnapshot();
-                    }
                 }
 
-                pendingReplacements = latestResolution.Value.MissingFiles;
-                if (pendingReplacements.Count > 0)
+                if (refreshed is { } resolution)
                 {
-                    return Block(PairAssetPreparationFailureKind.AssetResolutionPending,
-                        "Optimized character files could not be resolved");
-                }
+                    latestResolution = resolution;
+                    if (resolution.MissingFiles.Count > 0)
+                    {
+                        return Block(PairAssetPreparationFailureKind.AssetResolutionPending,
+                            "Optimized character files could not be resolved");
+                    }
 
-                preparedSnapshot = ProjectRealizedFiles(plan.DesiredSnapshot, moddedPaths);
+                    moddedPaths = resolutionSession.CreateResolvedModdedPathSnapshot();
+                    preparedSnapshot = ProjectRealizedFiles(plan.DesiredSnapshot, moddedPaths);
+                }
             }
 
             var postApplyOptimization = PairPostApplyOptimization.From(
@@ -258,56 +276,39 @@ namespace LightlessSync.PlayerData.Pairs
             using (OperationTimingProfile.MeasureCurrent("download.thresholds"))
             {
                 performanceCheck = playerPerformanceService
-                    .EvaluatePerformanceThresholds(performanceSubject, preparedSnapshot, cancellationToken, moddedPaths);
+                    .EvaluatePerformanceThresholds(performanceSubject, preparedSnapshot, cancellationToken, moddedPaths,
+                        originalAssets);
             }
 
-            return performanceCheck.Allowed
-                ? new PairAssetsReady(preparedSnapshot, moddedPaths, postApplyOptimization, latestResolution,
-                    performanceCheck.Measurement)
-                : Block(PairAssetPreparationFailureKind.PerformanceThreshold,
-                    "Auto pause triggered by performance thresholds");
+            if (!performanceCheck.Allowed)
+                return Block(PairAssetPreparationFailureKind.PerformanceThreshold, "Auto pause triggered by performance thresholds");
+
+            LogResolution(moddedPaths.Count, null);
+            return new PairAssetsReady(preparedSnapshot, moddedPaths, postApplyOptimization, latestResolution,
+                performanceCheck.Measurement);
         }
 
         internal static CharacterSyncSnapshot ProjectRealizedFiles(CharacterSyncSnapshot desired,
             IReadOnlyDictionary<(string GamePath, string? Hash), string> moddedPaths)
         {
-            return moddedPaths.Count == 0 ? ClearTrackedFiles(desired) : ProjectResolvedFiles(desired, moddedPaths);
-        }
-
-        private static CharacterSyncSnapshot ProjectResolvedFiles(CharacterSyncSnapshot desired,
-            IReadOnlyDictionary<(string GamePath, string? Hash), string> moddedPaths)
-        {
             CharacterSyncBuilder? builder = null;
+            bool hasResolvedPaths = moddedPaths.Count > 0;
             foreach (var objectKind in PairTrackedObjectKinds.All)
             {
                 ImmutableArray<NormalizedFileReplacement> files =
                     desired.GetFiles(API.Data.Enum.PairChangeType.ModdedPaths, objectKind);
-                ImmutableArray<NormalizedFileReplacement> realized = NormalizedFileReplacement.FilterGamePaths(files,
-                    moddedPaths, static (paths, replacement, path) =>
-                        paths.ContainsKey((path, replacement.FileSwapPath.Length > 0 ? null : replacement.Hash)));
+                if (files.IsEmpty)
+                    continue;
+
+                ImmutableArray<NormalizedFileReplacement> realized = hasResolvedPaths
+                    ? NormalizedFileReplacement.FilterGamePaths(files, moddedPaths, static (paths, replacement, path) =>
+                        paths.ContainsKey((path, replacement.FileSwapPath.Length > 0 ? null : replacement.Hash)))
+                    : [];
                 if (!realized.Equals(files))
                 {
                     builder ??= new CharacterSyncBuilder(desired);
                     builder.SetFiles(API.Data.Enum.PairChangeType.ModdedPaths, objectKind, realized);
                 }
-            }
-
-            return builder?.Build() ?? desired;
-        }
-
-        private static CharacterSyncSnapshot ClearTrackedFiles(CharacterSyncSnapshot desired)
-        {
-            CharacterSyncBuilder? builder = null;
-            foreach (API.Data.Enum.ObjectKind objectKind in PairTrackedObjectKinds.All)
-            {
-                if (desired.GetFiles(API.Data.Enum.PairChangeType.ModdedPaths, objectKind).IsEmpty)
-                {
-                    continue;
-                }
-
-                builder ??= new CharacterSyncBuilder(desired);
-                builder.SetFiles(API.Data.Enum.PairChangeType.ModdedPaths, objectKind,
-                    ImmutableArray<NormalizedFileReplacement>.Empty);
             }
 
             return builder?.Build() ?? desired;
@@ -331,72 +332,27 @@ namespace LightlessSync.PlayerData.Pairs
         }
 
         private PairAssetOptimizationScheduleResult ScheduleAssetOptimization(CharacterSyncSnapshot snapshot,
-            AssetOptimizationPolicy policy, IReadOnlySet<string> originalTextureHashes,
-            IReadOnlySet<string> originalModelHashes, CancellationToken cancellationToken)
+            AssetOptimizationPolicy policy, PairAssetResolutionSession resolutionSession)
         {
             if (!policy.OptimizeTextures && !policy.OptimizeModels)
             {
                 return PairAssetOptimizationScheduleResult.Empty;
             }
 
-            var targets = assetOptimizationScheduler.CollectTargets(snapshot, policy.OptimizeTextures, policy.OptimizeModels);
-            return assetOptimizationScheduler.Schedule(targets, policy.OptimizeTextures, policy.OptimizeModels, false,
-                originalTextureHashes.Contains, originalModelHashes.Contains, AssetProcessingPriority.Foreground,
-                cancellationToken);
+            var targets = PairAssetOptimizationTargets.Collect(snapshot, policy.OptimizeTextures, policy.OptimizeModels);
+            return assetOptimizationScheduler.Schedule(targets, forceRebuild: false, resolutionSession.OriginalAssets,
+                AssetProcessingPriority.Foreground, pairLifetimeToken, resolutionSession.GetDownloadAssetSource);
         }
 
-        private AssetOptimizationPolicy CaptureOptimizationPolicy(IPairPerformanceSubject subject)
+        private AssetOptimizationPolicy CaptureOptimizationPolicy()
         {
             var config = playerPerformanceConfigService.Current;
-            var isPreferred = subject.IsDirectlyPaired && subject.HasStickyPermissions;
+            var isPreferred = performanceSubject.IsDirectlyPaired && performanceSubject.HasStickyPermissions;
             return new AssetOptimizationPolicy(
                 PairOptimizationService.IsTextureOptimizationEnabled(config) &&
                 !(config.SkipTextureDownscaleForPreferredPairs && isPreferred),
                 config.EnableModelDecimation && !(config.SkipModelDecimationForPreferredPairs && isPreferred),
                 config.OptimizeTexturesBeforeApply);
-        }
-
-        private DownloadPriority GetDownloadPriority(IPairPerformanceSubject subject)
-        {
-            if (!lightlessConfigService.Current.PrioritizeDirectAndPreferredPairDownloads)
-            {
-                return DownloadPriority.Normal;
-            }
-
-            return subject.IsDirectlyPaired || subject.HasStickyPermissions
-                ? DownloadPriority.High
-                : DownloadPriority.Normal;
-        }
-
-        private static string GetOwnerKey(IPairPerformanceSubject subject)
-        {
-            return !string.IsNullOrWhiteSpace(subject.UserData.UID) ? subject.UserData.UID : subject.Ident;
-        }
-
-        private static string GetLogIdentifier(IPairPerformanceSubject subject)
-        {
-            var alias = string.IsNullOrEmpty(subject.UserData.AliasOrUID) ? subject.Ident : subject.UserData.AliasOrUID;
-            return string.Equals(alias, subject.Ident, StringComparison.Ordinal) ? alias : $"{alias} ({subject.Ident})";
-        }
-
-        private static (HashSet<string> Textures, HashSet<string> Models) CaptureOriginalAssetHashes(
-            CharacterSyncSnapshot snapshot, IPairPerformanceSubject subject)
-        {
-            HashSet<string> textures = new(StringComparer.OrdinalIgnoreCase);
-            HashSet<string> models = new(StringComparer.OrdinalIgnoreCase);
-            foreach (var kind in PairTrackedObjectKinds.All)
-            {
-                foreach (var file in snapshot.GetFiles(API.Data.Enum.PairChangeType.ModdedPaths, kind))
-                {
-                    if (string.IsNullOrWhiteSpace(file.Hash))
-                        continue;
-                    if (subject.ShouldUseOriginalTexture(file.Hash))
-                        textures.Add(file.Hash);
-                    if (subject.ShouldUseOriginalModel(file.Hash))
-                        models.Add(file.Hash);
-                }
-            }
-            return (textures, models);
         }
 
         private readonly record struct AssetOptimizationPolicy(

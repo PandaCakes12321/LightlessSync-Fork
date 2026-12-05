@@ -1,4 +1,4 @@
-﻿namespace LightlessSync.WebAPI.Files.Models;
+namespace LightlessSync.WebAPI.Files.Models;
 
 using TransferStatus = LightlessSync.WebAPI.Files.Models.DownloadStatus;
 
@@ -19,8 +19,16 @@ public sealed class FileDownloadStatus
 
     /// <summary> registers a status with session totals, or creates standalone totals when omitted </summary>
     public FileDownloadStatus(DownloadProgressTotals? progress = null)
+        : this(progress ?? new DownloadProgressTotals(), TransferStatus.Initializing, 0, 0)
     {
-        Progress = progress ?? new DownloadProgressTotals();
+    }
+
+    internal FileDownloadStatus(DownloadProgressTotals progress, TransferStatus status, long totalBytes, int totalFiles)
+    {
+        Progress = progress;
+        _downloadStatus = (int)status;
+        _totalBytes = totalBytes;
+        _totalFiles = totalFiles;
         _generation = Progress.Register(CaptureUnsafe());
     }
 
@@ -129,11 +137,49 @@ public sealed class FileDownloadStatus
     }
 
     public void MarkFileProcessed()
+        => MarkFileProcessed(transferred: false);
+
+    internal void MarkFileProcessed(bool transferred)
     {
         lock (Progress.SyncRoot)
         {
             var previous = CaptureUnsafe();
+            if (transferred)
+                Interlocked.Increment(ref _transferredFiles);
             Interlocked.Increment(ref _processedFiles);
+            Progress.Replace(_generation, previous, CaptureUnsafe());
+        }
+    }
+
+    internal void CompleteDirectDownload()
+    {
+        lock (Progress.SyncRoot)
+        {
+            var previous = CaptureUnsafe();
+            Interlocked.Increment(ref _transferredFiles);
+            Interlocked.Increment(ref _processedFiles);
+            Volatile.Write(ref _downloadStatus, (int)TransferStatus.Completed);
+            Progress.Replace(_generation, previous, CaptureUnsafe());
+        }
+    }
+
+    internal void ReportServerBackoff(TimeSpan? wait, TransferStatus resumedStatus = TransferStatus.Downloading)
+    {
+        DateTime? retryAtUtc = wait is { } delay ? DateTime.UtcNow + delay : null;
+        SetStageAndRetry(retryAtUtc.HasValue ? TransferStatus.WaitingForServer : resumedStatus, retryAtUtc);
+    }
+
+    internal void SetStageAndRetry(TransferStatus status, DateTime? retryAtUtc)
+    {
+        lock (Progress.SyncRoot)
+        {
+            var ticks = retryAtUtc?.Ticks ?? 0;
+            if (_downloadStatus == (int)status && _retryAtUtcTicks == ticks)
+                return;
+
+            var previous = CaptureUnsafe();
+            Interlocked.Exchange(ref _retryAtUtcTicks, ticks);
+            Volatile.Write(ref _downloadStatus, (int)status);
             Progress.Replace(_generation, previous, CaptureUnsafe());
         }
     }

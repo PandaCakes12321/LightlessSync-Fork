@@ -41,19 +41,36 @@ public sealed class DownloadDecodeLimiter : IDisposable
     }
 
     internal ValueTask<IAsyncDisposable> AcquireContextAsync(CancellationToken token)
-        => _contexts.AcquireAsync(token);
+        => AcquireAsync(_contexts, "download.decode_context_wait", token);
+
+    internal IAsyncDisposable? TryAcquireHelper()
+        => _limiter.TryAcquireUnqueued();
 
     public ValueTask<IAsyncDisposable> AcquireAsync(CancellationToken token)
-        => OperationTimingProfile.Current is { } profile
-            ? AcquireProfiledAsync(token, profile)
-            : _limiter.AcquireAsync(token);
+        => AcquireAsync(_limiter, "download.decode_limiter_wait", token);
 
-    private async ValueTask<IAsyncDisposable> AcquireProfiledAsync(CancellationToken token, OperationTimingProfile profile)
+    private static ValueTask<IAsyncDisposable> AcquireAsync(AdjustableConcurrencyLimiter limiter, string bucket, CancellationToken token)
     {
-        var waitStarted = OperationTimingProfile.GetTimestamp();
-        IAsyncDisposable lease = await _limiter.AcquireAsync(token).ConfigureAwait(false);
-        profile.RecordElapsed("download.decode_limiter_wait", waitStarted);
-        return lease;
+        var profile = OperationTimingProfile.Current;
+        if (profile is null)
+            return limiter.AcquireAsync(token);
+
+        var startedAt = OperationTimingProfile.GetTimestamp();
+        var acquisition = limiter.AcquireAsync(token);
+        return acquisition.IsCompleted ? acquisition : MeasureWaitAsync(acquisition, profile, bucket, startedAt);
+    }
+
+    private static async ValueTask<IAsyncDisposable> MeasureWaitAsync(ValueTask<IAsyncDisposable> acquisition,
+        OperationTimingProfile profile, string bucket, long startedAt)
+    {
+        try
+        {
+            return await acquisition.ConfigureAwait(false);
+        }
+        finally
+        {
+            profile.RecordElapsed(bucket, startedAt);
+        }
     }
 
     public void Dispose()

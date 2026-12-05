@@ -128,7 +128,7 @@ public sealed class StorageCapacityService : IHostedService, IDisposable
                     safeRequestedBytes);
                 if (decision.CanWrite)
                 {
-                    _reservedBytes = SaturatingAdd(_reservedBytes, safeRequestedBytes);
+                    _reservedBytes = StorageCapacityPolicy.SaturatingAdd(_reservedBytes, safeRequestedBytes);
                     if (safeRequestedBytes >= _blockedRequestBytes)
                     {
                         _blockedRequestBytes = 0;
@@ -400,9 +400,6 @@ public sealed class StorageCapacityService : IHostedService, IDisposable
 
     private static string FormatGiB(long bytes)
         => $"{Math.Max(0, bytes) / (1024d * 1024d * 1024d):F1} GiB";
-
-    private static long SaturatingAdd(long left, long right)
-        => left > long.MaxValue - right ? long.MaxValue : left + right;
 
     private readonly record struct AvailableVolume(string DirectoryPath, StorageVolumeSpace Space);
 

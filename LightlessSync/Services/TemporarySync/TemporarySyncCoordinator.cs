@@ -37,6 +37,7 @@ internal sealed class TemporarySyncCoordinator : MediatorSubscriberBase, IHosted
 
     private ApiConnectionSession? _session; // owned by RunAsync
     private DateTimeOffset? _nextWakeupAt; // owned by RunAsync
+    private int _nextSource;
 
     public TemporarySyncCoordinator(
         ILogger<TemporarySyncCoordinator> logger,
@@ -195,23 +196,22 @@ internal sealed class TemporarySyncCoordinator : MediatorSubscriberBase, IHosted
         ApiConnectionSession session,
         CancellationToken cancellationToken)
     {
-        foreach (var source in _sourceReconcilers)
+        for (int offset = 0; offset < _sourceReconcilers.Length; offset++)
         {
+            int index = (_nextSource + offset) % _sourceReconcilers.Length;
+            var source = _sourceReconcilers[index];
             var nextWakeupAt = source.GetDueClaimOrNextWakeup(
                 _timeProvider.GetUtcNow(),
                 out var claim);
             ScheduleWakeup(nextWakeupAt);
 
-            while (claim is not null)
-            {
-                if (!await ReconcileAsync(session, source, claim, cancellationToken).ConfigureAwait(false))
-                    return; // false means the session has ended -- give up now, let the next session handle it
+            if (claim is null)
+                continue;
 
-                nextWakeupAt = source.GetDueClaimOrNextWakeup(
-                    _timeProvider.GetUtcNow(),
-                    out claim); // n.b. no source currently produces back-to-back claims like this. *shrug*
-                ScheduleWakeup(nextWakeupAt);
-            }
+            _nextSource = (index + 1) % _sourceReconcilers.Length;
+            if (await ReconcileAsync(session, source, claim, cancellationToken).ConfigureAwait(false))
+                ScheduleWakeup(_timeProvider.GetUtcNow());
+            return;
         }
     }
 
@@ -242,16 +242,8 @@ internal sealed class TemporarySyncCoordinator : MediatorSubscriberBase, IHosted
     private void ApplyConnectionSession(ApiConnectionSession? session)
     {
         _session = session;
-        var capabilities = session?.Connection.ServerCapabilities.TemporarySync;
         foreach (var source in _sourceReconcilers)
-        {
-            var capability = capabilities is { Supported: true }
-                ? capabilities.Sources.FirstOrDefault(candidate =>
-                    candidate.Source == source.Source
-                    && candidate is { MaxObservedPeers: > 0, ClaimTtlSeconds: > 0 })
-                : null;
-            source.ResetForSession(capability);
-        }
+            source.ResetForSession(session?.GetTemporarySyncCapability(source.Source));
     }
 
     private async Task<bool> ReconcileAsync(
@@ -262,20 +254,14 @@ internal sealed class TemporarySyncCoordinator : MediatorSubscriberBase, IHosted
     {
         try
         {
-            TemporarySyncClaimUpdateResultDto result = claim.ObservedHashedCids.Count == 0
-                ? await _apiController.TemporarySyncClearOrConfirmEmptyClaims(
-                    session,
-                    claim,
-                    hostCancellationToken).ConfigureAwait(false)
-                : await _apiController.TemporarySyncUpdateClaimsV2(
-                    session,
-                    claim,
-                    hostCancellationToken).ConfigureAwait(false);
+            var sentAt = _timeProvider.GetUtcNow();
+            var result = await _apiController.SubmitTemporarySyncClaimAsync(session, claim, hostCancellationToken)
+                .ConfigureAwait(false);
 
             if (result.Status == TemporarySyncClaimUpdateStatus.RateLimited)
             {
                 var retryAfter = TimeSpan.FromMilliseconds(Math.Max(1, result.RetryAfterMilliseconds));
-                source.RecordRateLimit(_timeProvider.GetUtcNow() + retryAfter);
+                source.RecordRateLimit(claim, _timeProvider.GetUtcNow() + retryAfter);
                 _apiController.ReconcileTemporarySyncPairs(session, result.Pairs);
                 Logger.LogDebug(
                     "Temporary-sync {Source} claim update deferred for {RetryAfterMilliseconds} ms",
@@ -290,7 +276,7 @@ internal sealed class TemporarySyncCoordinator : MediatorSubscriberBase, IHosted
                     $"Temporary-sync {claim.Source} returned an invalid update status: {result.Status}");
             }
 
-            source.RecordSuccess(claim, _timeProvider.GetUtcNow());
+            source.RecordSuccess(claim, sentAt);
             _apiController.ReconcileTemporarySyncPairs(session, result.Pairs);
             Logger.LogTrace(
                 "Asserted {Count} temporary-sync {Source} claims",
@@ -308,7 +294,7 @@ internal sealed class TemporarySyncCoordinator : MediatorSubscriberBase, IHosted
         }
         catch (HubException ex) when (HubExceptionClassifier.IsMissingMethod(ex))
         {
-            source.MarkUnsupportedForSession();
+            source.ResetForSession(null);
             Logger.LogWarning(
                 "Temporary sync {Source} is disabled for this session because the server does not implement the required claim API",
                 claim.Source);
@@ -360,7 +346,8 @@ internal sealed class TemporarySyncCoordinator : MediatorSubscriberBase, IHosted
             }
             catch (Exception ex)
             {
-                observation = TemporarySyncObservation.Unavailable;
+                observation = Provider.Source == TemporarySyncSource.Nearby
+                    ? TemporarySyncObservation.Disabled : TemporarySyncObservation.Unavailable;
                 if (!_failureLogged)
                 {
                     _failureLogged = true;
@@ -385,9 +372,8 @@ internal sealed class TemporarySyncCoordinator : MediatorSubscriberBase, IHosted
             TemporarySyncObservation left,
             TemporarySyncObservation right)
             => left.Status == right.Status
+               && left.Location == right.Location
                && (left.Status != TemporarySyncObservationStatus.Ready
-                   || left.ObservedHashedCids.SequenceEqual(
-                       right.ObservedHashedCids,
-                       StringComparer.Ordinal));
+                   || TemporarySyncObservation.HaveSamePeers(left.ObservedHashedCids, right.ObservedHashedCids));
     }
 }

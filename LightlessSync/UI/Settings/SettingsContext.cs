@@ -12,7 +12,6 @@ using LightlessSync.Services.LightFinder;
 using LightlessSync.Services.Mediator;
 using LightlessSync.Services.PairProcessing;
 using LightlessSync.Services.ServerConfiguration;
-using LightlessSync.UI;
 using LightlessSync.UI.Components;
 using LightlessSync.UI.Services;
 using LightlessSync.UI.Style;
@@ -20,7 +19,6 @@ using LightlessSync.WebAPI;
 using LightlessSync.WebAPI.Files;
 using LightlessSync.WebAPI.Routing;
 using Microsoft.Extensions.Logging;
-using System.Collections.Concurrent;
 using System.Numerics;
 
 namespace LightlessSync.UI.Settings;
@@ -65,7 +63,7 @@ public sealed class SettingsContext
     public required GatewayRouteService GatewayRoutes { get; init; }
     public required ActorObjectService ActorObjectService { get; init; }
     public required OptimizationSettingsPanel OptimizationSettingsPanel { get; init; }
-    internal ConcurrentDictionary<string, DownloadUiTrackedEntry> CurrentDownloads { get; init; } = null!;
+    internal DownloadUiState DownloadUiState { get; init; } = null!;
     public required ILocalCharacterDataSnapshotProvider CharacterDataSnapshotProvider { get; init; } // For Debug
     public required XivDataAnalyzer XivDataAnalyzer { get; init; } // For Debug
 

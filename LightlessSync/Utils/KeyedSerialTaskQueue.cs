@@ -1,16 +1,14 @@
-using System.Collections.Concurrent;
-
 namespace LightlessSync.Utils;
 
-internal sealed class KeyedSerialTaskQueue<TKey, TItem> where TKey : notnull
+internal sealed class KeyedSerialTaskQueue<TKey, TItem> where TKey : notnull where TItem : class
 {
-    private readonly ConcurrentDictionary<TKey, QueueState> _queues;
+    private readonly Dictionary<TKey, QueueState> _queues;
     private readonly Func<TItem, Task> _processor;
     private readonly Action<TItem, Exception> _failureHandler;
-    private readonly Lock _lifetimeLock = new();
+    private readonly Lock _sync = new();
     private readonly HashSet<Task> _processors = [];
     private Task? _completion;
-    private int _workCount;
+    private volatile int _workCount;
 
     public KeyedSerialTaskQueue(
         Func<TItem, Task> processor,
@@ -19,84 +17,90 @@ internal sealed class KeyedSerialTaskQueue<TKey, TItem> where TKey : notnull
     {
         _processor = processor;
         _failureHandler = failureHandler;
-        _queues = new ConcurrentDictionary<TKey, QueueState>(comparer ?? EqualityComparer<TKey>.Default);
+        _queues = new(comparer);
     }
 
-    public bool HasWork => Volatile.Read(ref _workCount) > 0;
+    public bool HasWork => _workCount > 0;
 
     /// <summary> accepts work unless completion has closed admission </summary>
     public bool Enqueue(TKey key, TItem item)
     {
-        while (true)
+        QueueState queue;
+        bool startProcessor;
+        lock (_sync)
         {
-            QueueState queue;
-            bool startProcessor;
+            if (_completion is not null)
+                return false;
 
-            lock (_lifetimeLock)
-            {
-                if (_completion is not null)
-                    return false;
-
-                queue = _queues.GetOrAdd(key, static _ => new QueueState());
-                lock (queue.SyncRoot)
-                {
-                    if (!_queues.TryGetValue(key, out QueueState? current) || !ReferenceEquals(current, queue))
-                        continue;
-
-                    queue.Items.Enqueue(item);
-                    Interlocked.Increment(ref _workCount);
-                    startProcessor = !queue.IsRunning;
-                    queue.IsRunning = true;
-                    if (startProcessor)
-                        _processors.Add(queue.Completion.Task);
-                }
-            }
-
+            startProcessor = !_queues.TryGetValue(key, out queue!);
             if (startProcessor)
-            {
-                _ = ProcessAsync(key, queue);
-            }
-
-            return true;
+                queue = RegisterProcessor(key, new Queue<TItem>());
+            queue.Pending!.Enqueue(item);
+            ++_workCount;
         }
+
+        if (startProcessor)
+            _ = ProcessAsync(key, queue);
+        return true;
+    }
+
+    /// <summary> Lets the next item for this key start while the current processor remains tracked for shutdown. </summary>
+    public void ReleaseCurrent(TKey key, TItem item)
+    {
+        QueueState? next = null;
+        lock (_sync)
+        {
+            if (_completion is not null || !_queues.TryGetValue(key, out var queue)
+                || !ReferenceEquals(queue.CurrentItem, item))
+                return;
+
+            // The old processor still accounts for its current item until it returns.
+            Queue<TItem> pending = queue.Pending!;
+            queue.Pending = null;
+            if (pending.Count == 0)
+                _queues.Remove(key);
+            else
+                next = RegisterProcessor(key, pending);
+        }
+
+        if (next is { } queued)
+            ThreadPool.UnsafeQueueUserWorkItem(static state => _ = state.Queue.ProcessAsync(state.Key, state.Work),
+                (Queue: this, Key: key, Work: queued), preferLocal: false);
     }
 
     /// <summary> closes admission and joins every accepted processor </summary>
     public Task CompleteAsync()
     {
-        lock (_lifetimeLock)
+        lock (_sync)
         {
-            return _completion ??= Task.WhenAll(_processors.ToArray());
+            return _completion ??= Task.WhenAll(_processors);
         }
     }
-
-    public RemovalResult RemoveAllPending()
-        => RemovePending(static _ => true);
 
     public RemovalResult RemovePending(Predicate<TItem> predicate)
     {
         List<TItem> running = [];
         List<TItem> pending = [];
-        foreach (KeyValuePair<TKey, QueueState> entry in _queues)
+        lock (_sync)
         {
-            QueueState queue = entry.Value;
-            lock (queue.SyncRoot)
+            foreach (QueueState queue in _queues.Values)
             {
-                if (queue.HasCurrentItem && predicate(queue.CurrentItem!))
-                    running.Add(queue.CurrentItem!);
+                if (queue.CurrentItem is { } current && predicate(current))
+                    running.Add(current);
 
-                int pendingCount = queue.Items.Count;
+                Queue<TItem> items = queue.Pending!;
+                int pendingCount = items.Count;
                 for (int i = 0; i < pendingCount; i++)
                 {
-                    TItem item = queue.Items.Dequeue();
+                    TItem item = items.Dequeue();
                     if (predicate(item))
                     {
                         pending.Add(item);
-                        Interlocked.Decrement(ref _workCount);
+                        --_workCount;
                     }
                     else
                     {
-                        queue.Items.Enqueue(item);
+                        items.Enqueue(item);
                     }
                 }
             }
@@ -105,78 +109,67 @@ internal sealed class KeyedSerialTaskQueue<TKey, TItem> where TKey : notnull
         return new RemovalResult(running, pending);
     }
 
+    private QueueState RegisterProcessor(TKey key, Queue<TItem> pending)
+    {
+        QueueState queue = new(pending);
+        _queues[key] = queue;
+        _processors.Add(queue.Completion.Task);
+        return queue;
+    }
+
     private async Task ProcessAsync(TKey key, QueueState queue)
     {
-        try
+        while (TryTakeNext(key, queue, out TItem? item))
         {
-            while (TryTakeNext(key, queue, out TItem? item))
+            try
+            {
+                await _processor(item).ConfigureAwait(false);
+            }
+            catch (Exception ex)
             {
                 try
                 {
-                    await _processor(item).ConfigureAwait(false);
+                    _failureHandler(item, ex);
                 }
-                catch (Exception ex)
+                catch
                 {
-                    try
-                    {
-                        _failureHandler(item, ex);
-                    }
-                    catch
-                    {
-                        // keep later work moving if failure reporting also fails
-                    }
+                    // keep later work moving if failure reporting also fails
                 }
-                finally
-                {
-                    ClearCurrent(queue);
-                    Interlocked.Decrement(ref _workCount);
-                }
-            }
-        }
-        finally
-        {
-            queue.Completion.TrySetResult();
-            lock (_lifetimeLock)
-            {
-                _processors.Remove(queue.Completion.Task);
             }
         }
     }
 
     private bool TryTakeNext(TKey key, QueueState queue, out TItem item)
     {
-        lock (queue.SyncRoot)
+        lock (_sync)
         {
-            if (queue.Items.TryDequeue(out item!))
+            if (queue.CurrentItem is not null)
             {
-                queue.CurrentItem = item;
-                queue.HasCurrentItem = true;
-                return true;
+                queue.CurrentItem = null;
+                --_workCount;
             }
 
-            queue.IsRunning = false;
-            _queues.TryRemove(new KeyValuePair<TKey, QueueState>(key, queue));
-            item = default!;
-            return false;
+            if (queue.Pending is { } pending)
+            {
+                if (pending.TryDequeue(out item!))
+                {
+                    queue.CurrentItem = item;
+                    return true;
+                }
+                _queues.Remove(key);
+            }
+
+            _processors.Remove(queue.Completion.Task);
+            queue.Completion.SetResult();
         }
+        item = default!;
+        return false;
     }
 
-    private static void ClearCurrent(QueueState queue)
+    private sealed class QueueState(Queue<TItem> pending)
     {
-        lock (queue.SyncRoot)
-        {
-            queue.CurrentItem = default;
-            queue.HasCurrentItem = false;
-        }
-    }
-
-    private sealed class QueueState
-    {
-        public Lock SyncRoot { get; } = new();
-        public Queue<TItem> Items { get; } = new();
+        public Queue<TItem>? Pending { get; set; } = pending;
         public TaskCompletionSource Completion { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
-        public bool IsRunning { get; set; }
-        public bool HasCurrentItem { get; set; }
         public TItem? CurrentItem { get; set; }
     }
 

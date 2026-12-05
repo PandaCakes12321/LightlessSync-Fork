@@ -27,9 +27,11 @@ public readonly record struct PenumbraTemporaryCollectionState(
     Guid CollectionId,
     int ObjectIndex,
     PenumbraCollectionAssignment Assignment,
-    Dictionary<string, string> ModPaths,
-    string ManipulationData,
-    bool UpdateState);
+    Dictionary<string, string>? ModPaths,
+    string ManipulationData)
+{
+    public bool UpdateState => ModPaths is not null;
+}
 
 internal sealed class PenumbraTemporaryCollectionHandle(Guid collectionId, PenumbraRuntimeSession runtimeSession)
 {
@@ -141,12 +143,12 @@ public sealed class PenumbraCollections(
         }
 
         var stateResult = PenumbraApiEc.Success;
-        if (state.UpdateState)
+        if (state.ModPaths is { } modPaths)
         {
             using (OperationTimingProfile.MeasureCurrent("penumbra.ipc_state_inner"))
             using (LightlessProfiler.Measure(ProfileZone.PairPenumbraStateUpdate))
             {
-                stateResult = ApplyTemporaryState(logger, applicationId, state.CollectionId, state.ModPaths,
+                stateResult = ApplyTemporaryState(logger, applicationId, state.CollectionId, modPaths,
                     state.ManipulationData);
             }
         }

@@ -31,62 +31,38 @@ internal sealed class PenumbraIntegration(IPenumbraCapture capture, IPenumbraRea
 
     internal Task<CacheLeaseRegistry.CacheLease> AcquireModFileLeaseAsync(CharacterSyncSnapshot snapshot,
         CancellationToken cancellationToken)
-        => cacheLeases.AcquireAsync(PairTrackedObjectKinds.All
+        => cacheLeases.AcquireValidHashesAsync(PairTrackedObjectKinds.All
             .SelectMany(kind => snapshot.GetFiles(PairChangeType.ModdedPaths, kind))
             .Where(static file => string.IsNullOrWhiteSpace(file.FileSwapPath))
-            .Select(static file => file.Hash)
-            .Where(static hash => FileCacheKey.TryNormalizeHash(hash, out _)), cancellationToken);
+            .Select(static file => file.Hash), cancellationToken);
 
     public async Task<IntegrationApplyResult> ApplyModStateAsync(PairApplyTargetContext context,
         IReadOnlyDictionary<(string GamePath, string? Hash), string> moddedPaths, IPairAnimationPolicy animationPolicy,
         string collectionName)
     {
-        var (withoutPap, papOnly) = SplitPapMappings(moddedPaths);
+        var mappings = PrepareModMappings(moddedPaths);
 
-        if (papOnly.Count > 0)
+        if (mappings.AnimationPaths is { } animationPaths)
         {
-            await animationPolicy.StripIncompatiblePapAsync(context.DesiredSnapshot, papOnly, context.CancellationToken)
+            await animationPolicy.StripIncompatiblePapAsync(context.DesiredSnapshot, animationPaths, context.CancellationToken)
                 .ConfigureAwait(false);
 
-            foreach (var (key, value) in papOnly)
+            foreach (var (key, value) in animationPaths)
             {
-                withoutPap[key.GamePath] = value;
+                mappings.Paths[key.GamePath] = value;
             }
         }
 
-        return await ApplyCollectionStateAsync(context, collectionName, withoutPap,
-            moddedPaths.Keys.Select(static key => key.Hash)
-                .Where(static hash => FileCacheKey.TryNormalizeHash(hash, out _)).Select(static hash => hash!),
-            CaptureModelHashes(moddedPaths))
-            .ConfigureAwait(false);
-    }
-
-    internal static ImmutableDictionary<string, string?> CaptureModelHashes(
-        IReadOnlyDictionary<(string GamePath, string? Hash), string> paths)
-    {
-        ImmutableDictionary<string, string?>.Builder hashes =
-            ImmutableDictionary.CreateBuilder<string, string?>(StringComparer.OrdinalIgnoreCase);
-        foreach (var (key, value) in paths)
-        {
-            if (!key.GamePath.EndsWith(".mdl", StringComparison.OrdinalIgnoreCase))
-                continue;
-
-            string path = LoadedModelTriangleReader.NormalizePath(value);
-            hashes[path] = hashes.TryGetValue(path, out string? existing)
-                && !string.Equals(existing, key.Hash, StringComparison.OrdinalIgnoreCase) ? string.Empty : key.Hash;
-        }
-
-        return hashes.ToImmutable();
+        return await ApplyCollectionStateAsync(context, collectionName, mappings).ConfigureAwait(false);
     }
 
     public Task<IntegrationApplyResult> ApplyManipulationAsync(PairApplyTargetContext context, string collectionName)
     {
-        return ApplyCollectionStateAsync(context, collectionName, null);
+        return ApplyCollectionStateAsync(context, collectionName);
     }
 
     private async Task<IntegrationApplyResult> ApplyCollectionStateAsync(PairApplyTargetContext context,
-        string collectionName, Dictionary<string, string>? modPaths,
-        IEnumerable<string>? cacheHashes = null, ImmutableDictionary<string, string?>? modelHashes = null)
+        string collectionName, PreparedModMappings? mappings = null)
     {
         if (context.PenumbraSession is not { } session)
         {
@@ -99,43 +75,46 @@ internal sealed class PenumbraIntegration(IPenumbraCapture capture, IPenumbraRea
             return IntegrationApplyResult.Retry("Penumbra collection preparation failed");
         }
 
-        var replaceModPaths = modPaths is not null;
-        modPaths ??= snapshot.ModPaths.ToDictionary(static entry => entry.Key, static entry => entry.Value,
-            StringComparer.Ordinal);
         var manipulation = context.DesiredSnapshot.GetString(PairChangeType.Manipulation, ObjectKind.Player);
-        var modelSourcesChanged = modelHashes != null && (modelHashes.Count != snapshot.ModState.ModelHashes.Count
-            || modelHashes.Any(entry => !snapshot.ModState.ModelHashes.TryGetValue(entry.Key, out string? hash)
-                || !string.Equals(hash, entry.Value, StringComparison.OrdinalIgnoreCase)));
-        var updateState = snapshot.IsQuiesced || !snapshot.Matches(modPaths, manipulation) || modelSourcesChanged;
-        var assignmentCurrent = snapshot.IsAssignedTo(context.Target);
+        var replacementPaths = mappings?.Paths;
+        IReadOnlyDictionary<string, string> desiredPaths = replacementPaths is null ? snapshot.ModPaths : replacementPaths;
+        bool needsWrite = snapshot.IsQuiesced || !snapshot.Matches(desiredPaths, manipulation, mappings?.ModelHashes);
+        var writePaths = needsWrite
+            ? replacementPaths ?? snapshot.ModPaths.ToDictionary(StringComparer.Ordinal)
+            : null;
         var state = new PenumbraTemporaryCollectionState(snapshot.CollectionId, context.Target.ObjectIndex,
-            assignmentCurrent ? PenumbraCollectionAssignment.Verify : PenumbraCollectionAssignment.Assign,
-            modPaths, manipulation, updateState);
+            snapshot.IsAssignedTo(context.Target) ? PenumbraCollectionAssignment.Verify : PenumbraCollectionAssignment.Assign,
+            writePaths, manipulation);
         var runtimeResult = default(PenumbraRuntimeResult<PenumbraTemporaryCollectionApplyResult>);
         var targetExecution = default(PairTargetEffectExecution);
-        var preparedModState = !updateState || cacheHashes is null ? null : new PenumbraModState(
-            modPaths.ToImmutableDictionary(StringComparer.Ordinal),
-            await cacheLeases.AcquireAsync(cacheHashes, context.CancellationToken).ConfigureAwait(false))
+        bool staleModPaths = false;
+        PenumbraModState? preparedModState = null;
+        if (writePaths is not null && mappings is { } replacement)
         {
-            ModelHashes = modelHashes ?? snapshot.ModState.ModelHashes,
-        };
+            preparedModState = new PenumbraModState(writePaths.ToImmutableDictionary(StringComparer.Ordinal),
+                await cacheLeases.AcquireValidHashesAsync(replacement.CacheHashCandidates, context.CancellationToken)
+                    .ConfigureAwait(false))
+            {
+                ModelHashes = replacement.ModelHashes,
+            };
+        }
+
         try
         {
-            var diagnosticBytes = updateState && replaceModPaths
-                ? MeasureAppliedFileBytes(modPaths, context.CancellationToken)
-                : snapshot.DiagnosticBytes;
             await realization.RunFrameworkTransactionAsync(() =>
                 {
                     targetExecution = context.ExecuteOnValidatedTarget(target =>
                     {
-                        context.CaptureRedrawBaseline(target,
-                            replaceModPaths ? PairChangeType.ModdedPaths : PairChangeType.Manipulation);
+                        if (mappings is not null && context.CanWriteModPaths?.Invoke() == false)
+                        {
+                            staleModPaths = true;
+                            return false;
+                        }
+
                         runtimeResult = realization.ReconcileOnFrameworkThread(
                             snapshot.Handle, context.ApplicationId, state);
                         return runtimeResult.Completed &&
-                               RecordTargetMutation(session, snapshot, target, state, ref preparedModState,
-                                   diagnosticBytes,
-                                   runtimeResult.Value);
+                               RecordTargetMutation(session, snapshot, target, state, ref preparedModState, runtimeResult.Value);
                     });
                 })
                 .ConfigureAwait(false);
@@ -148,6 +127,11 @@ internal sealed class PenumbraIntegration(IPenumbraCapture capture, IPenumbraRea
         if (!targetExecution.TargetAdmitted)
         {
             return IntegrationApplyResult.Retry("Penumbra target incarnation changed during apply");
+        }
+
+        if (staleModPaths)
+        {
+            return IntegrationApplyResult.Retry("Local file preferences changed during Penumbra apply");
         }
 
         if (runtimeResult.Status == PenumbraRuntimeOperationStatus.SessionEnded)
@@ -171,38 +155,6 @@ internal sealed class PenumbraIntegration(IPenumbraCapture capture, IPenumbraRea
             !runtimeResult.Value.AssignmentAcknowledged ? $"Penumbra rejected the temporary collection assignment: {runtimeResult.Value.AssignmentResult}" :
             !acknowledged ? "Penumbra acknowledgement could not be recorded" : null;
         return failure is null ? IntegrationApplyResult.Applied() : IntegrationApplyResult.Retry(failure);
-    }
-
-    private static long MeasureAppliedFileBytes(IReadOnlyDictionary<string, string> modPaths,
-        CancellationToken cancellationToken)
-    {
-        long total = 0;
-        var any = false;
-        var seenPaths = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-        foreach (var filePath in modPaths.Values)
-        {
-            cancellationToken.ThrowIfCancellationRequested();
-            if (!Path.IsPathFullyQualified(filePath) || !seenPaths.Add(filePath))
-            {
-                continue;
-            }
-
-            try
-            {
-                var file = new FileInfo(filePath);
-                if (file.Exists)
-                {
-                    total += file.Length;
-                    any = true;
-                }
-            }
-            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
-            {
-                // unavailable file sizes must not block collection application
-            }
-        }
-
-        return any ? total : -1;
     }
 
     public void ActivateRuntimeSession(PairPenumbraSession session, PenumbraRuntimeSession runtimeSession)
@@ -249,7 +201,9 @@ internal sealed class PenumbraIntegration(IPenumbraCapture capture, IPenumbraRea
         if (cleanup.IsQuiesced)
         {
             var assignedToCurrentTarget = assignedToCleanupTarget &&
-                                          await context.RevalidateTargetAsync(cancellationToken).ConfigureAwait(false);
+                                          await context.ExecuteOnValidatedTargetAsync(
+                                              target => context.RedrawWork?.CaptureOwned(target), cancellationToken)
+                                              .ConfigureAwait(false);
             if (session.CommitQuiesced(cleanup, context.ApplicationId) is null)
             {
                 return PairStructuralQuiesceResult.Retry(
@@ -269,7 +223,7 @@ internal sealed class PenumbraIntegration(IPenumbraCapture capture, IPenumbraRea
         }
 
         var emptyState = new PenumbraTemporaryCollectionState(cleanup.CollectionId, cleanup.Assignment?.ObjectIndex ?? 0,
-            PenumbraCollectionAssignment.None, new Dictionary<string, string>(StringComparer.Ordinal), string.Empty, true);
+            PenumbraCollectionAssignment.None, new Dictionary<string, string>(StringComparer.Ordinal), string.Empty);
 
         PenumbraRuntimeResult<PenumbraTemporaryCollectionApplyResult> runtimeResult = default;
         var committed = false;
@@ -283,7 +237,11 @@ internal sealed class PenumbraIntegration(IPenumbraCapture capture, IPenumbraRea
 
         if (assignedToCleanupTarget)
         {
-            var executed = await context.ExecuteOnValidatedTargetAsync(_ => Reconcile(), cancellationToken)
+            var executed = await context.ExecuteOnValidatedTargetAsync(target =>
+            {
+                context.RedrawWork?.CaptureOwned(target);
+                Reconcile();
+            }, cancellationToken)
                 .ConfigureAwait(false);
             if (!executed)
             {
@@ -460,7 +418,7 @@ internal sealed class PenumbraIntegration(IPenumbraCapture capture, IPenumbraRea
 
     private static bool RecordTargetMutation(PairPenumbraSession session, PairPenumbraSessionSnapshot snapshot,
         PairTarget target, PenumbraTemporaryCollectionState state,
-        ref PenumbraModState? preparedModState, long diagnosticBytes,
+        ref PenumbraModState? preparedModState,
         PenumbraTemporaryCollectionApplyResult ipcResult)
     {
         if (ipcResult.CollectionMissing)
@@ -471,7 +429,7 @@ internal sealed class PenumbraIntegration(IPenumbraCapture capture, IPenumbraRea
         if (state.UpdateState && ipcResult.StateAcknowledged)
         {
             recorded = session.TryAcknowledgeState(snapshot, preparedModState ?? snapshot.ModState,
-                state.ManipulationData, diagnosticBytes, assignment);
+                state.ManipulationData, assignment);
             if (recorded)
             {
                 // If recorded, then TryAcknowledgeState succeeded and took ownership of the modState.
@@ -520,25 +478,42 @@ internal sealed class PenumbraIntegration(IPenumbraCapture capture, IPenumbraRea
         realization.RelinquishJanitor(PairPenumbraSessionSnapshot.Empty(handle));
     }
 
-    private static ( Dictionary<string, string> Other, Dictionary<(string GamePath, string? Hash), string> Pap )
-        SplitPapMappings(IReadOnlyDictionary<(string GamePath, string? Hash), string> source)
+    internal static PreparedModMappings PrepareModMappings(IReadOnlyDictionary<(string GamePath, string? Hash), string> source)
     {
-        Dictionary<string, string> withoutPap = new(source.Count, StringComparer.Ordinal);
-        Dictionary<(string GamePath, string? Hash), string> papOnly = new(source.Count);
+        Dictionary<string, string> paths = new(source.Count, StringComparer.Ordinal);
+        Dictionary<(string GamePath, string? Hash), string>? animationPaths = null;
+        List<string>? cacheHashes = null;
+        ImmutableDictionary<string, string?>.Builder? modelHashes = null;
         foreach (var (key, value) in source)
         {
+            if (key.Hash is { } hash)
+                (cacheHashes ??= []).Add(hash);
+
             if (AssetPathClassifier.IsPapPath(key.GamePath) || AssetPathClassifier.IsSklbPath(key.GamePath))
             {
-                papOnly[key] = value;
+                (animationPaths ??= [])[key] = value;
+                continue;
             }
-            else
-            {
-                withoutPap[key.GamePath] = value;
-            }
+
+            paths[key.GamePath] = value;
+            if (!AssetPathClassifier.IsModelPath(key.GamePath))
+                continue;
+
+            var hashes = modelHashes ??= PenumbraModState.Empty.ModelHashes.ToBuilder();
+            string path = LoadedModelTriangleReader.NormalizePath(value);
+            hashes[path] = hashes.TryGetValue(path, out string? existing)
+                && !string.Equals(existing, key.Hash, StringComparison.OrdinalIgnoreCase) ? string.Empty : key.Hash;
         }
 
-        return (withoutPap, papOnly);
+        return new PreparedModMappings(paths, animationPaths, cacheHashes is null ? [] : cacheHashes,
+            modelHashes?.ToImmutable() ?? PenumbraModState.Empty.ModelHashes);
     }
+
+    internal readonly record struct PreparedModMappings(
+        Dictionary<string, string> Paths,
+        Dictionary<(string GamePath, string? Hash), string>? AnimationPaths,
+        IReadOnlyList<string> CacheHashCandidates,
+        ImmutableDictionary<string, string?> ModelHashes);
 
     private sealed class PenumbraCaptureSlot(IPenumbraCapture capture)
         : LocalCaptureSlot(ModdedPathsDefinition.DebounceMilliseconds)

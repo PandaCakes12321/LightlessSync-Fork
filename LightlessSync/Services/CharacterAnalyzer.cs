@@ -10,6 +10,7 @@ using LightlessSync.UI;
 using LightlessSync.Utils;
 using Lumina.Data.Files;
 using Microsoft.Extensions.Logging;
+using System.Buffers.Binary;
 using System.Collections.Immutable;
 namespace LightlessSync.Services;
 
@@ -23,7 +24,7 @@ public sealed class CharacterAnalyzer : DisposableMediatorSubscriberBase
     private readonly XivDataAnalyzer _xivDataAnalyzer;
     private readonly Dictionary<ObjectKind, List<FileReplacementData>> _currentFileReplacements = [];
     private readonly Dictionary<ObjectKind, List<LocalFileReplacementData>> _currentLocalFileReplacements = [];
-    private readonly SemaphoreSlim _baseAnalysisGate = new(1, 1);
+    private readonly SemaphoreSlim _analysisAccess = new(1, 1);
     private readonly RuntimeScopeWorkTracker _workTracker = new();
     private CancellationTokenSource? _analysisCts;
     private CancellationTokenSource? _baseAnalysisCts;
@@ -48,7 +49,34 @@ public sealed class CharacterAnalyzer : DisposableMediatorSubscriberBase
     public bool IsAnalysisRunning => Volatile.Read(ref _analysisCts) is not null;
     public int TotalFiles { get; internal set; }
     internal Dictionary<ObjectKind, Dictionary<string, FileDataEntry>> LastAnalysis { get; } = [];
-    public CharacterAnalysisSummary LatestSummary => _latestSummary;
+    public CharacterAnalysisSummary LatestSummary => Volatile.Read(ref _latestSummary);
+
+    internal async Task<Dictionary<ObjectKind, Dictionary<string, FileDataEntry>>> CaptureFileAnalysisAsync(
+        CancellationToken token, IReadOnlySet<string>? hashes = null)
+    {
+        await _analysisAccess.WaitAsync(token).ConfigureAwait(false);
+        try
+        {
+            var snapshot = new Dictionary<ObjectKind, Dictionary<string, FileDataEntry>>(LastAnalysis.Count);
+            foreach (var (kind, entries) in LastAnalysis)
+            {
+                token.ThrowIfCancellationRequested();
+                var copies = new Dictionary<string, FileDataEntry>(hashes is null ? entries.Count : Math.Min(entries.Count, hashes.Count), entries.Comparer);
+                foreach (var (key, entry) in entries)
+                {
+                    if (hashes is null || hashes.Contains(entry.Hash))
+                        copies.Add(key, entry.Copy());
+                }
+                if (hashes is null || copies.Count != 0)
+                    snapshot.Add(kind, copies);
+            }
+            return snapshot;
+        }
+        finally
+        {
+            _analysisAccess.Release();
+        }
+    }
 
     public void CancelAnalyze()
     {
@@ -69,12 +97,13 @@ public sealed class CharacterAnalyzer : DisposableMediatorSubscriberBase
         using var linkedCancellation = CancellationTokenSource.CreateLinkedTokenSource(analysisCts.Token, shutdownToken);
         var cancelToken = linkedCancellation.Token;
         var scanHalted = false;
+        var updated = false;
+        var finished = false;
 
         Logger.LogDebug("=== Calculating Character Analysis ===");
         try
         {
-            var remaining = LastAnalysis.Values.SelectMany(static entries => entries.Values)
-                .Where(file => recalculate || !file.IsComputed).ToList();
+            var remaining = await SelectAnalysisFilesAsync(file => recalculate || !file.IsComputed, cancelToken).ConfigureAwait(false);
 
             if (remaining.Count == 0)
             {
@@ -91,17 +120,14 @@ public sealed class CharacterAnalyzer : DisposableMediatorSubscriberBase
 
             foreach (var file in remaining)
             {
-                cancelToken.ThrowIfCancellationRequested();
-
-                var path = file.FilePaths.FirstOrDefault() ?? "<unknown>";
-                Logger.LogDebug("Computing file {file}", path);
-
-                await RefreshFileDataEntryAsync(file, cancelToken, recalculate).ConfigureAwait(false);
-
-                CurrentFile++;
+                Logger.LogDebug("Computing file {Key}", file.Key);
+                updated |= await RefreshCurrentFileAsync(file, cancelToken, recalculate).ConfigureAwait(false);
+                if (ReferenceEquals(Volatile.Read(ref _analysisCts), analysisCts))
+                    CurrentFile++;
             }
 
             await _fileCacheManager.ForceCheckpointAsync(cancelToken).ConfigureAwait(false);
+            finished = true;
         }
         catch (OperationCanceledException)
         {
@@ -114,16 +140,18 @@ public sealed class CharacterAnalyzer : DisposableMediatorSubscriberBase
         }
         finally
         {
-            if (scanHalted)
+            try
             {
-                Mediator.Publish(new ResumeScanMessage(nameof(CharacterAnalyzer)));
+                if (updated && !shutdownToken.IsCancellationRequested)
+                    await PublishMeasuredAnalysisAsync(print && finished).ConfigureAwait(false);
             }
-
-            Interlocked.CompareExchange(ref _analysisCts, null, analysisCts);
+            finally
+            {
+                if (scanHalted)
+                    Mediator.Publish(new ResumeScanMessage(nameof(CharacterAnalyzer)));
+                Interlocked.CompareExchange(ref _analysisCts, null, analysisCts);
+            }
         }
-
-        PublishSummary();
-        if (print) PrintAnalysis();
     }
 
     public Task ShutdownAsync()
@@ -145,7 +173,7 @@ public sealed class CharacterAnalyzer : DisposableMediatorSubscriberBase
         }
         finally
         {
-            _baseAnalysisGate.Dispose();
+            _analysisAccess.Dispose();
         }
     }
 
@@ -160,25 +188,81 @@ public sealed class CharacterAnalyzer : DisposableMediatorSubscriberBase
     private async Task RefreshMatchingEntriesAsync(Predicate<string>? matchesPath, CancellationToken token, bool force,
         ModelDecimationCompletedMessage? model = null)
     {
-        var updated = false;
-        foreach (var objectEntries in LastAnalysis.Values)
-        {
-            foreach (var entry in objectEntries.Values)
-            {
-                bool matchesHash = model is not null && string.Equals(entry.Hash, model.Hash, StringComparison.OrdinalIgnoreCase);
-                if (!matchesHash && (matchesPath is null || !entry.FilePaths.Exists(matchesPath)))
-                {
-                    continue;
-                }
+        bool MatchesHash(FileDataEntry entry)
+            => model is not null && string.Equals(entry.Hash, model.Hash, StringComparison.OrdinalIgnoreCase);
 
-                await RefreshFileDataEntryAsync(entry, token, force, matchesHash ? model?.SourcePath : null).ConfigureAwait(false);
-                updated = true;
+        var files = await SelectAnalysisFilesAsync(entry => MatchesHash(entry) || (matchesPath is not null && entry.FilePaths.Exists(matchesPath)),
+            token).ConfigureAwait(false);
+        var updated = false;
+        try
+        {
+            foreach (var file in files)
+            {
+                var fallback = MatchesHash(file.Entry) ? model?.SourcePath : null;
+                updated |= await RefreshCurrentFileAsync(file, token, force, fallback).ConfigureAwait(false);
             }
         }
+        finally
+        {
+            if (updated)
+                await PublishMeasuredAnalysisAsync().ConfigureAwait(false);
+        }
+    }
 
-        if (updated)
+    private readonly record struct AnalysisFile(ObjectKind Kind, string Key, FileDataEntry Entry);
+
+    private async Task<List<AnalysisFile>> SelectAnalysisFilesAsync(Predicate<FileDataEntry> include, CancellationToken token)
+    {
+        await _analysisAccess.WaitAsync(token).ConfigureAwait(false);
+        try
+        {
+            List<AnalysisFile> files = [];
+            foreach (var (kind, entries) in LastAnalysis)
+            {
+                foreach (var (key, entry) in entries)
+                {
+                    if (include(entry))
+                        files.Add(new AnalysisFile(kind, key, entry));
+                }
+            }
+            return files;
+        }
+        finally
+        {
+            _analysisAccess.Release();
+        }
+    }
+
+    private async ValueTask<bool> RefreshCurrentFileAsync(AnalysisFile file, CancellationToken token, bool force, string? fallbackPath = null)
+    {
+        await _analysisAccess.WaitAsync(token).ConfigureAwait(false);
+        try
+        {
+            if (!LastAnalysis.TryGetValue(file.Kind, out var entries) || !entries.TryGetValue(file.Key, out var entry)
+                || !ReferenceEquals(entry, file.Entry))
+                return false;
+
+            await RefreshFileDataEntryAsync(entry, token, force, fallbackPath).ConfigureAwait(false);
+            return true;
+        }
+        finally
+        {
+            _analysisAccess.Release();
+        }
+    }
+
+    private async Task PublishMeasuredAnalysisAsync(bool print = false)
+    {
+        await _analysisAccess.WaitAsync(CancellationToken.None).ConfigureAwait(false);
+        try
         {
             PublishSummary();
+            if (print)
+                PrintAnalysis();
+        }
+        finally
+        {
+            _analysisAccess.Release();
         }
     }
 
@@ -269,7 +353,7 @@ public sealed class CharacterAnalyzer : DisposableMediatorSubscriberBase
         var enteredGate = false;
         try
         {
-            await _baseAnalysisGate.WaitAsync(token).ConfigureAwait(false);
+            await _analysisAccess.WaitAsync(token).ConfigureAwait(false);
             enteredGate = true;
 
             var snapshot = _localCharacterDataSnapshotProvider.CurrentSnapshot;
@@ -303,7 +387,7 @@ public sealed class CharacterAnalyzer : DisposableMediatorSubscriberBase
         {
             if (enteredGate)
             {
-                _baseAnalysisGate.Release();
+                _analysisAccess.Release();
             }
 
             Interlocked.CompareExchange(ref _baseAnalysisCts, null, refreshCancellation);
@@ -460,7 +544,7 @@ public sealed class CharacterAnalyzer : DisposableMediatorSubscriberBase
             ?? string.Empty;
 
         var extWithDot = Path.GetExtension(resolved);
-        var ext = string.IsNullOrEmpty(extWithDot) ? "unk?" : extWithDot.TrimStart('.');
+        var ext = string.IsNullOrEmpty(extWithDot) ? "unk?" : extWithDot.TrimStart('.').ToLowerInvariant();
 
         long tris = await ReadEntryTrianglesAsync(hash, resolved, gamePaths).ConfigureAwait(false);
 
@@ -701,7 +785,7 @@ public sealed class CharacterAnalyzer : DisposableMediatorSubscriberBase
             builder[objectKind] = new CharacterAnalysisObjectSummary(entries.Count, totalTriangles, texOriginalBytes, texCompressedBytes);
         }
 
-        _latestSummary = new CharacterAnalysisSummary(builder.ToImmutable());
+        Volatile.Write(ref _latestSummary, new CharacterAnalysisSummary(builder.ToImmutable()));
         Mediator.Publish(new CharacterDataAnalyzedMessage());
     }
 
@@ -751,6 +835,8 @@ public sealed class CharacterAnalyzer : DisposableMediatorSubscriberBase
 
     internal sealed class FileDataEntry
     {
+        private const string UnknownFormat = "Unknown";
+
         public string Hash { get; }
         public string FileType { get; }
         public List<string> GamePaths { get; }
@@ -763,6 +849,19 @@ public sealed class CharacterAnalyzer : DisposableMediatorSubscriberBase
         public IReadOnlyList<FileCacheEntity> CacheEntries { get; }
 
         public bool IsComputed => OriginalSize > 0 && CompressedSize > 0;
+        private bool IsTexture => string.Equals(FileType, "tex", StringComparison.OrdinalIgnoreCase);
+
+        public FileDataEntry Copy()
+        {
+            // Let the next snapshot retry a failed or incomplete read.
+            if (IsTexture && (_format is null || (_format.IsValueCreated && string.Equals(_format.Value, UnknownFormat, StringComparison.Ordinal))))
+                _format = CreateFormatValue();
+
+            return new(Hash, FileType, [.. GamePaths], [.. FilePaths], OriginalSize, CompressedSize, Triangles, CacheEntries)
+            {
+                _format = this._format,
+            };
+        }
 
         public FileDataEntry(
             string hash,
@@ -811,7 +910,7 @@ public sealed class CharacterAnalyzer : DisposableMediatorSubscriberBase
             {
                 compressedLen = await fileCacheManager.GetCompressedSizeAsync(Hash, token).ConfigureAwait(false);
             }
-            if (compressedLen <= 0 && !string.Equals(FileType, "tex", StringComparison.OrdinalIgnoreCase))
+            if (compressedLen <= 0 && !IsTexture)
             {
                 compressedLen = original;
             }
@@ -822,7 +921,7 @@ public sealed class CharacterAnalyzer : DisposableMediatorSubscriberBase
             OriginalSize = original;
             CompressedSize = compressedLen;
 
-            if (string.Equals(FileType, "tex", StringComparison.OrdinalIgnoreCase))
+            if (IsTexture)
                 RefreshFormat();
         }
 
@@ -833,23 +932,29 @@ public sealed class CharacterAnalyzer : DisposableMediatorSubscriberBase
         public void UpdateTriangles(long triangles) => Triangles = triangles;
 
         private Lazy<string> CreateFormatValue()
-            => new(() =>
+        {
+            if (!IsTexture)
+                return new(static () => string.Empty);
+
+            var path = FilePaths.FirstOrDefault();
+            return new(() =>
             {
-                if (!string.Equals(FileType, "tex", StringComparison.OrdinalIgnoreCase))
-                    return string.Empty;
+                if (path is null)
+                    return UnknownFormat;
 
                 try
                 {
-                    using var stream = new FileStream(FilePaths[0], FileMode.Open, FileAccess.Read, FileShare.Read);
-                    using var reader = new BinaryReader(stream);
-                    reader.BaseStream.Position = 4;
-                    var format = (TexFile.TextureFormat)reader.ReadInt32();
+                    using var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read, bufferSize: 1);
+                    Span<byte> prefix = stackalloc byte[8];
+                    stream.ReadExactly(prefix);
+                    var format = (TexFile.TextureFormat)BinaryPrimitives.ReadInt32LittleEndian(prefix[4..]);
                     return format.ToString();
                 }
                 catch
                 {
-                    return "Unknown";
+                    return UnknownFormat;
                 }
             });
+        }
     }
 }

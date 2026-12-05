@@ -16,8 +16,11 @@ public class FileReplacement
         && GamePaths.Any(p => !string.Equals(p, ResolvedPath, StringComparison.OrdinalIgnoreCase));
 
     public string Hash { get; set; } = string.Empty;
-    public bool IsFileSwap => !Path.IsPathRooted(ResolvedPath) && GamePaths.All(p => !Path.IsPathRooted(p));
+    public bool IsFileSwap => IsSwapPath(ResolvedPath, GamePaths);
     public string ResolvedPath { get; init; }
+
+    internal static bool IsSwapPath(string resolvedPath, IEnumerable<string> gamePaths)
+        => !Path.IsPathRooted(resolvedPath) && !gamePaths.Any(Path.IsPathRooted);
 
     internal static string NormalizeGamePath(string path)
         => path.Replace('\\', '/').ToLowerInvariant();

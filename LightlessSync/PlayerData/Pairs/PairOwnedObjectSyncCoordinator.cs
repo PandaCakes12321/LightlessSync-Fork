@@ -1,4 +1,5 @@
 using LightlessSync.API.Data.Enum;
+using LightlessSync.PlayerData.Integrations;
 using LightlessSync.Services.Mediator;
 
 namespace LightlessSync.PlayerData.Pairs;
@@ -51,17 +52,7 @@ internal sealed class PairOwnedObjectSyncCoordinator(IReadOnlyDictionary<ObjectK
         }
     }
 
-    public async Task RedrawRenderedForStructuralCleanupAsync(Guid applicationId, CancellationToken cancellationToken)
-    {
-        foreach (var handler in handlers.Values)
-        {
-            cancellationToken.ThrowIfCancellationRequested();
-            await handler.RedrawCurrentTargetForStructuralCleanupAsync(applicationId, cancellationToken)
-                .ConfigureAwait(false);
-        }
-    }
-
-    public void ApplyDesired(PairEffectiveDesiredState desired, bool forceReplay = false)
+    public void ApplyDesiredPatch(CharacterSyncPatch patch, bool forceReplay = false)
     {
         if (isDesiredPublicationBlocked?.Invoke() == true)
         {
@@ -70,7 +61,7 @@ internal sealed class PairOwnedObjectSyncCoordinator(IReadOnlyDictionary<ObjectK
 
         foreach (var handler in handlers.Values)
         {
-            handler.ApplyDesiredPatch(desired.Patch, forceReplay);
+            handler.ApplyDesiredPatch(patch, forceReplay);
         }
     }
 

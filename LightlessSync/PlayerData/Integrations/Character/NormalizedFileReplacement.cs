@@ -1,5 +1,9 @@
 using LightlessSync.API.Data;
+using LightlessSync.PlayerData.Data;
+using System.Buffers;
 using System.Collections.Immutable;
+using System.Runtime.InteropServices;
+using System.Text;
 
 namespace LightlessSync.PlayerData.Integrations;
 
@@ -9,6 +13,10 @@ namespace LightlessSync.PlayerData.Integrations;
 /// </summary>
 internal sealed class NormalizedFileReplacement(string hash, string fileSwapPath, ImmutableArray<string> gamePaths)
 {
+    private static readonly Comparer<NormalizedFileReplacement> _sourceOrder =
+        Comparer<NormalizedFileReplacement>.Create(static (left, right) => left.CompareSourceTo(right));
+    private static readonly SearchValues<char> NonCanonicalPathCharacters = SearchValues.Create("ABCDEFGHIJKLMNOPQRSTUVWXYZ\\");
+
     public string Hash { get; } = hash;
     public string FileSwapPath { get; } = fileSwapPath;
     public ImmutableArray<string> GamePaths { get; } = gamePaths;
@@ -21,28 +29,52 @@ internal sealed class NormalizedFileReplacement(string hash, string fileSwapPath
             return canonical;
         }
 
-        return NormalizeGeneral(replacements);
+        return Merge(replacements.Select(static replacement =>
+            Create(replacement.Hash, replacement.FileSwapPath, replacement.GamePaths)));
     }
 
     public static ImmutableArray<NormalizedFileReplacement> Merge(IEnumerable<NormalizedFileReplacement> replacements)
     {
-        return replacements.GroupBy(static replacement => (replacement.Hash, replacement.FileSwapPath))
-            .Select(static group => new NormalizedFileReplacement(group.Key.Hash, group.Key.FileSwapPath,
-                group.SelectMany(static replacement => replacement.GamePaths)
-                    .Distinct(StringComparer.Ordinal)
-                    .Order(StringComparer.Ordinal)
-                    .ToImmutableArray()))
-            // Preserve Penumbra's last-writer rule: hashes first, explicit swaps last.
-            .OrderBy(static replacement => replacement.FileSwapPath.Length == 0 ? 0 : 1)
-            .ThenBy(static replacement => replacement.Hash, StringComparer.Ordinal)
-            .ThenBy(static replacement => replacement.FileSwapPath, StringComparer.Ordinal)
-            .ToImmutableArray();
-    }
+        Dictionary<(string Hash, string Swap), (NormalizedFileReplacement First, HashSet<string>? Aliases)> groups = [];
+        foreach (var replacement in replacements)
+        {
+            ref var group = ref CollectionsMarshal.GetValueRefOrAddDefault(groups,
+                (replacement.Hash, replacement.FileSwapPath), out bool exists);
+            if (!exists)
+            {
+                group.First = replacement;
+                continue;
+            }
 
-    private static ImmutableArray<NormalizedFileReplacement> NormalizeGeneral(
-        IEnumerable<FileReplacementData> replacements)
-    {
-        return Merge(replacements.Select(Create));
+            var aliases = group.Aliases ??= new HashSet<string>(group.First.GamePaths, StringComparer.Ordinal);
+            foreach (var path in replacement.GamePaths)
+                aliases.Add(path);
+        }
+
+        if (groups.Count == 0)
+            return [];
+
+        var result = new NormalizedFileReplacement[groups.Count];
+        int index = 0;
+        foreach (var (first, aliases) in groups.Values)
+        {
+            if (aliases is not null)
+            {
+                var uniquePaths = aliases.ToArray();
+                Array.Sort(uniquePaths, StringComparer.Ordinal);
+                result[index++] = new(first.Hash, first.FileSwapPath, ImmutableCollectionsMarshal.AsImmutableArray(uniquePaths));
+            }
+            else if (HasOrderedUniquePaths(first.GamePaths))
+                result[index++] = first;
+            else
+            {
+                var paths = first.GamePaths.ToArray();
+                result[index++] = new(first.Hash, first.FileSwapPath, SortUniquePaths(paths, paths.Length));
+            }
+        }
+
+        Array.Sort(result, _sourceOrder);
+        return ImmutableCollectionsMarshal.AsImmutableArray(result);
     }
 
     public FileReplacementData Export()
@@ -75,20 +107,12 @@ internal sealed class NormalizedFileReplacement(string hash, string fileSwapPath
             if (filtered is null)
             {
                 filtered = ImmutableArray.CreateBuilder<NormalizedFileReplacement>(replacements.Length);
-                for (int previous = 0; previous < index; previous++)
-                {
-                    filtered.Add(replacements[previous]);
-                }
+                filtered.AddRange(replacements.AsSpan(0, index));
             }
 
             if (firstRemoved > 0)
-            {
-                paths ??= ImmutableArray.CreateBuilder<string>(replacement.GamePaths.Length);
-            }
-            for (int pathIndex = 0; pathIndex < firstRemoved; pathIndex++)
-            {
-                paths!.Add(replacement.GamePaths[pathIndex]);
-            }
+                (paths ??= ImmutableArray.CreateBuilder<string>(replacement.GamePaths.Length))
+                    .AddRange(replacement.GamePaths.AsSpan(0, firstRemoved));
 
             for (int pathIndex = firstRemoved + 1; pathIndex < replacement.GamePaths.Length; pathIndex++)
             {
@@ -118,12 +142,14 @@ internal sealed class NormalizedFileReplacement(string hash, string fileSwapPath
                GamePaths.AsSpan().SequenceEqual(other.GamePaths.AsSpan());
     }
 
-    private static NormalizedFileReplacement Create(FileReplacementData replacement)
+    public int CompareSourceTo(NormalizedFileReplacement other)
+        => CompareSources((Hash, FileSwapPath), (other.Hash, other.FileSwapPath));
+
+    internal static NormalizedFileReplacement Create(string? hash, string? fileSwapPath, string[]? gamePaths)
     {
-        var fileSwapPath = NormalizePath(replacement.FileSwapPath ?? string.Empty);
+        var swap = FileReplacement.NormalizeGamePath(fileSwapPath ?? string.Empty);
         return new NormalizedFileReplacement(
-            fileSwapPath.Length == 0 ? replacement.Hash.ToUpperInvariant() : string.Empty, fileSwapPath,
-            NormalizeGamePaths(replacement.GamePaths ?? []));
+            swap.Length == 0 ? (hash ?? string.Empty).ToUpperInvariant() : string.Empty, swap, CopyOrNormalizeGamePaths(gamePaths));
     }
 
     private static bool TryUseNormalizedList(IReadOnlyList<FileReplacementData> replacements,
@@ -133,7 +159,8 @@ internal sealed class NormalizedFileReplacement(string hash, string fileSwapPath
         foreach (var replacement in replacements)
         {
             if (!HasCanonicalIdentity(replacement) ||
-                (previous is not null && CompareIdentity(previous, replacement) >= 0))
+                (previous is not null && CompareSources((previous.Hash, previous.FileSwapPath),
+                    (replacement.Hash, replacement.FileSwapPath)) >= 0))
             {
                 canonical = default;
                 return false;
@@ -155,10 +182,9 @@ internal sealed class NormalizedFileReplacement(string hash, string fileSwapPath
 
     private static bool HasCanonicalIdentity(FileReplacementData replacement)
     {
-        return IsNormalizedLowerPath(replacement.FileSwapPath) &&
-               (replacement.FileSwapPath.Length == 0
-                   ? IsNormalizedUpper(replacement.Hash)
-                   : replacement.Hash.Length == 0);
+        return replacement is { FileSwapPath: { } swap, Hash: { } hash }
+            && IsNormalizedLowerPath(swap)
+            && (swap.Length == 0 ? IsNormalizedUpper(hash) : hash.Length == 0);
     }
 
     private static ImmutableArray<string> CopyOrNormalizeGamePaths(string[]? gamePaths)
@@ -184,7 +210,7 @@ internal sealed class NormalizedFileReplacement(string hash, string fileSwapPath
         return [.. gamePaths];
     }
 
-    private static int CompareIdentity(FileReplacementData left, FileReplacementData right)
+    private static int CompareSources((string Hash, string FileSwapPath) left, (string Hash, string FileSwapPath) right)
     {
         var category = (left.FileSwapPath.Length == 0 ? 0 : 1).CompareTo(right.FileSwapPath.Length == 0 ? 0 : 1);
         if (category != 0)
@@ -197,48 +223,44 @@ internal sealed class NormalizedFileReplacement(string hash, string fileSwapPath
     }
 
     private static bool IsNormalizedUpper(string value)
-    {
-        var hasNonAscii = false;
-        foreach (var character in value)
-        {
-            if (character is >= 'a' and <= 'z')
-            {
-                return false;
-            }
-
-            hasNonAscii |= character > '\x7f';
-        }
-
-        return !hasNonAscii || string.Equals(value, value.ToUpperInvariant(), StringComparison.Ordinal);
-    }
+        => !value.AsSpan().ContainsAnyInRange('a', 'z')
+            && (Ascii.IsValid(value) || string.Equals(value, value.ToUpperInvariant(), StringComparison.Ordinal));
 
     private static bool IsNormalizedLowerPath(string value)
+        => !value.AsSpan().ContainsAny(NonCanonicalPathCharacters)
+            && (Ascii.IsValid(value) || string.Equals(value, value.ToLowerInvariant(), StringComparison.Ordinal));
+
+    private static bool HasOrderedUniquePaths(ImmutableArray<string> paths)
     {
-        var hasNonAscii = false;
-        foreach (var character in value)
-        {
-            if (character is '\\' or >= 'A' and <= 'Z')
-            {
+        for (int i = 1; i < paths.Length; ++i)
+            if (string.CompareOrdinal(paths[i - 1], paths[i]) >= 0)
                 return false;
-            }
-
-            hasNonAscii |= character > '\x7f';
-        }
-
-        return !hasNonAscii || string.Equals(value, value.ToLowerInvariant(), StringComparison.Ordinal);
+        return true;
     }
 
-    private static string NormalizePath(string path)
+    private static ImmutableArray<string> NormalizeGamePaths(string[] gamePaths)
     {
-        return path.Replace('\\', '/').ToLowerInvariant();
+        var paths = new string[gamePaths.Length];
+        int count = 0;
+        foreach (var path in gamePaths)
+            if (!string.IsNullOrEmpty(path))
+                paths[count++] = FileReplacement.NormalizeGamePath(path);
+        return SortUniquePaths(paths, count);
     }
 
-    private static ImmutableArray<string> NormalizeGamePaths(IEnumerable<string> gamePaths)
+    private static ImmutableArray<string> SortUniquePaths(string[] paths, int count)
     {
-        return gamePaths.Where(static path => !string.IsNullOrEmpty(path))
-            .Select(NormalizePath)
-            .Distinct(StringComparer.Ordinal)
-            .Order(StringComparer.Ordinal)
-            .ToImmutableArray();
+        if (count == 0)
+            return [];
+
+        Array.Sort(paths, 0, count, StringComparer.Ordinal);
+        int uniqueCount = 1;
+        for (int i = 1; i < count; ++i)
+            if (!string.Equals(paths[i], paths[uniqueCount - 1], StringComparison.Ordinal))
+                paths[uniqueCount++] = paths[i];
+
+        if (uniqueCount != paths.Length)
+            Array.Resize(ref paths, uniqueCount);
+        return ImmutableCollectionsMarshal.AsImmutableArray(paths);
     }
 }

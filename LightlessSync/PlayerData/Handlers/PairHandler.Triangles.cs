@@ -3,13 +3,13 @@ using LightlessSync.PlayerData.Integrations;
 using LightlessSync.Services;
 using Microsoft.Extensions.Logging;
 using System.Collections.Immutable;
-using GameObject = FFXIVClientStructs.FFXIV.Client.Game.Object.GameObject;
 
 namespace LightlessSync.PlayerData.Pairs
 {
     internal sealed partial class PairHandler
     {
         private PairTriangleMetrics? _triangles;
+        private PairTriangleMetrics? _lastMeasuredTriangles;
         private long _nextTriangleSample;
         private int _trianglesInvalidated = 1;
         private readonly LoadedModelTriangleReader _triangleReader = new();
@@ -18,15 +18,18 @@ namespace LightlessSync.PlayerData.Pairs
         private readonly Dictionary<string, ModelTriangleSource> _triangleModelSources = new(StringComparer.OrdinalIgnoreCase);
 
         public PairTriangleMetrics? Triangles
-            => IsVisible && !IsApplying && !IsPauseBlockingRuntimeWork() && !_dalamudUtil.IsZoning
-                ? Volatile.Read(ref _triangles)
-                : null;
+            => !IsApplying && CanShowTriangleMeasurements ? Volatile.Read(ref _triangles) : null;
+
+        internal PairTriangleMetrics? DisplayTriangles
+            => CanShowTriangleMeasurements ? Volatile.Read(ref _lastMeasuredTriangles) : null;
+
+        private bool CanShowTriangleMeasurements
+            => IsVisible && !IsPauseBlockingRuntimeWork() && !_dalamudUtil.IsZoning;
 
         internal bool RefreshTriangles(LoadedModelTriangleMetadata metadata)
         {
-            bool invalidated = Interlocked.Exchange(ref _trianglesInvalidated, 0) != 0;
             long now = Environment.TickCount64;
-            if (!invalidated && now < Volatile.Read(ref _nextTriangleSample)
+            if (Volatile.Read(ref _trianglesInvalidated) == 0 && now < Volatile.Read(ref _nextTriangleSample)
                 && _triangleSourcesTask is not { IsCompletedSuccessfully: true })
                 return false;
 
@@ -34,8 +37,9 @@ namespace LightlessSync.PlayerData.Pairs
             PairTriangleMetrics? counts = null;
             lock (_realizationTargetGate)
             {
-                if (invalidated)
+                if (_trianglesInvalidated != 0)
                 {
+                    Volatile.Write(ref _trianglesInvalidated, 0);
                     _triangleReader.Reset();
                     _triangleSourceState = null;
                 }
@@ -45,11 +49,11 @@ namespace LightlessSync.PlayerData.Pairs
                     && CanExecutePlayerTargetEffectUnsafe(target, requireVisible: true)
                     && _penumbraSession.Current is { IsQuiesced: false } session && session.IsAssignedTo(target)
                     && _actorObjectService.TryGetObjectRuntimeStateOnFrameworkThread(target.Address, out var state)
-                    && state.IsReady)
+                    && state.CanSamplePublishedModels)
                 {
                     sampled = true;
                     Volatile.Write(ref _nextTriangleSample, now + 1000);
-                    counts = ReadTriangles(target.Address, session, metadata);
+                    counts = ReadTriangles(state.DrawObjectAddress, session, metadata);
                     if (!ReferenceEquals(session, _penumbraSession.Current))
                         counts = null;
                 }
@@ -61,7 +65,7 @@ namespace LightlessSync.PlayerData.Pairs
             return sampled;
         }
 
-        private unsafe PairTriangleMetrics? ReadTriangles(nint address, PairPenumbraSessionSnapshot session,
+        private unsafe PairTriangleMetrics? ReadTriangles(nint drawObjectAddress, PairPenumbraSessionSnapshot session,
             LoadedModelTriangleMetadata metadata)
         {
             if (!ReferenceEquals(_triangleSourceState, session.ModState))
@@ -91,11 +95,11 @@ namespace LightlessSync.PlayerData.Pairs
                 _triangleReader.UpdateSources(_triangleModelSources);
             }
 
-            GameObject* actor = (GameObject*)address;
-            if (actor->DrawObject == null || actor->DrawObject->Object.GetObjectType() != ObjectType.CharacterBase)
+            DrawObject* drawObject = (DrawObject*)drawObjectAddress;
+            if (drawObject->Object.GetObjectType() != ObjectType.CharacterBase)
                 return null;
 
-            return _triangleReader.TryRead((CharacterBase*)actor->DrawObject, _triangleModelSources, metadata, out PairTriangleMetrics? counts)
+            return _triangleReader.TryRead((CharacterBase*)drawObject, _triangleModelSources, metadata, out PairTriangleMetrics? counts)
                 ? counts
                 : null;
         }
@@ -119,23 +123,27 @@ namespace LightlessSync.PlayerData.Pairs
             return ImmutableDictionary<string, ModelTriangleSource>.Empty;
         }
 
-        internal void InvalidateTriangles()
+        internal void InvalidateTriangles(bool discardLastMeasurement = false)
         {
             lock (_realizationTargetGate)
             {
-                Interlocked.Exchange(ref _trianglesInvalidated, 1);
-                PublishTriangles(null);
+                Volatile.Write(ref _trianglesInvalidated, 1);
+                PublishTriangles(null, discardLastMeasurement);
             }
         }
 
         internal void RequestTriangleRefresh()
             => Interlocked.Exchange(ref _nextTriangleSample, 0);
 
-        private void PublishTriangles(PairTriangleMetrics? counts)
+        private void PublishTriangles(PairTriangleMetrics? counts, bool discardLastMeasurement = false)
         {
-            PairTriangleMetrics? previous = Interlocked.Exchange(ref _triangles, counts);
-            if (previous != counts)
-                NotifyPerformanceMetricsChanged();
+            PairTriangleMetrics? last = counts ?? (discardLastMeasurement ? null : _lastMeasuredTriangles);
+            if (_triangles == counts && _lastMeasuredTriangles == last)
+                return;
+
+            Volatile.Write(ref _lastMeasuredTriangles, last);
+            Volatile.Write(ref _triangles, counts);
+            NotifyPerformanceMetricsChanged();
         }
     }
 }

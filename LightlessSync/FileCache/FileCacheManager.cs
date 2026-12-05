@@ -11,6 +11,7 @@ using LightlessSync.Utils;
 using LightlessSync.WebAPI.Files;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
+using System.Buffers;
 using System.Collections.Concurrent;
 using System.Collections.Immutable;
 using System.Runtime.InteropServices;
@@ -70,7 +71,7 @@ public sealed partial class FileCacheManager :
     private static readonly TimeSpan MaintenanceInterval = TimeSpan.FromSeconds(5);
     private static readonly TimeSpan CheckpointAttemptInterval = TimeSpan.FromMinutes(1);
     private static readonly TimeSpan CheckpointStaleness = TimeSpan.FromMinutes(5);
-    private static readonly TimeSpan CheckpointDownloadIdleDelay = TimeSpan.FromSeconds(5);
+    internal static readonly TimeSpan DownloadIdleDelay = TimeSpan.FromSeconds(5);
     private static readonly TimeSpan ValidatedLookupCacheLifetime = TimeSpan.FromSeconds(4);
 
     public string CacheFolder => _configService.Current.CacheFolder;
@@ -79,15 +80,17 @@ public sealed partial class FileCacheManager :
     private const string WrappedUploadTempSuffix = WrappedUploadExtension + ".tmp";
     private const string _ascfUploadExtension = ".ascf";
     private const string _temporaryUploadDirectoryName = "LightlessSyncUploads";
-    private const int UploadReadBufferSize = 81920;
+    private const int MaxPooledAscfUploadBytes = 256 * 1024;
+    private const int MaxPooledAscfUploads = 8;
     private const int MaxValidationDecompressionParallelism = 2;
     private const long AscfMagicAsWrappedLz4RawSize = AscfFileFormat.Magic;
 
     private readonly SemaphoreSlim[] _compressionLocks = CreateSemaphoreStripes();
+    private readonly SemaphoreSlim _pooledAscfUploadSlots = new(MaxPooledAscfUploads, MaxPooledAscfUploads);
     private readonly ConcurrentDictionary<string, SizeInfo> _sizeCache =
         new(StringComparer.OrdinalIgnoreCase);
     private readonly ManagedCacheWriteTracker _managedCacheWrites = new();
-    private readonly ConcurrentDictionary<string, byte> _activeCheckpointDeferredDownloads =
+    private readonly ConcurrentDictionary<string, byte> _activeDownloads =
         new(StringComparer.Ordinal);
     private long _lastDownloadActivityUtcTicks = DateTime.UtcNow.Ticks;
     private sealed record FileWatchPaths(string? Cache, string? Penumbra);
@@ -120,6 +123,7 @@ public sealed partial class FileCacheManager :
     internal event Action<string>? FileCachePathInvalidated;
     public event Action? CacheInventoryReset;
     public event Action? CacheInventoryDirty;
+    internal event Action? CacheDownloadFinished;
     public LightlessMediator Mediator => _lightlessMediator;
     public bool IsInitialized => _initializationCompleted.Task.IsCompletedSuccessfully;
     public Task WaitForInitializationAsync(CancellationToken cancellationToken = default)
@@ -132,32 +136,7 @@ public sealed partial class FileCacheManager :
 
     private readonly record struct UploadSource(string Hash, FileCacheEntity Entity, string FilePath);
 
-    internal sealed class PreparedUpload(
-        string hash,
-        string filePath,
-        long length,
-        Action release) : IDisposable
-    {
-        private Action? _release = release;
-
-        public string Hash { get; } = hash;
-        public long Length { get; } = length;
-
-        public FileStream OpenRead(long offset = 0)
-        {
-            ArgumentOutOfRangeException.ThrowIfNegative(offset);
-            var stream = OpenUploadReadStream(filePath);
-            stream.Position = offset;
-            return stream;
-        }
-
-        public void Dispose()
-        {
-            Interlocked.Exchange(ref _release, null)?.Invoke();
-        }
-    }
-
-    private readonly record struct ValidatedLookupCacheEntry(string PrefixedPath, bool HasEntry, long ExpiresAtUtcTicks);
+    private readonly record struct ValidatedLookupCacheEntry(string PrefixedPath, long ExpiresAtUtcTicks);
 
     private enum CacheInventoryBatchCompletion
     {
@@ -604,8 +583,9 @@ public sealed partial class FileCacheManager :
         hash = FileCacheKey.NormalizeHash(hash);
         _sizeCache.AddOrUpdate(
             hash,
-            _ => new SizeInfo(original ?? 0, compressed ?? 0),
-            (_, old) => new SizeInfo(original ?? old.Original, compressed ?? old.Compressed));
+            static (_, size) => new SizeInfo(size.Original ?? 0, size.Compressed ?? 0),
+            static (_, old, size) => new SizeInfo(size.Original ?? old.Original, size.Compressed ?? old.Compressed),
+            (Original: original, Compressed: compressed));
     }
 
     private void UpdateEntitiesSizes(string hash, long original, long compressed)
@@ -670,12 +650,9 @@ public sealed partial class FileCacheManager :
             if (File.Exists(compressedPath) && await TryValidateExistingCompressedCacheAsync(hash, compressedPath, token).ConfigureAwait(false))
                 return compressedPath;
 
-            var entity = GetFileCacheByHash(hash);
-            if (entity == null || string.IsNullOrWhiteSpace(entity.ResolvedFilepath))
-                throw new InvalidOperationException($"No local file cache found for hash {hash}.");
-
-            var sourcePath = entity.ResolvedFilepath;
-            var (originalSize, compressedSize) = await WriteCompressedUploadFileAsync(hash, entity, sourcePath, compressedPath, notifyCacheInventory: true, token).ConfigureAwait(false);
+            var source = ResolveUploadSource(hash);
+            var (originalSize, compressedSize) = await WriteCompressedUploadFileAsync(
+                source, compressedPath, notifyCacheInventory: true, token).ConfigureAwait(false);
             SetSizeInfo(hash, originalSize, compressedSize);
             UpdateEntitiesSizes(hash, originalSize, compressedSize);
 
@@ -709,9 +686,7 @@ public sealed partial class FileCacheManager :
     }
 
     private async Task<(long OriginalSize, long CompressedSize)> WriteCompressedUploadFileAsync(
-        string hash,
-        FileCacheEntity entity,
-        string sourcePath,
+        UploadSource source,
         string compressedPath,
         bool notifyCacheInventory,
         CancellationToken token)
@@ -721,13 +696,10 @@ public sealed partial class FileCacheManager :
         try
         {
             var result = await WrappedLz4FileFormat
-                .WriteFromRawFileWithHashAsync(sourcePath, tmpPath, ClientAscfOptions.GetRawHashAlgorithm(hash), ClientAscfOptions.Lz4, token)
+                .WriteFromRawFileWithHashAsync(source.FilePath, tmpPath,
+                    ClientAscfOptions.GetRawHashAlgorithm(source.Hash), ClientAscfOptions.Lz4, token)
                 .ConfigureAwait(false);
-            var computedHash = FileCacheKey.NormalizeHash(ClientAscfOptions.GetExpectedRawHash(result.Hashes, hash));
-            if (!string.Equals(computedHash, hash, StringComparison.OrdinalIgnoreCase))
-            {
-                HandleStaleUploadSource(new UploadSource(hash, entity, sourcePath), computedHash);
-            }
+            ValidateUploadSourceHash(source, result.Hashes);
 
             File.Move(tmpPath, compressedPath, overwrite: true);
             if (notifyCacheInventory)
@@ -858,16 +830,21 @@ public sealed partial class FileCacheManager :
             return null;
         }
 
-        FileInfo fi = new(path);
-        if (!fi.Exists) return null;
+        string fullPath = Path.GetFullPath(path);
         var cacheFolder = _configService.Current.CacheFolder;
         if (string.IsNullOrEmpty(cacheFolder)) return null;
-        if (!FileCacheKey.TryBuildPrefixedPath(fi.FullName, cacheFolder, CachePrefix, out var prefixedPath, out _))
+        if (!FileCacheKey.TryBuildPrefixedPath(fullPath, cacheFolder, CachePrefix, out var prefixedPath, out _))
         {
             return null;
         }
 
-        return IndexKnownFile(fi, prefixedPath, hash, contentHash);
+        if (!FileGenerationIdentityReader.TryRead(fullPath, out var metadata, preferAttributeAccess: true)
+            && !FileCacheHashService.TryReadFileMetadata(new FileInfo(fullPath), out metadata))
+        {
+            return null;
+        }
+
+        return TryStoreVerifiedFileCacheEntity(fullPath, hash, prefixedPath, new(contentHash, metadata), knownCacheEntry: true);
     }
 
     public FileCacheEntity? CreateFileEntry(string path) => CreateFileEntry(path, CancellationToken.None);
@@ -957,34 +934,37 @@ public sealed partial class FileCacheManager :
                 if (current % 10 == 0)
                     progress.Report((current, total, fileCache));
 
-                if (!FileGenerationIdentityReader.TryRead(path, out snapshot))
-                    snapshot = FileGenerationSnapshot.ReadMetadata(new FileInfo(path));
-
-                if (!IsSupportedHashLength(expectedHash))
-                {
-                    _logger.LogWarning("Unsupported hash length for {file}; source={sourceHash}, content={contentHash}",
-                        fileCache.ResolvedFilepath, fileCache.Hash, fileCache.ContentHash);
-                    Report(ValidationFailure.Reason.Error);
-                    return;
-                }
-
                 var algo = Crypto.DetectAlgo(expectedHash);
-                string computedHash;
-                if (fileCache.IsWrappedLz4)
-                {
+                bool wrapped = fileCache.IsWrappedLz4;
+                if (wrapped)
                     await decompressionSem.WaitAsync(token).ConfigureAwait(false);
-                    try
+                string computedHash;
+                try
+                {
+                    var stream = wrapped
+                        ? FileCacheHashService.OpenWrappedLz4ForHashing(path, fileCache.ExpectedFileLength)
+                        : Crypto.OpenFileForHashing(path, asynchronous: true);
+                    await using (stream.ConfigureAwait(false))
                     {
-                        computedHash = await FileCacheHashService.ComputeWrappedLz4FileHashAsync(path, algo, token).ConfigureAwait(false);
-                    }
-                    finally
-                    {
-                        decompressionSem.Release();
+                        snapshot = FileGenerationSnapshot.Read(stream.SafeFileHandle);
+                        if (!IsSupportedHashLength(expectedHash))
+                        {
+                            _logger.LogWarning("Unsupported hash length for {file}; source={sourceHash}, content={contentHash}",
+                                path, fileCache.Hash, fileCache.ContentHash);
+                            Report(ValidationFailure.Reason.Error);
+                            return;
+                        }
+
+                        computedHash = wrapped
+                            ? await FileCacheHashService.ComputeWrappedLz4StreamHashAsync(stream, snapshot.Length,
+                                ClientAscfOptions.GetRawHashAlgorithm(algo), token).ConfigureAwait(false)
+                            : await Crypto.ComputeStreamHashAsync(stream, algo, snapshot.Length, token).ConfigureAwait(false);
                     }
                 }
-                else
+                finally
                 {
-                    computedHash = await Crypto.ComputeFileHashAsync(path, algo, token).ConfigureAwait(false);
+                    if (wrapped)
+                        decompressionSem.Release();
                 }
 
                 if (!string.Equals(computedHash, expectedHash, StringComparison.OrdinalIgnoreCase))
@@ -1059,34 +1039,32 @@ public sealed partial class FileCacheManager :
         return DownloadArtifactPaths.CreatePath(CacheFolder, identifier, extension);
     }
 
-    private static FileStream OpenUploadReadStream(string filePath)
-        => new(
-            filePath,
-            FileMode.Open,
-            FileAccess.Read,
-            FileShare.ReadWrite | FileShare.Delete,
-            UploadReadBufferSize,
-            FileOptions.Asynchronous | FileOptions.SequentialScan);
-
     internal async Task<PreparedUpload> PrepareAscfUploadAsync(string fileHash, CancellationToken uploadToken)
     {
-        var source = ResolveUploadSource(fileHash);
-        var tempPath = GetTemporaryAscfUploadPath(source.Hash);
+        var source = ResolveUploadSource(FileCacheKey.NormalizeHash(fileHash));
+        var sourceFile = new FileInfo(source.FilePath);
+        if (!sourceFile.Exists)
+        {
+            RemoveIndexedEntry(source.Entity);
+            throw new FileNotFoundException($"Local upload source for {source.Hash} was not found.", source.FilePath);
+        }
+
+        var options = ClientAscfOptions.CreateUploadWriter(source.Hash);
+        if (sourceFile.Length <= MaxPooledAscfUploadBytes
+            && await TryPreparePooledAscfUploadAsync(source, options, uploadToken).ConfigureAwait(false) is { } pooled)
+        {
+            return pooled;
+        }
+
+        var tempPath = GetTemporaryUploadPath(source.Hash, _ascfUploadExtension);
         try
         {
             var result = await AscfFileWriter
-                .WriteFileWithHashAsync(source.FilePath, tempPath, ClientAscfOptions.CreateUploadWriter(source.Hash), uploadToken)
+                .WriteFileWithHashAsync(source.FilePath, tempPath, options, uploadToken)
                 .ConfigureAwait(false);
-
-            var computedHash = FileCacheKey.NormalizeHash(ClientAscfOptions.GetExpectedRawHash(result.Hashes, source.Hash));
-            if (!string.Equals(computedHash, source.Hash, StringComparison.OrdinalIgnoreCase))
-            {
-                HandleStaleUploadSource(source, computedHash);
-            }
-
-            var blake3Hash = FileCacheKey.NormalizeHash(result.Hashes.RequireHash(AscfRawHashAlgorithms.Blake3));
-            UpdateSizeInfo(source.Hash, original: result.RawSize, compressed: result.StoredSize);
-            return new PreparedUpload(blake3Hash, tempPath, result.StoredSize, () => TryDeleteTemporaryUploadFile(tempPath));
+            var blake3Hash = CompleteAscfUpload(source, result);
+            return new PreparedUpload(blake3Hash, tempPath, result.StoredSize, () => TryDeleteTemporaryUploadFile(tempPath),
+                UploadWireFormat.Ascf);
         }
         catch
         {
@@ -1095,27 +1073,68 @@ public sealed partial class FileCacheManager :
         }
     }
 
-    private UploadSource ResolveUploadSource(string fileHash)
+    private async Task<PreparedUpload?> TryPreparePooledAscfUploadAsync(
+        UploadSource source, AscfWriterOptions options, CancellationToken token)
     {
-        var hash = FileCacheKey.NormalizeHash(fileHash);
-        var entity = GetFileCacheByHash(hash);
-        if (entity == null || string.IsNullOrWhiteSpace(entity.ResolvedFilepath))
-        {
-            throw new InvalidOperationException($"No local file cache found for hash {hash}.");
-        }
+        if (!_pooledAscfUploadSlots.Wait(0, token))
+            return null;
 
-        var sourcePath = entity.ResolvedFilepath;
-        if (!File.Exists(sourcePath))
+        byte[]? buffer = null;
+        PreparedUpload? upload = null;
+        try
         {
-            RemoveIndexedEntry(entity);
-            throw new FileNotFoundException($"Local upload source for {hash} was not found.", sourcePath);
-        }
+            AscfFileWriter.HashedWriteResult result;
+            var input = new FileStream(source.FilePath, FileMode.Open, FileAccess.Read, FileShare.Read,
+                bufferSize: 1, FileOptions.Asynchronous | FileOptions.SequentialScan);
+            await using (input.ConfigureAwait(false))
+            {
+                var rawSize = input.Length;
+                if (rawSize > MaxPooledAscfUploadBytes)
+                    return null;
 
-        return new UploadSource(hash, entity, sourcePath);
+                var capacity = checked((int)AscfFileFormat.GetEncodedSizeUpperBound(rawSize, options.RawChunkSize));
+                buffer = ArrayPool<byte>.Shared.Rent(capacity);
+                using var output = new MemoryStream(buffer, 0, capacity, writable: true);
+                output.SetLength(0);
+                result = await AscfFileWriter.WriteStreamWithHashAsync(input, output, options with { MaxRawFileBytes = rawSize }, token)
+                    .ConfigureAwait(false);
+            }
+
+            var hash = CompleteAscfUpload(source, result);
+            upload = new PreparedUpload(hash, buffer, (int)result.StoredSize, _pooledAscfUploadSlots);
+            return upload;
+        }
+        finally
+        {
+            if (upload is null)
+                PreparedUpload.ReturnBuffer(buffer, _pooledAscfUploadSlots);
+        }
     }
 
-    private void HandleStaleUploadSource(UploadSource source, string computedHash)
+    private string CompleteAscfUpload(UploadSource source, AscfFileWriter.HashedWriteResult result)
     {
+        ValidateUploadSourceHash(source, result.Hashes);
+        var blake3Hash = FileCacheKey.NormalizeHash(result.Hashes.RequireHash(AscfRawHashAlgorithms.Blake3));
+        UpdateSizeInfo(source.Hash, original: result.RawSize, compressed: result.StoredSize);
+        return blake3Hash;
+    }
+
+    private UploadSource ResolveUploadSource(string hash)
+    {
+        var entity = GetFileCacheByHash(hash);
+        var path = entity?.ResolvedFilepath;
+        if (entity is null || string.IsNullOrWhiteSpace(path))
+            throw new InvalidOperationException($"No local file cache found for hash {hash}.");
+
+        return new UploadSource(hash, entity, path);
+    }
+
+    private void ValidateUploadSourceHash(UploadSource source, AscfRawHashes hashes)
+    {
+        var computedHash = FileCacheKey.NormalizeHash(ClientAscfOptions.GetExpectedRawHash(hashes, source.Hash));
+        if (string.Equals(computedHash, source.Hash, StringComparison.OrdinalIgnoreCase))
+            return;
+
         _logger.LogWarning(
             "Local upload source for {hash} at {path} now hashes to {computedHash}, removing stale file cache entry",
             source.Hash,
@@ -1137,7 +1156,7 @@ public sealed partial class FileCacheManager :
                 var compressedPath = await EnsureCompressedCacheFileAsync(fileHash, uploadToken).ConfigureAwait(false);
                 var length = new FileInfo(compressedPath).Length;
                 UpdateSizeInfo(fileHash, compressed: length);
-                return new PreparedUpload(fileHash, compressedPath, length, lease.Dispose);
+                return new PreparedUpload(fileHash, compressedPath, length, lease.Dispose, UploadWireFormat.WrappedLz4);
             }
             catch
             {
@@ -1146,24 +1165,16 @@ public sealed partial class FileCacheManager :
             }
         }
 
-        var entity = GetFileCacheByHash(fileHash);
-        if (entity == null || string.IsNullOrWhiteSpace(entity.ResolvedFilepath))
-            throw new InvalidOperationException($"No local file cache found for hash {fileHash}.");
-
-        var fileCache = entity.ResolvedFilepath;
+        var source = ResolveUploadSource(fileHash);
         var tempPath = GetTemporaryUploadPath(fileHash);
-        var (originalSize, compressedSize) = await WriteCompressedUploadFileAsync(fileHash, entity, fileCache, tempPath, notifyCacheInventory: false, uploadToken).ConfigureAwait(false);
+        var (originalSize, compressedSize) = await WriteCompressedUploadFileAsync(
+            source, tempPath, notifyCacheInventory: false, uploadToken).ConfigureAwait(false);
         UpdateSizeInfo(fileHash, original: originalSize, compressed: compressedSize);
-        return new PreparedUpload(fileHash, tempPath, compressedSize, () => TryDeleteTemporaryUploadFile(tempPath));
+        return new PreparedUpload(fileHash, tempPath, compressedSize, () => TryDeleteTemporaryUploadFile(tempPath),
+            UploadWireFormat.WrappedLz4);
     }
 
-    private static string GetTemporaryUploadPath(string hash)
-        => GetTemporaryUploadPath(hash, WrappedUploadExtension);
-
-    private static string GetTemporaryAscfUploadPath(string hash)
-        => GetTemporaryUploadPath(hash, _ascfUploadExtension);
-
-    private static string GetTemporaryUploadPath(string hash, string extension)
+    private static string GetTemporaryUploadPath(string hash, string extension = WrappedUploadExtension)
     {
         var directory = Path.Combine(Path.GetTempPath(), _temporaryUploadDirectoryName);
         Directory.CreateDirectory(directory);
@@ -1171,19 +1182,23 @@ public sealed partial class FileCacheManager :
     }
 
     internal FileCacheEntity? GetFileCacheByHash(string hash)
-        => GetPreferredFileCacheByHash(hash, cacheOnly: false);
+        => GetPreferredFileCacheByHash(hash, cacheOnly: false).Entry;
 
     internal FileCacheEntity? GetDownloadFileByHash(string hash, DownloadAssetKind kind, bool cacheOnly = false)
+        => FindDownloadSource(hash, kind, cacheOnly).Entry;
+
+    private (FileCacheEntity? Entry, string? Path) FindDownloadSource(string hash, DownloadAssetKind kind, bool cacheOnly)
     {
-        var preferred = GetPreferredFileCacheByHash(hash, cacheOnly);
-        if (preferred is null || (Matches(preferred, kind) && File.Exists(preferred.ResolvedFilepath)))
-            return preferred;
+        var (preferred, checkedPath) = GetPreferredFileCacheByHash(hash, cacheOnly);
+        if (preferred is null)
+            return default;
 
-        return FindAlternative(preferred.Hash, kind);
+        if (Matches(preferred, kind) && GetExistingDownloadPath(preferred, checkedPath) is { } path)
+            return (preferred, path);
 
-        FileCacheEntity? FindAlternative(string indexedHash, DownloadAssetKind required)
-            => _fileCacheIndex.TryGetByHash(indexedHash, out var entries)
-                ? FindFirstValidatedPreferredEntry(entries, cacheOnly, entry => Matches(entry, required)) : null;
+        return _fileCacheIndex.TryGetByHash(preferred.Hash, out var entries)
+            ? FindFirstValidatedPreferredEntry(entries, cacheOnly, entry => Matches(entry, kind))
+            : default;
 
         static bool Matches(FileCacheEntity entry, DownloadAssetKind kind)
         {
@@ -1198,28 +1213,39 @@ public sealed partial class FileCacheManager :
         }
     }
 
-    internal FileCacheEntity? ResolveDownloadSource(string hash, DownloadAssetKind kind, string? extension, bool cacheOnly = false)
+    internal string? ResolveDownloadSourcePath(string hash, DownloadAssetKind kind, string? extension, bool cacheOnly = false)
     {
-        var file = GetDownloadFileByHash(hash, kind, cacheOnly);
-        if (file is not { IsCacheEntry: true } || string.IsNullOrEmpty(extension) || Path.HasExtension(file.ResolvedFilepath))
-            return file;
-        var migrated = MigrateFileHashToExtension(file, extension);
-        if (migrated is not null)
-            return migrated;
-        return kind == DownloadAssetKind.EffectTexture ? FindOriginalWithExtension(hash, ".atex", cacheOnly)
-            : GetDownloadFileByHash(hash, kind, cacheOnly);
+        var (entry, path) = FindDownloadSource(hash, kind, cacheOnly);
+        if (entry is not { IsCacheEntry: true } || string.IsNullOrEmpty(extension) || Path.HasExtension(path))
+            return path;
+
+        if (MigrateFileHashToExtension(entry, extension) is { } migrated)
+            return GetExistingDownloadPath(migrated, null);
+
+        return kind == DownloadAssetKind.EffectTexture
+            ? FindOriginalDownloadSource(hash, ".atex", cacheOnly).Path
+            : FindDownloadSource(hash, kind, cacheOnly).Path;
+    }
+
+    private static string? GetExistingDownloadPath(FileCacheEntity entry, string? checkedPath)
+    {
+        var path = entry.ResolvedFilepath;
+        return string.Equals(path, checkedPath, StringComparison.Ordinal) || File.Exists(path) ? path : null;
     }
 
     internal FileCacheEntity? FindOriginalWithExtension(string hash, string extension, bool cacheOnly = false)
+        => FindOriginalDownloadSource(hash, extension, cacheOnly).Entry;
+
+    internal (FileCacheEntity? Entry, string? Path) FindOriginalDownloadSource(string hash, string extension, bool cacheOnly = false)
         => _fileCacheIndex.TryGetByHash(FileCacheKey.NormalizeHash(hash), out var entries)
             ? FindFirstValidatedPreferredEntry(entries, cacheOnly, entry => !entry.HasSeparateTransferSize
                 && !IsDerivedCachePath(entry.PrefixedFilePath) && ManagedAssetPathUtils.HasExtension(entry.PrefixedFilePath, extension))
-            : null;
+            : default;
 
-    public bool HasUsableCacheEntryByHash(string hash) => GetPreferredFileCacheByHash(hash, cacheOnly: true) is not null;
+    public bool HasUsableCacheEntryByHash(string hash) => GetPreferredFileCacheByHash(hash, cacheOnly: true).Entry is not null;
 
     internal string? ResolveUsableManagedCachePathByHash(string hash)
-        => GetDownloadFileByHash(hash, DownloadAssetKind.Original, cacheOnly: true)?.ResolvedFilepath;
+        => ResolveDownloadSourcePath(hash, DownloadAssetKind.Original, null, cacheOnly: true);
 
     internal bool TouchManagedCachePath(string? path)
     {
@@ -1408,40 +1434,33 @@ public sealed partial class FileCacheManager :
         return true;
     }
 
-    private FileCacheEntity? GetPreferredFileCacheByHash(string hash, bool cacheOnly)
+    private (FileCacheEntity? Entry, string? CheckedPath) GetPreferredFileCacheByHash(string hash, bool cacheOnly)
     {
         hash = FileCacheKey.NormalizeHash(hash);
         if (string.IsNullOrWhiteSpace(hash))
         {
-            return null;
+            return default;
         }
 
         if (TryGetValidatedLookupHint(hash, cacheOnly, out var cachedEntry))
         {
-            return cachedEntry;
+            return (cachedEntry, null);
         }
 
         if (!_fileCacheIndex.TryGetByHash(hash, out var entries))
+            return default;
+
+        var result = GetPreferredFileCacheHint(hash, entries, cacheOnly);
+        if (result.Entry is null)
         {
-            InvalidatePreferredEntryHints(hash);
-            SetValidatedLookupHint(hash, entry: null, cacheOnly);
-            return null;
+            result = FindPreferredFileCache(entries, cacheOnly);
+            if (result.Entry is { } preferred)
+                SetPreferredFileCacheHint(hash, preferred, cacheOnly);
         }
 
-        if (TryGetPreferredFileCacheHint(hash, entries, cacheOnly, out var hinted))
-        {
-            SetValidatedLookupHint(hash, hinted, cacheOnly);
-            return hinted;
-        }
-
-        var preferred = FindPreferredFileCache(entries, cacheOnly);
-        if (preferred != null)
-        {
-            SetPreferredFileCacheHint(hash, preferred, cacheOnly);
-        }
-
-        SetValidatedLookupHint(hash, preferred, cacheOnly);
-        return preferred;
+        if (result.Entry is { } validated)
+            SetValidatedLookupHint(hash, validated, cacheOnly);
+        return result;
     }
 
     private bool TryGetValidatedLookupHint(string hash, bool cacheOnly, out FileCacheEntity? entry)
@@ -1454,97 +1473,81 @@ public sealed partial class FileCacheManager :
             return false;
         }
 
-        if (cached.ExpiresAtUtcTicks <= DateTime.UtcNow.Ticks)
+        if (cached.ExpiresAtUtcTicks > DateTime.UtcNow.Ticks
+            && _fileCacheIndex.TryGetByPath(cached.PrefixedPath, out var cachedEntry)
+            && string.Equals(cachedEntry.Hash, hash, StringComparison.OrdinalIgnoreCase)
+            && IsEligiblePreferredEntry(cachedEntry, cacheOnly))
         {
-            validatedEntries.TryRemove(new KeyValuePair<string, ValidatedLookupCacheEntry>(hash, cached));
-            return false;
-        }
-
-        if (!cached.HasEntry)
-        {
+            entry = cachedEntry;
             return true;
         }
 
-        if (!_fileCacheIndex.TryGetByPath(cached.PrefixedPath, out var cachedEntry)
-            || !string.Equals(cachedEntry.Hash, hash, StringComparison.OrdinalIgnoreCase)
-            || !IsEligiblePreferredEntry(cachedEntry, cacheOnly))
-        {
-            validatedEntries.TryRemove(new KeyValuePair<string, ValidatedLookupCacheEntry>(hash, cached));
-            return false;
-        }
-
-        entry = cachedEntry;
-        return true;
+        validatedEntries.TryRemove(new KeyValuePair<string, ValidatedLookupCacheEntry>(hash, cached));
+        return false;
     }
 
-    private bool TryGetPreferredFileCacheHint(
+    private (FileCacheEntity? Entry, string? CheckedPath) GetPreferredFileCacheHint(
         string hash,
         FileCacheEntries entries,
-        bool cacheOnly,
-        out FileCacheEntity? entry)
+        bool cacheOnly)
     {
-        entry = null;
-
         var preferredEntries = GetPreferredEntryHintDictionary(cacheOnly);
         if (!preferredEntries.TryGetValue(hash, out var preferredPath))
-        {
-            return false;
-        }
+            return default;
 
         var preferredEntry = FindEntryByPath(entries, preferredPath);
         if (preferredEntry == null
             || !IsEligiblePreferredEntry(preferredEntry, cacheOnly))
         {
             preferredEntries.TryRemove(new KeyValuePair<string, string>(hash, preferredPath));
-            return false;
+            return default;
         }
 
-        var validated = GetValidatedFileCache(preferredEntry);
+        var validated = GetValidatedFileCache(preferredEntry, out var checkedPath, CancellationToken.None);
         if (validated == null || !IsEligiblePreferredEntry(validated, cacheOnly))
         {
             preferredEntries.TryRemove(new KeyValuePair<string, string>(hash, preferredPath));
-            return false;
+            return default;
         }
 
-        entry = validated;
-        return true;
+        return (validated, checkedPath);
     }
 
-    private FileCacheEntity? FindPreferredFileCache(FileCacheEntries entries, bool cacheOnly)
+    private (FileCacheEntity? Entry, string? CheckedPath) FindPreferredFileCache(FileCacheEntries entries, bool cacheOnly)
     {
-        if (cacheOnly)
+        if (cacheOnly || entries.Count == 1)
         {
             return FindFirstValidatedPreferredEntry(entries, cacheOnly, static entry => !IsDerivedCachePath(entry.PrefixedFilePath));
         }
 
-        return FindFirstValidatedPreferredEntry(entries, cacheOnly, static entry
-                => entry.PrefixedFilePath.Contains(PenumbraPrefix, StringComparison.Ordinal)
-                   && !IsDerivedCachePath(entry.PrefixedFilePath))
-            ?? FindFirstValidatedPreferredEntry(entries, cacheOnly, static entry
+        var external = FindFirstValidatedPreferredEntry(entries, cacheOnly, static entry
+            => entry.PrefixedFilePath.Contains(PenumbraPrefix, StringComparison.Ordinal)
+                && !IsDerivedCachePath(entry.PrefixedFilePath));
+        return external.Entry is not null ? external
+            : FindFirstValidatedPreferredEntry(entries, cacheOnly, static entry
                 => !entry.PrefixedFilePath.Contains(PenumbraPrefix, StringComparison.Ordinal)
                    && !IsDerivedCachePath(entry.PrefixedFilePath));
     }
 
-    private FileCacheEntity? FindFirstValidatedPreferredEntry(
+    private (FileCacheEntity? Entry, string? CheckedPath) FindFirstValidatedPreferredEntry(
         FileCacheEntries entries,
         bool cacheOnly,
         Func<FileCacheEntity, bool> predicate)
     {
         foreach (var candidate in entries)
         {
-            if (!predicate(candidate) || !IsEligiblePreferredEntry(candidate, cacheOnly))
+            if (!IsEligiblePreferredEntry(candidate, cacheOnly) || !predicate(candidate))
             {
                 continue;
             }
 
-            var validated = GetValidatedFileCache(candidate);
-            if (validated != null && IsEligiblePreferredEntry(validated, cacheOnly) && predicate(validated))
-            {
-                return validated;
-            }
+            var validated = GetValidatedFileCache(candidate, out var checkedPath, CancellationToken.None);
+            if (validated is not null && IsEligiblePreferredEntry(validated, cacheOnly) && predicate(validated)
+                && GetExistingDownloadPath(validated, checkedPath) is { } path)
+                return (validated, path);
         }
 
-        return null;
+        return default;
     }
 
     private static FileCacheEntity? FindEntryByPath(FileCacheEntries entries, string path)
@@ -1640,22 +1643,9 @@ public sealed partial class FileCacheManager :
     private ConcurrentDictionary<string, ValidatedLookupCacheEntry> GetValidatedLookupHintDictionary(bool cacheOnly)
         => cacheOnly ? _validatedCacheEntriesByHash : _validatedGeneralEntriesByHash;
 
-    private void SetValidatedLookupHint(string hash, FileCacheEntity? entry, bool cacheOnly)
+    private void SetValidatedLookupHint(string hash, FileCacheEntity entry, bool cacheOnly)
     {
-        hash = FileCacheKey.NormalizeHash(hash);
-        if (string.IsNullOrWhiteSpace(hash))
-        {
-            return;
-        }
-
         var validatedEntries = GetValidatedLookupHintDictionary(cacheOnly);
-        var expiresAtUtcTicks = DateTime.UtcNow.Add(ValidatedLookupCacheLifetime).Ticks;
-        if (entry == null)
-        {
-            validatedEntries[hash] = new ValidatedLookupCacheEntry(string.Empty, HasEntry: false, expiresAtUtcTicks);
-            return;
-        }
-
         var normalizedPath = FileCacheKey.NormalizePath(entry.PrefixedFilePath);
         if (string.IsNullOrWhiteSpace(normalizedPath))
         {
@@ -1663,7 +1653,7 @@ public sealed partial class FileCacheManager :
             return;
         }
 
-        validatedEntries[hash] = new ValidatedLookupCacheEntry(normalizedPath, HasEntry: true, expiresAtUtcTicks);
+        validatedEntries[hash] = new(normalizedPath, DateTime.UtcNow.Add(ValidatedLookupCacheLifetime).Ticks);
     }
 
     private static bool IsEligiblePreferredEntry(FileCacheEntity entry, bool cacheOnly)
@@ -2504,48 +2494,31 @@ public sealed partial class FileCacheManager :
     private void OnDownloadStarted(DownloadStartedMessage message)
     {
         if (!string.IsNullOrWhiteSpace(message.DownloadKey))
-        {
-            _activeCheckpointDeferredDownloads[message.DownloadKey] = 0;
-        }
+            _activeDownloads[message.DownloadKey] = 0;
 
         Volatile.Write(ref _lastDownloadActivityUtcTicks, DateTime.UtcNow.Ticks);
+        NotifyCacheInventoryDirty();
     }
 
     private void OnDownloadFinished(DownloadFinishedMessage message)
     {
+        Volatile.Write(ref _lastDownloadActivityUtcTicks, DateTime.UtcNow.Ticks);
         if (!string.IsNullOrWhiteSpace(message.DownloadKey))
-        {
-            _activeCheckpointDeferredDownloads.TryRemove(message.DownloadKey, out _);
-        }
+            _activeDownloads.TryRemove(message.DownloadKey, out _);
 
-        Volatile.Write(ref _lastDownloadActivityUtcTicks, DateTime.UtcNow.Ticks);
+        CacheDownloadFinished?.Invoke();
     }
 
-    private void OnDownloadCleared(DownloadClearedMessage message)
+    private void OnDownloadCleared(DownloadClearedMessage _)
     {
-        if (string.IsNullOrWhiteSpace(message.DownloadKey))
-        {
-            _activeCheckpointDeferredDownloads.Clear();
-        }
-        else
-        {
-            _activeCheckpointDeferredDownloads.TryRemove(message.DownloadKey, out _);
-        }
-
         Volatile.Write(ref _lastDownloadActivityUtcTicks, DateTime.UtcNow.Ticks);
+        _activeDownloads.Clear();
+        CacheDownloadFinished?.Invoke();
     }
 
-    private bool ShouldDeferCheckpointForDownloads()
-    {
-        if (!_activeCheckpointDeferredDownloads.IsEmpty)
-        {
-            return true;
-        }
-
-        var lastActivityUtcTicks = Volatile.Read(ref _lastDownloadActivityUtcTicks);
-        var lastActivityUtc = new DateTime(lastActivityUtcTicks, DateTimeKind.Utc);
-        return DateTime.UtcNow - lastActivityUtc < CheckpointDownloadIdleDelay;
-    }
+    internal bool HasDownloadActivity(bool ignoreIdleDelay = false)
+        => !_activeDownloads.IsEmpty || (!ignoreIdleDelay
+            && DateTime.UtcNow.Ticks - Volatile.Read(ref _lastDownloadActivityUtcTicks) < DownloadIdleDelay.Ticks);
 
     public void RequestCheckpoint()
         => _checkpointDirty = true;
@@ -2585,7 +2558,7 @@ public sealed partial class FileCacheManager :
                 return;
             }
 
-            if (!force && ShouldDeferCheckpointForDownloads())
+            if (!force && HasDownloadActivity())
             {
                 return;
             }
@@ -2911,7 +2884,7 @@ public sealed partial class FileCacheManager :
             }
         }
 
-        var skippedProtectedHashes = deletionBatch.SkippedHashes.Count;
+        var skippedProtectedHashes = deletionBatch.SkippedHashCount;
         if (skippedProtectedHashes > 0)
         {
             _logger.LogWarning(
@@ -3138,18 +3111,14 @@ public sealed partial class FileCacheManager :
             return null;
         }
 
-        if (TryGetPreferredFileCacheHint(hash, fileCacheEntities, cacheOnly: true, out var preferredEntry)
-            && TryUseResolvedCacheCandidate(preferredEntry!, normalizedExtension, includeDerivedCacheEntries, out var preferredPath))
-        {
+        var (preferred, checkedPath) = GetPreferredFileCacheHint(hash, fileCacheEntities, cacheOnly: true);
+        if (GetResolvedCacheCandidate(preferred, normalizedExtension, includeDerivedCacheEntries, checkedPath) is { } preferredPath)
             return preferredPath;
-        }
 
         foreach (var cacheEntry in fileCacheEntities)
         {
-            if (TryUseResolvedCacheCandidate(cacheEntry, normalizedExtension, includeDerivedCacheEntries, out var resolvedPath))
-            {
+            if (GetResolvedCacheCandidate(cacheEntry, normalizedExtension, includeDerivedCacheEntries) is { } resolvedPath)
                 return resolvedPath;
-            }
         }
 
         return null;
@@ -3174,48 +3143,33 @@ public sealed partial class FileCacheManager :
         return true;
     }
 
-    private bool TryUseResolvedCacheCandidate(
-        FileCacheEntity cacheEntry,
-        string normalizedExtension,
-        bool includeDerivedCacheEntries,
-        out string resolvedPath)
+    private string? GetResolvedCacheCandidate(FileCacheEntity? entry, string extension, bool includeDerived, string? checkedPath = null)
     {
-        resolvedPath = string.Empty;
-        if (!cacheEntry.IsCacheEntry
-            || (!includeDerivedCacheEntries && IsDerivedCachePath(cacheEntry.PrefixedFilePath)))
-        {
-            return false;
-        }
+        if (!IsEligible(entry))
+            return null;
 
-        var candidatePath = string.IsNullOrWhiteSpace(cacheEntry.ResolvedFilepath)
-            ? cacheEntry.PrefixedFilePath
-            : cacheEntry.ResolvedFilepath;
-        if (!ManagedAssetPathUtils.HasExtension(candidatePath, normalizedExtension)
-            || candidatePath.EndsWith(".llz4", StringComparison.OrdinalIgnoreCase))
-        {
-            return false;
-        }
+        var path = entry.ResolvedFilepath;
+        var candidatePath = string.IsNullOrWhiteSpace(path) ? entry.PrefixedFilePath : path;
+        if (!IsCachePathForExtension(candidatePath, extension))
+            return null;
 
-        var validated = GetValidatedFileCache(cacheEntry);
-        if (validated == null
-            || !validated.IsCacheEntry
-            || (!includeDerivedCacheEntries && IsDerivedCachePath(validated.PrefixedFilePath))
-            || string.IsNullOrWhiteSpace(validated.ResolvedFilepath)
-            || !ManagedAssetPathUtils.HasExtension(validated.ResolvedFilepath, normalizedExtension)
-            || validated.ResolvedFilepath.EndsWith(".llz4", StringComparison.OrdinalIgnoreCase))
-        {
-            return false;
-        }
+        if (checkedPath is not null && string.Equals(path, checkedPath, StringComparison.Ordinal))
+            return checkedPath;
 
-        resolvedPath = validated.ResolvedFilepath;
-        return true;
+        var validated = GetValidatedFileCache(entry);
+        return IsEligible(validated) && IsCachePathForExtension(validated.ResolvedFilepath, extension)
+            ? validated.ResolvedFilepath : null;
+
+        bool IsEligible([System.Diagnostics.CodeAnalysis.NotNullWhen(true)] FileCacheEntity? candidate)
+            => candidate is { IsCacheEntry: true } && (includeDerived || !IsDerivedCachePath(candidate.PrefixedFilePath));
     }
 
     private static bool TryUseCachePathCandidate(string? candidatePath, string normalizedExtension)
-        => !string.IsNullOrWhiteSpace(candidatePath)
-           && ManagedAssetPathUtils.HasExtension(candidatePath, normalizedExtension)
-           && !candidatePath.EndsWith(".llz4", StringComparison.OrdinalIgnoreCase)
-           && File.Exists(candidatePath);
+        => IsCachePathForExtension(candidatePath, normalizedExtension) && File.Exists(candidatePath);
+
+    private static bool IsCachePathForExtension(string? path, string extension)
+        => !string.IsNullOrWhiteSpace(path) && ManagedAssetPathUtils.HasExtension(path, extension)
+            && !path.EndsWith(WrappedUploadExtension, StringComparison.OrdinalIgnoreCase);
 
     private bool TryGetMutableManagedPathHint(
         string hash,
@@ -3276,7 +3230,8 @@ public sealed partial class FileCacheManager :
         FileCacheEntity fileCache,
         bool persistMutation,
         CacheInventoryNotificationBatch? notificationBatch = null,
-        bool invalidateLookupHints = true)
+        bool invalidateLookupHints = true,
+        bool notifyCacheAddition = true)
     {
         fileCache.Hash = FileCacheKey.NormalizeHash(fileCache.Hash);
         var normalizedContentHash = string.IsNullOrWhiteSpace(fileCache.ContentHash)
@@ -3308,7 +3263,7 @@ public sealed partial class FileCacheManager :
             _fileCacheIndex.Upsert(fileCache);
         }
 
-        if (fileCache.IsCacheEntry)
+        if (notifyCacheAddition && fileCache.IsCacheEntry)
         {
             if (notificationBatch is not null)
             {
@@ -3345,17 +3300,8 @@ public sealed partial class FileCacheManager :
         return TryStoreVerifiedFileCacheEntity(path, lookupHash, prefixedPath, snapshot);
     }
 
-    private FileCacheEntity? IndexKnownFile(FileInfo file, string prefixedPath, string lookupHash, string contentHash)
-    {
-        file.Refresh();
-        return (FileGenerationIdentityReader.TryRead(file.FullName, out var metadata)
-                || FileCacheHashService.TryReadFileMetadata(file, out metadata))
-            ? TryStoreVerifiedFileCacheEntity(file.FullName, lookupHash, prefixedPath, new(contentHash, metadata))
-            : null;
-    }
-
     private FileCacheEntity? TryStoreVerifiedFileCacheEntity(string path, string lookupHash, string prefixedPath, FileCacheHashService.RawFileHashSnapshot snapshot,
-        (long Original, long? Compressed)? transferSizes = null)
+        (long Original, long? Compressed)? transferSizes = null, bool knownCacheEntry = false)
     {
         var entity = new FileCacheEntity(lookupHash, prefixedPath, snapshot.File.LastModifiedTicks, transferSizes?.Original ?? snapshot.File.Length,
             transferSizes?.Compressed, contentHash: snapshot.Hash, generation: snapshot.File.Identity);
@@ -3364,11 +3310,14 @@ public sealed partial class FileCacheManager :
         {
             entity = ReplacePathPrefixes(entity);
             if (!string.Equals(Path.GetFullPath(path), entity.ResolvedFilepath, CachePathUtils.LocalPathComparison)
-                || !snapshot.File.IsCurrent(entity.ResolvedFilepath))
+                || !snapshot.File.IsCurrent(entity.ResolvedFilepath, preferAttributeAccess: knownCacheEntry))
                 return null;
 
-            AddHashedFileInternal(entity, persistMutation: true);
+            AddHashedFileInternal(entity, persistMutation: true, notifyCacheAddition: !knownCacheEntry);
         }
+
+        if (knownCacheEntry && entity.IsCacheEntry)
+            ReportCachePathAddedOrUpdated(path);
 
         return entity;
     }
@@ -3390,9 +3339,17 @@ public sealed partial class FileCacheManager :
     private FileCacheEntity? GetValidatedFileCache(
         FileCacheEntity fileCache,
         CancellationToken cancellationToken = default)
+        => GetValidatedFileCache(fileCache, out _, cancellationToken);
+
+    private FileCacheEntity? GetValidatedFileCache(
+        FileCacheEntity fileCache,
+        out string? checkedPath,
+        CancellationToken cancellationToken = default)
     {
+        checkedPath = null;
         ReplacePathPrefixes(fileCache);
-        if (string.IsNullOrWhiteSpace(fileCache.ResolvedFilepath))
+        var path = fileCache.ResolvedFilepath;
+        if (string.IsNullOrWhiteSpace(path))
         {
             return null;
         }
@@ -3404,7 +3361,7 @@ public sealed partial class FileCacheManager :
             return verified;
         }
 
-        var fileInfo = new FileInfo(fileCache.ResolvedFilepath);
+        var fileInfo = new FileInfo(path);
         if (!fileInfo.Exists)
         {
             RemoveIndexedEntry(fileCache);
@@ -3424,6 +3381,11 @@ public sealed partial class FileCacheManager :
             var refreshResult = RefreshFileContent(fileCache, cancellationToken: cancellationToken);
             if (refreshResult is FileCacheRefreshResult.ContentChangedExternalEntry or FileCacheRefreshResult.Unavailable)
                 return null;
+        }
+        else if (fileCache.IsCacheEntry || fileCache.ContentHashVerified)
+        {
+            // Keep the exact path observed by this lookup. A cached hint carries no observation.
+            checkedPath = path;
         }
 
         if (!fileCache.IsCacheEntry && !fileCache.ContentHashVerified)

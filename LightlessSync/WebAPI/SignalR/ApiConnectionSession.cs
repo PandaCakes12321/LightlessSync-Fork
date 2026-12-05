@@ -1,3 +1,4 @@
+using LightlessSync.API.Data.Enum;
 using LightlessSync.API.Dto;
 using LightlessSync.LightlessConfiguration.Models;
 using LightlessSync.Utils;
@@ -42,10 +43,23 @@ internal sealed class ApiConnectionSession
 
     internal string ServiceUri => Route.ServiceUri;
     internal ConnectionDto Connection { get; }
+    internal bool SupportsIntonerLayouts => Connection.ServerCapabilities.IntonerLayouts is { Supported: true, Enabled: true };
     internal ServerStorage Server { get; }
     internal JwtIdentifier Identifier { get; }
     internal ServiceRoute Route { get; }
     public CancellationToken Lifetime => _lifetime;
+
+    internal TemporarySyncSourceCapabilitiesDto? GetTemporarySyncCapability(TemporarySyncSource source)
+    {
+        if (Connection.ServerCapabilities.TemporarySync is not { Supported: true } capabilities)
+            return null;
+
+        foreach (var capability in capabilities.Sources)
+            if (capability.Source == source && capability is { MaxObservedPeers: > 0, ClaimTtlSeconds: > 0 })
+                return capability;
+
+        return null;
+    }
 
     internal async Task SendAsync(string methodName, object?[] args, CancellationToken cancellationToken)
     {

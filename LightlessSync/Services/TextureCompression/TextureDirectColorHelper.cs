@@ -1,19 +1,41 @@
-using System.Runtime.InteropServices;
 using OtterTex;
+using System.Runtime.InteropServices;
+using System.Runtime.Intrinsics;
+using System.Runtime.Intrinsics.X86;
 
 namespace LightlessSync.Services.TextureCompression;
 
+// The BC7F encoder uses these values in its native API.
 internal enum TextureDirectColorLayout
 {
-    Rgba32,
-    Bgra32,
-    Bgrx32,
+    Rgba32 = 0,
+    Bgra32 = 1,
+    Bgrx32 = 2,
 }
 
 internal static class TextureDirectColorHelper
 {
     public static bool IsDirect32BitFormat(DXGIFormat format)
         => TryGetDirect32BitLayout(format, out _);
+
+    public static ScratchImage ConvertToRgba(ScratchImage source, CancellationToken token)
+    {
+        token.ThrowIfCancellationRequested();
+        if (Bc7FNativeModule.TryDecodeBc7(source, token) is { } decoded)
+            return decoded;
+
+        ScratchImage? rgba = null;
+        try
+        {
+            source.GetRGBA(out rgba).ThrowIfError();
+            return rgba;
+        }
+        catch
+        {
+            rgba?.Dispose();
+            throw;
+        }
+    }
 
     public static bool TryGetDirect32BitLayout(DXGIFormat format, out TextureDirectColorLayout layout)
     {
@@ -34,48 +56,29 @@ internal static class TextureDirectColorHelper
         }
     }
 
-    public static uint[] PackToRgbaWords(ReadOnlySpan<byte> sourcePixels, DXGIFormat format)
+    internal static void ConvertBgrRow(ReadOnlySpan<uint> source, Span<uint> destination, TextureDirectColorLayout layout)
     {
-        if (!TryGetDirect32BitLayout(format, out var layout))
+        destination = destination[..source.Length];
+        uint alpha = layout == TextureDirectColorLayout.Bgrx32 ? 0xFF000000u : 0;
+        int x = 0;
+        if (Ssse3.IsSupported)
         {
-            throw new InvalidOperationException($"Direct 32-bit texture format {format} is not supported.");
+            var order = Vector128.Create((byte)2, 1, 0, 3, 6, 5, 4, 7, 10, 9, 8, 11, 14, 13, 12, 15);
+            var opaque = Vector128.Create(alpha);
+            ref uint input = ref MemoryMarshal.GetReference(source);
+            ref uint output = ref MemoryMarshal.GetReference(destination);
+            for (; x <= source.Length - Vector128<uint>.Count; x += Vector128<uint>.Count)
+            {
+                var pixel = Vector128.LoadUnsafe(ref input, (uint)x);
+                var rgba = Ssse3.Shuffle(pixel.AsByte(), order).AsUInt32() | opaque;
+                rgba.StoreUnsafe(ref output, (uint)x);
+            }
         }
 
-        return PackToRgbaWords(sourcePixels, layout);
-    }
-
-    private static uint[] PackToRgbaWords(ReadOnlySpan<byte> sourcePixels, TextureDirectColorLayout layout)
-    {
-        const int bytesPerPixel = 4;
-        if (sourcePixels.Length % bytesPerPixel != 0)
+        for (; x < source.Length; ++x)
         {
-            throw new InvalidOperationException("Direct color buffer length must be divisible by 4.");
+            uint pixel = source[x];
+            destination[x] = alpha | (pixel & 0xFF00FF00u) | ((pixel & 0x00FF0000u) >> 16) | ((pixel & 0x000000FFu) << 16);
         }
-
-        var pixelCount = sourcePixels.Length / bytesPerPixel;
-        var packed = new uint[pixelCount];
-
-        if (layout == TextureDirectColorLayout.Rgba32)
-        {
-            sourcePixels.CopyTo(MemoryMarshal.AsBytes(packed.AsSpan()));
-            return packed;
-        }
-
-        for (var i = 0; i < pixelCount; i++)
-        {
-            var byteOffset = i * bytesPerPixel;
-            var blue = sourcePixels[byteOffset];
-            var green = sourcePixels[byteOffset + 1];
-            var red = sourcePixels[byteOffset + 2];
-            var alpha = layout == TextureDirectColorLayout.Bgrx32
-                ? byte.MaxValue
-                : sourcePixels[byteOffset + 3];
-            packed[i] = red
-                | ((uint)green << 8)
-                | ((uint)blue << 16)
-                | ((uint)alpha << 24);
-        }
-
-        return packed;
     }
 }

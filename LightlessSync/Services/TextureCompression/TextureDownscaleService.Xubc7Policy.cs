@@ -17,7 +17,7 @@ namespace LightlessSync.Services.TextureCompression
                     return sourcePath;
 
             var (_, kind) = SelectTextureMap(gamePaths, sourcePath);
-            return GetPreferredPath(hash, sourcePath, kind, allowDownscale);
+            return GetPreferredPath(hash, sourcePath, kind, allowDownscale: true);
         }
 
         internal (string GamePath, TextureMapKind MapKind) SelectTextureMap(IReadOnlyList<string> paths, string sourcePath)
@@ -25,9 +25,10 @@ namespace LightlessSync.Services.TextureCompression
             if (paths.Count == 0)
                 return (string.Empty, TextureMapKind.Unknown);
 
-            var kind = _textureMetadataHelper.DetermineMapKind(paths[0], sourcePath);
+            var lookup = _textureMetadataHelper.ForTexture(sourcePath);
+            var kind = lookup.DetermineMapKind(paths[0]);
             for (int i = 1; i < paths.Count; i++)
-                if (kind == TextureMapKind.Unknown || _textureMetadataHelper.DetermineMapKind(paths[i], sourcePath) != kind)
+                if (kind == TextureMapKind.Unknown || lookup.DetermineMapKind(paths[i]) != kind)
                     return (sourcePath, TextureMapKind.Unknown);
 
             return (paths[0], kind);
@@ -43,7 +44,7 @@ namespace LightlessSync.Services.TextureCompression
             {
                 if (kind == TextureMapKind.Unknown)
                     return sourcePath;
-                output = CaptureXubc7DownscaleOutput(hash, sourcePath, kind);
+                output = CaptureManagedXubc7DownscaleOutput(hash, sourcePath, kind);
                 if (!output.HasValue)
                     return sourcePath;
             }
@@ -53,7 +54,7 @@ namespace LightlessSync.Services.TextureCompression
                     () => Path.Combine(GetCacheRoot(), FolderName, output.Value.CacheKey + ".tex"))
                 : GetPreferredPath(hash, sourcePath);
             return CachePathUtils.LocalPathComparer.Equals(candidate, sourcePath)
-                || !IsCurrentDownscaledTexture(sourcePath, candidate, kind, allowDownscale, output)
+                || !IsCurrentDownscaledTexture(sourcePath, candidate, kind, capturedOutput: output)
                     ? sourcePath
                     : candidate;
         }
@@ -78,6 +79,14 @@ namespace LightlessSync.Services.TextureCompression
             Xubc7DownscaleOutput? capturedOutput = null)
         {
             if (!source.IsSupported2D || !output.IsSupported2D)
+                return false;
+            if (capturedOutput is { SourcePolicy.PreserveFormat: true } preserved)
+            {
+                int firstMip = SelectAuthoredMip(preserved, source);
+                return firstMip > 0 && source.Format == output.Format && output.MipLevels == source.MipLevels - firstMip
+                    && output.Width == Math.Max(1, source.Width >> firstMip) && output.Height == Math.Max(1, source.Height >> firstMip);
+            }
+            if (mapKind == TextureMapKind.Index && source.Format != TexFile.TextureFormat.BC7 && output.Format == TexFile.TextureFormat.BC7)
                 return false;
 
             PlayerPerformanceConfig config = _playerPerformanceConfigService.Current;
@@ -112,8 +121,12 @@ namespace LightlessSync.Services.TextureCompression
         }
 
         internal Xubc7DownscaleOutput? CaptureXubc7DownscaleOutput(string hash, string sourcePath, TextureMapKind kind)
+            => TextureDerivedCacheService.IsXubc7Path(sourcePath, _configService.Current.CacheFolder)
+                ? CaptureManagedXubc7DownscaleOutput(hash, sourcePath, kind) : null;
+
+        private Xubc7DownscaleOutput? CaptureManagedXubc7DownscaleOutput(string hash, string sourcePath, TextureMapKind kind)
         {
-            if (!TextureDerivedCacheService.TryGetOutputPolicy(hash, sourcePath, _configService.Current.CacheFolder, out var sourcePolicy))
+            if (!Xubc7TextureCacheKey.TryParseConvertedFileName(hash, Path.GetFileName(sourcePath.AsSpan()), out var sourcePolicy))
                 return null;
 
             PlayerPerformanceConfig config = _playerPerformanceConfigService.Current;
@@ -124,16 +137,21 @@ namespace LightlessSync.Services.TextureCompression
             return new Xubc7DownscaleOutput(cacheKey, sourcePolicy, kind, enabled, uncompressedOnly, maxDimension);
         }
 
+        private static int SelectAuthoredMip(in Xubc7DownscaleOutput output, in TexHeaderInfo header)
+            => output.EnableDownscale && (!output.UncompressedOnly || !IsBlockCompressedFormat(header.Format))
+                ? Xubc7TextureDecodePipeline.SelectFirstMip(header.Width, header.Height, header.MipLevels, output.MaxDimension)
+                : 0;
+
         internal static IEnumerable<string> EnumerateDownscaledCachePaths(string cacheFolder, string hash)
             => ManagedAssetPathUtils.EnumerateTextureCachePaths(Path.Combine(cacheFolder, FolderName),
                 FileCacheKey.NormalizeHash(hash), Xubc7TextureCacheKey.GetOptimizedVariantPrefix(hash));
 
-        internal Xubc7TextureOutputSettings CaptureXubc7OutputSettings(bool allowDownscale = true)
-            => Xubc7TextureOutputSettings.Capture(_playerPerformanceConfigService.Current, allowDownscale);
-
-        internal Xubc7TextureOutputPolicy ResolveXubc7OutputPolicy(
-            Xubc7TextureOutputSettings settings, IEnumerable<string> gamePaths)
-            => settings.Resolve(gamePaths, gamePath => _textureMetadataHelper.DetermineMapKind(gamePath));
+        internal Func<IReadOnlyList<string>, Xubc7TextureOutputPolicy?> CaptureXubc7OutputPolicy(bool allowDownscale = true)
+        {
+            var settings = Xubc7TextureOutputSettings.Capture(_playerPerformanceConfigService.Current, allowDownscale);
+            Func<string, TextureMapKind> determineMapKind = _textureMetadataHelper.DetermineMapKind;
+            return paths => settings.Resolve(paths, determineMapKind);
+        }
     }
 
     internal readonly record struct Xubc7DownscaleOutput(

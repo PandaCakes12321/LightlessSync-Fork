@@ -92,19 +92,11 @@ public sealed class PairOptimizationService : IHostedService, IDisposable
                     return;
                 }
 
-                StartPairAssetReprocessCore(
-                    pairIdent,
-                    targets,
-                    textureOptimizationsEnabled,
-                    modelOptimizationsEnabled);
+                StartPairAssetReprocessCore(pairIdent, targets);
             });
     }
 
-    private void StartPairAssetReprocessCore(
-        PairUniqueIdentifier pairIdent,
-        PairAssetOptimizationTargets targets,
-        bool textureOptimizationsEnabled,
-        bool modelOptimizationsEnabled)
+    private void StartPairAssetReprocessCore(PairUniqueIdentifier pairIdent, PairAssetOptimizationTargets targets)
     {
         var manualWorkQueued = false;
         var completionStatus = "completed";
@@ -116,38 +108,24 @@ public sealed class PairOptimizationService : IHostedService, IDisposable
 
         try
         {
-            SetPairOptimizationOverrideState(
-                pairIdent,
-                targets,
-                textureOptimizationsEnabled,
-                modelOptimizationsEnabled,
-                useOriginal: false);
-
-            if (textureOptimizationsEnabled)
-                _textureDownscaleService.SetDownscaleSuppressed(targets.Textures.Select(static target => target.Hash), suppressed: false);
-
-            if (modelOptimizationsEnabled)
-                _modelDecimationService.SetDecimationSuppressed(targets.Models.Select(static target => target.Hash), suppressed: false);
+            SetPairOptimizationOverrideState(pairIdent, targets, useOriginal: false);
 
             var scheduled = _assetOptimizationScheduler.Schedule(
                 targets,
-                textureOptimizationsEnabled,
-                modelOptimizationsEnabled,
                 forceRebuild: true,
-                skipTexture: null,
-                skipModel: null,
+                originalAssets: null,
                 priority: AssetProcessingPriority.Background,
                 cancellationToken: _optimizationQueueCts.Token);
 
-            if (scheduled.TextureHashes.Count == 0 && scheduled.ModelHashes.Count == 0)
+            if (scheduled.TextureWork.Count == 0 && scheduled.ModelWork.Count == 0)
             {
                 if (scheduled.MissingTextureSources > 0 || scheduled.MissingModelSources > 0)
                 {
                     _logger.LogDebug(
                         "Manual pair reprocess for {PairIdent} found missing local sources (textures: {MissingTextures}, models: {MissingModels}); requesting reapply to redownload originals.",
                         pairIdent,
-                        scheduled.MissingTextureSources > 0,
-                        scheduled.MissingModelSources > 0);
+                        scheduled.MissingTextureSources,
+                        scheduled.MissingModelSources);
                     ReapplyPair(pairIdent);
                     completionStatus = "completed (reapply only)";
                 }
@@ -159,10 +137,7 @@ public sealed class PairOptimizationService : IHostedService, IDisposable
                 return;
             }
 
-            manualWorkQueued = EnqueueOptimizationWork(new PairOptimizationWorkItem(
-                pairIdent,
-                scheduled.TextureHashes.ToList(),
-                scheduled.ModelHashes.ToList()));
+            manualWorkQueued = EnqueueOptimizationWork(pairIdent, scheduled);
             if (!manualWorkQueued)
             {
                 completionStatus = "canceled";
@@ -187,7 +162,7 @@ public sealed class PairOptimizationService : IHostedService, IDisposable
         }
     }
 
-    private bool EnqueueOptimizationWork(PairOptimizationWorkItem workItem)
+    private bool EnqueueOptimizationWork(PairUniqueIdentifier pairIdent, PairAssetOptimizationScheduleResult scheduled)
     {
         if (!CanProcessPair())
         {
@@ -196,7 +171,7 @@ public sealed class PairOptimizationService : IHostedService, IDisposable
 
         while (true)
         {
-            var accumulator = _pendingOptimizationWork.GetOrAdd(workItem.PairIdent, _ => new PairOptimizationAccumulator());
+            var accumulator = _pendingOptimizationWork.GetOrAdd(pairIdent, static _ => new PairOptimizationAccumulator());
             var retryWithNewAccumulator = false;
             bool shouldQueue;
             lock (accumulator.SyncRoot)
@@ -208,8 +183,10 @@ public sealed class PairOptimizationService : IHostedService, IDisposable
                 }
                 else
                 {
-                    accumulator.TextureHashes.UnionWith(workItem.TextureHashes);
-                    accumulator.ModelHashes.UnionWith(workItem.ModelHashes);
+                    foreach (var work in scheduled.TextureWork)
+                        accumulator.TextureHashes.Add(work.Hash);
+                    foreach (var work in scheduled.ModelWork)
+                        accumulator.ModelHashes.Add(work.Hash);
 
                     shouldQueue = !accumulator.IsQueued && !accumulator.IsProcessing;
                     if (shouldQueue)
@@ -221,7 +198,7 @@ public sealed class PairOptimizationService : IHostedService, IDisposable
 
             if (retryWithNewAccumulator)
             {
-                TryRemoveAccumulatorEntry(workItem.PairIdent, accumulator);
+                TryRemoveAccumulatorEntry(pairIdent, accumulator);
                 continue;
             }
 
@@ -230,17 +207,17 @@ public sealed class PairOptimizationService : IHostedService, IDisposable
                 return true;
             }
 
-            if (_optimizationQueue.Writer.TryWrite(workItem.PairIdent))
+            if (_optimizationQueue.Writer.TryWrite(pairIdent))
             {
                 return true;
             }
 
-            if (_setupWork.TryRun(_ => EnqueueOptimizationWorkAsync(workItem.PairIdent), out _))
+            if (_setupWork.TryRun(_ => EnqueueOptimizationWorkAsync(pairIdent), out _))
             {
                 return true;
             }
 
-            CancelPendingOptimizationWork(workItem.PairIdent);
+            CancelPendingOptimizationWork(pairIdent);
             return false;
         }
     }
@@ -363,15 +340,9 @@ public sealed class PairOptimizationService : IHostedService, IDisposable
 
                 try
                 {
-                    if (textureHashes.Count > 0)
-                    {
-                        await _textureDownscaleService.WaitForPendingJobsAsync(textureHashes, optimizationToken).ConfigureAwait(false);
-                    }
-
-                    if (modelHashes.Count > 0)
-                    {
-                        await _modelDecimationService.WaitForPendingJobsAsync(modelHashes, optimizationToken).ConfigureAwait(false);
-                    }
+                    await _assetOptimizationScheduler.WaitForJobsAsync(
+                        textureHashes.Count == 0 ? null : textureHashes,
+                        modelHashes.Count == 0 ? null : modelHashes, optimizationToken).ConfigureAwait(false);
                 }
                 catch (OperationCanceledException) when (optimizationToken.IsCancellationRequested && !queueToken.IsCancellationRequested)
                 {
@@ -509,19 +480,11 @@ public sealed class PairOptimizationService : IHostedService, IDisposable
                     return;
                 }
 
-                RestorePairOriginalAssetsCore(
-                    pairIdent,
-                    targets,
-                    textureOptimizationsEnabled,
-                    modelOptimizationsEnabled);
+                RestorePairOriginalAssetsCore(pairIdent, targets);
             });
     }
 
-    private void RestorePairOriginalAssetsCore(
-        PairUniqueIdentifier pairIdent,
-        PairAssetOptimizationTargets targets,
-        bool textureOptimizationsEnabled,
-        bool modelOptimizationsEnabled)
+    private void RestorePairOriginalAssetsCore(PairUniqueIdentifier pairIdent, PairAssetOptimizationTargets targets)
     {
         if (!CanProcessPair())
         {
@@ -530,47 +493,35 @@ public sealed class PairOptimizationService : IHostedService, IDisposable
 
         try
         {
-            SetPairOptimizationOverrideState(
-                pairIdent,
-                targets,
-                textureOptimizationsEnabled,
-                modelOptimizationsEnabled,
-                useOriginal: true);
+            SetPairOptimizationOverrideState(pairIdent, targets, useOriginal: true);
+            var sharedTextures = 0;
+            var sharedModels = 0;
 
-            if (textureOptimizationsEnabled)
+            foreach (var target in targets.Textures)
             {
-                foreach (var hash in targets.Textures.Select(static target => target.Hash))
+                if (IsProcessedAssetReferencedByOtherPair(pairIdent, target.Hash, isTextureAsset: true))
                 {
-                    if (!CanDeleteProcessedTextureForPair(pairIdent, hash))
-                    {
-                        _logger.LogDebug(
-                            "Skipping processed texture deletion for {Hash} while restoring originals for {PairIdent}; another pair still references processed assets for this hash.",
-                            hash,
-                            pairIdent);
-                        continue;
-                    }
-
-                    _textureDownscaleService.TryClearDownscaledTexture(hash, deleteFile: true);
+                    sharedTextures++;
+                    continue;
                 }
+
+                _textureDownscaleService.TryClearDownscaledTexture(target.Hash, deleteFile: true);
             }
 
-            if (modelOptimizationsEnabled)
+            foreach (var target in targets.Models)
             {
-                foreach (var hash in targets.Models.Select(static target => target.Hash))
+                if (IsProcessedAssetReferencedByOtherPair(pairIdent, target.Hash, isTextureAsset: false))
                 {
-                    if (!CanDeleteProcessedModelForPair(pairIdent, hash))
-                    {
-                        _logger.LogDebug(
-                            "Skipping processed model deletion for {Hash} while restoring originals for {PairIdent}; another pair still references processed assets for this hash.",
-                            hash,
-                            pairIdent);
-                        continue;
-                    }
-
-                    _modelDecimationService.TryClearDecimatedModel(hash, deleteFile: true);
+                    sharedModels++;
+                    continue;
                 }
+
+                _modelDecimationService.TryClearDecimatedModel(target.Hash, deleteFile: true);
             }
 
+            if ((sharedTextures | sharedModels) != 0 && _logger.IsEnabled(LogLevel.Debug))
+                _logger.LogDebug("Retained processed assets shared by other pairs while restoring originals for {pair} (textures={textures}, models={models})",
+                    pairIdent, sharedTextures, sharedModels);
             ReapplyPair(pairIdent);
         }
         catch (OperationCanceledException) when (_optimizationQueueCts.IsCancellationRequested)
@@ -618,7 +569,7 @@ public sealed class PairOptimizationService : IHostedService, IDisposable
             return false;
         }
 
-        targets = _assetOptimizationScheduler.CollectTargets(data, includeTextures, includeModels);
+        targets = PairAssetOptimizationTargets.Collect(data, includeTextures, includeModels);
         if (targets.Textures.Count > 0 || targets.Models.Count > 0)
         {
             return true;
@@ -627,7 +578,7 @@ public sealed class PairOptimizationService : IHostedService, IDisposable
         var fallbackData = _pairManager.GetPairByUID(pairIdent.UserId)?.LastReceivedCharacterData;
         if (fallbackData is not null && !ReferenceEquals(fallbackData, data))
         {
-            targets = _assetOptimizationScheduler.CollectTargets(fallbackData, includeTextures, includeModels);
+            targets = PairAssetOptimizationTargets.Collect(fallbackData, includeTextures, includeModels);
             if (targets.Textures.Count > 0 || targets.Models.Count > 0)
             {
                 _logger.LogDebug(
@@ -682,8 +633,6 @@ public sealed class PairOptimizationService : IHostedService, IDisposable
     private void SetPairOptimizationOverrideState(
         PairUniqueIdentifier pairIdent,
         PairAssetOptimizationTargets targets,
-        bool textureOptimizationsEnabled,
-        bool modelOptimizationsEnabled,
         bool useOriginal)
     {
         if (!CanProcessPair())
@@ -691,38 +640,14 @@ public sealed class PairOptimizationService : IHostedService, IDisposable
             return;
         }
 
-        if (textureOptimizationsEnabled)
-        {
-            _textureDownscaleService.SetDownscaleSuppressed(targets.Textures.Select(static target => target.Hash), suppressed: false);
-        }
-
-        if (modelOptimizationsEnabled)
-        {
-            _modelDecimationService.SetDecimationSuppressed(targets.Models.Select(static target => target.Hash), suppressed: false);
-        }
-
-        var pair = _pairManager.GetPairByUID(pairIdent.UserId);
-        if (pair is null)
-        {
-            return;
-        }
-
-        if (textureOptimizationsEnabled)
-        {
-            pair.SetUseOriginalTextureOverrides(targets.Textures.Select(static target => target.Hash), useOriginal);
-        }
-
-        if (modelOptimizationsEnabled)
-        {
-            pair.SetUseOriginalModelOverrides(targets.Models.Select(static target => target.Hash), useOriginal);
-        }
+        var textures = targets.Textures.Select(static target => target.Hash);
+        var models = targets.Models.Select(static target => target.Hash);
+        if (targets.Textures.Count > 0)
+            _textureDownscaleService.SetDownscaleSuppressed(textures, suppressed: false);
+        if (targets.Models.Count > 0)
+            _modelDecimationService.SetDecimationSuppressed(models, suppressed: false);
+        _pairManager.GetPairByUID(pairIdent.UserId)?.SetOriginalAssetOverrides(textures, models, useOriginal);
     }
-
-    private bool CanDeleteProcessedTextureForPair(PairUniqueIdentifier pairIdent, string hash)
-        => !IsProcessedAssetReferencedByOtherPair(pairIdent, hash, isTextureAsset: true);
-
-    private bool CanDeleteProcessedModelForPair(PairUniqueIdentifier pairIdent, string hash)
-        => !IsProcessedAssetReferencedByOtherPair(pairIdent, hash, isTextureAsset: false);
 
     private bool IsProcessedAssetReferencedByOtherPair(PairUniqueIdentifier currentPairIdent, string hash, bool isTextureAsset)
     {
@@ -843,11 +768,6 @@ public sealed class PairOptimizationService : IHostedService, IDisposable
     {
         ShutdownAsync().GetAwaiter().GetResult();
     }
-
-    private readonly record struct PairOptimizationWorkItem(
-        PairUniqueIdentifier PairIdent,
-        IReadOnlyList<string> TextureHashes,
-        IReadOnlyList<string> ModelHashes);
 
     private sealed class PairOptimizationAccumulator
     {

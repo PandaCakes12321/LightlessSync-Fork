@@ -191,8 +191,13 @@ public partial class FileTransferOrchestrator
             throw new InvalidDataException("Download plan response has an unsupported content type.");
         using CancellationTokenSource lifetime = CancellationTokenSource.CreateLinkedTokenSource(token, connection.Session.Lifetime);
         using FileHttpResponseReader.BufferedContent payload = await FileHttpResponseReader.ReadAsync(response, DownloadPlanDto.MaximumBytes, lifetime.Token).ConfigureAwait(false);
-        DownloadPlanDto plan = DownloadPlanDto.Deserialize(payload.Payload);
-        if (!string.Equals(plan.Format, GetDownloadFormat(connection), StringComparison.Ordinal))
+        return DecodeDownloadPlan(payload.Payload, GetDownloadFormat(connection));
+    }
+
+    internal static DownloadPlanDto DecodeDownloadPlan(ReadOnlyMemory<byte> payload, string format)
+    {
+        DownloadPlanDto plan = DownloadPlanDto.Deserialize(payload);
+        if (!string.Equals(plan.Format, format, StringComparison.Ordinal))
             throw new InvalidDataException("Download plan uses an unexpected file format.");
         return plan;
     }

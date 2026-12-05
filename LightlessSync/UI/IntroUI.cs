@@ -57,6 +57,8 @@ namespace LightlessSync.UI
             ShowCloseButton = false;
             RespectCloseHotkey = false;
             Flags = ImGuiWindowFlags.AlwaysAutoResize | ImGuiWindowFlags.NoResize | ImGuiWindowFlags.NoCollapse | ImGuiWindowFlags.NoScrollbar;
+            Size = new Vector2(440, 0);
+            SizeCondition = ImGuiCond.Always;
             SubscribeUi<SwitchToMainUiMessage>(_ => IsOpen = false);
             SubscribeUi<SwitchToIntroUiMessage>(_ =>
             {
@@ -95,9 +97,8 @@ namespace LightlessSync.UI
 
         public override void PreDraw()
         {
+            base.PreDraw();
             _setupStyle = new SetupStyle(_uiShared);
-            float scale = ImGuiHelpers.GlobalScale;
-            ImGui.SetNextWindowSize(new Vector2(440 * scale, 0));
         }
 
         public override void PostDraw()

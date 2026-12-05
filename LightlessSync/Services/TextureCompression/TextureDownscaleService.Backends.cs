@@ -196,14 +196,7 @@ public sealed partial class TextureDownscaleService
             return;
         }
 
-        var mutableTexturePath = await ManagedAssetPathUtils.ResolveMutableManagedPathAsync(
-                _fileCacheManager,
-                hash,
-                texturePath,
-                "tex",
-                cancellationToken,
-                attempts: 1)
-            .ConfigureAwait(false);
+        var mutableTexturePath = ResolveManagedTexturePath(hash, texturePath, cancellationToken);
         if (string.IsNullOrWhiteSpace(mutableTexturePath))
         {
             _logger.LogDebug(
@@ -346,6 +339,12 @@ public sealed partial class TextureDownscaleService
 
     private static bool IsIndexMap(TextureMapKind kind)
         => kind == TextureMapKind.Index;
+
+    private string? ResolveManagedTexturePath(string hash, string path, CancellationToken token)
+    {
+        token.ThrowIfCancellationRequested();
+        return _fileCacheManager.ResolveMutableManagedPath(hash, path, "tex");
+    }
 
     private async Task<bool> TryFinalizeDownscaledScratchAsync(
         string hash,
@@ -681,7 +680,7 @@ public sealed partial class TextureDownscaleService
             cancellationToken.ThrowIfCancellationRequested();
             if (source.Meta.Format.IsCompressed())
             {
-                source.GetRGBA(out decoded).ThrowIfError();
+                decoded = TextureDirectColorHelper.ConvertToRgba(source, cancellationToken);
             }
             cancellationToken.ThrowIfCancellationRequested();
             var flags = FilterFlags.ForceNonWIC | FilterFlags.SeparateAlpha;

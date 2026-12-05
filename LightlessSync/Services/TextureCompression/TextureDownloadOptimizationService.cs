@@ -5,6 +5,7 @@ using LightlessSync.WebAPI.Files.Models;
 using Microsoft.Extensions.Logging;
 using System.Collections.Concurrent;
 using System.Collections.ObjectModel;
+using System.Runtime.InteropServices;
 
 namespace LightlessSync.Services.TextureCompression;
 
@@ -34,20 +35,8 @@ public sealed class TextureDownloadOptimizationService
     internal bool HasEnabledTextureProcessing
         => _downscaleService.HasEnabledTextureProcessing;
 
-    internal Func<IEnumerable<string>, Xubc7TextureOutputPolicy> CaptureOutputPolicy(bool allowDownscale)
-    {
-        var settings = _downscaleService.CaptureXubc7OutputSettings(allowDownscale);
-        return settings.AllowPartial ? paths => _downscaleService.ResolveXubc7OutputPolicy(settings, paths)
-            : static _ => Xubc7TextureOutputPolicy.Full;
-    }
-
-    internal string? ResolveCachedTexture(string hash, Xubc7TextureOutputPolicy policy)
-    {
-        var entry = _fileCacheManager.GetDownloadFileByHash(hash, DownloadAssetKind.Texture);
-        if (entry is not null)
-            return _derivedCacheService.GetPreferredPath(hash, entry.ResolvedFilepath, policy);
-        return _derivedCacheService.TryGetExistingXubc7Path(hash, policy, out var path) ? path : null;
-    }
+    internal Func<IReadOnlyList<string>, Xubc7TextureOutputPolicy?> CaptureOutputPolicy(bool allowDownscale)
+        => _downscaleService.CaptureXubc7OutputPolicy(allowDownscale);
 
     internal IReadOnlyList<string> TrackStoredMaterial(string gamePath, string filePath)
         => _downscaleService.TrackStoredMaterial(gamePath, filePath);
@@ -70,21 +59,14 @@ public sealed class TextureDownloadOptimizationService
         CancellationToken token,
         string source)
     {
-        PendingTextureReference? pending = PendingTextureReference.Create(hash, filePath, gamePaths, source);
-
-        if (pending is null)
+        if (CollectTexturePaths(gamePaths) is not { } paths)
             return false;
 
-        var (selectedGamePath, mapKind) = _downscaleService.SelectTextureMap(pending.Value.GamePaths, filePath);
-        var decision = _downscaleService.EvaluateScheduleDecision(hash, filePath, selectedGamePath, mapKind);
-        if (!decision.ShouldSchedule)
-            return false;
-
-        _downscaleService.ScheduleDownscale(hash, filePath, selectedGamePath, decision.MapKind, preserveOriginal, token, priority);
-        return true;
+        var (selectedGamePath, mapKind) = _downscaleService.SelectTextureMap(paths, filePath);
+        return ScheduleTexture(hash, filePath, selectedGamePath, mapKind, priority, token, source, preserveOriginal);
     }
 
-    private void ScheduleTexture(
+    private bool ScheduleTexture(
         string hash,
         string filePath,
         string gamePath,
@@ -92,27 +74,19 @@ public sealed class TextureDownloadOptimizationService
         AssetProcessingPriority priority,
         CancellationToken token,
         string source,
+        bool? preserveOriginal = null,
         TextureDownscaleService.DownloadCompression? download = null)
     {
-        if (!AssetPathClassifier.IsTexturePath(gamePath))
-            return;
-
         var decision = _downscaleService.EvaluateScheduleDecision(hash, filePath, gamePath, mapKindOverride);
         if (decision.ShouldSchedule)
         {
             if (download is not null)
-            {
                 download.Schedule(hash, filePath, gamePath, decision.MapKind, priority, token);
-                return;
-            }
-            _downscaleService.ScheduleDownscale(
-                hash,
-                filePath,
-                gamePath,
-                decision.MapKind,
-                token,
-                priority);
-            return;
+            else if (preserveOriginal is { } preserve)
+                _downscaleService.ScheduleDownscale(hash, filePath, gamePath, decision.MapKind, preserve, token, priority);
+            else
+                _downscaleService.ScheduleDownscale(hash, filePath, gamePath, decision.MapKind, token, priority);
+            return true;
         }
 
         if (_logger.IsEnabled(LogLevel.Debug))
@@ -124,24 +98,26 @@ public sealed class TextureDownloadOptimizationService
                 decision.Reason,
                 decision.Kind);
         }
+        return false;
     }
 
-    internal bool TryResolveTextureSourcePath(string hash, Xubc7TextureOutputPolicy policy, out string path)
+    internal bool TryResolveTextureSourcePath(string hash, Xubc7TextureOutputPolicy? policy, out string path)
     {
         path = string.Empty;
-        if (string.IsNullOrWhiteSpace(hash))
+        if (policy is not { } requested || string.IsNullOrWhiteSpace(hash))
             return false;
 
-        var cachePath = _fileCacheManager.GetCacheFilePath(hash, "tex");
-        var preferredPath = _derivedCacheService.GetPreferredPath(hash, cachePath, policy);
-        if (!string.IsNullOrWhiteSpace(preferredPath)
-            && _derivedCacheService.IsCompatibleSourcePath(hash, preferredPath, policy) && File.Exists(preferredPath))
+        if (_derivedCacheService.FindPreferredXubc7Path(hash, requested) is { } derivedPath)
         {
-            path = preferredPath;
+            path = derivedPath;
             return true;
         }
 
-        if (!File.Exists(cachePath))
+        if (requested.PreserveFormat)
+            return false;
+
+        var cachePath = _fileCacheManager.GetCacheFilePath(hash, "tex");
+        if (!_derivedCacheService.IsCompatibleSourcePath(hash, cachePath, policy) || !File.Exists(cachePath))
             return false;
 
         path = cachePath;
@@ -152,26 +128,27 @@ public sealed class TextureDownloadOptimizationService
         IEnumerable<FileReplacementData> replacements, IReadOnlyDictionary<string, DownloadAssetRequest> assets, out Dictionary<string, string[]> texturePathsByHash)
     {
         Dictionary<string, List<string>> lookup = new(StringComparer.OrdinalIgnoreCase);
-        Dictionary<string, HashSet<string>> pathsByHash = new(StringComparer.OrdinalIgnoreCase);
+        Dictionary<string, DistinctGamePaths> pathsByHash = new(StringComparer.OrdinalIgnoreCase);
         foreach (var replacement in replacements)
         {
             if (replacement is null || string.IsNullOrWhiteSpace(replacement.Hash)
-                || !assets.TryGetValue(replacement.Hash, out var asset) || !asset.CanUseXubc7)
+                || !assets.TryGetValue(replacement.Hash, out var asset) || !asset.CanOptimizeTexture)
                 continue;
 
-            if (!pathsByHash.TryGetValue(replacement.Hash, out var hashPaths))
-                pathsByHash[replacement.Hash] = hashPaths = new(StringComparer.OrdinalIgnoreCase);
+            ref var paths = ref CollectionsMarshal.GetValueRefOrAddDefault(pathsByHash, replacement.Hash, out _);
             foreach (var gamePath in replacement.GamePaths ?? [])
             {
                 if (!string.IsNullOrWhiteSpace(gamePath))
-                    hashPaths.Add(gamePath);
+                    paths.Add(gamePath);
             }
         }
 
-        texturePathsByHash = pathsByHash.ToDictionary(static entry => entry.Key, static entry => entry.Value.ToArray(), StringComparer.OrdinalIgnoreCase);
-        foreach (var (hash, paths) in texturePathsByHash)
+        texturePathsByHash = new(pathsByHash.Count, StringComparer.OrdinalIgnoreCase);
+        foreach (var (hash, paths) in pathsByHash)
         {
-            foreach (var path in paths)
+            string[] aliases = paths.ToArray();
+            texturePathsByHash.Add(hash, aliases);
+            foreach (var path in aliases)
             {
                 var normalized = TextureMapKindResolver.NormalizeLookupPath(path);
                 if (string.IsNullOrEmpty(normalized))
@@ -187,19 +164,26 @@ public sealed class TextureDownloadOptimizationService
 
     internal void SchedulePendingTexture(
         PendingTextureReference pending,
-        Xubc7TextureOutputPolicy policy,
+        Xubc7TextureOutputPolicy? policy,
         AssetProcessingPriority priority,
         CancellationToken token,
         TextureDownscaleService.DownloadCompression? download = null)
     {
-        var sourcePath = TryResolveTextureSourcePath(pending.Hash, policy, out var resolvedPath)
-            ? resolvedPath
-            : pending.FilePath;
-        if (!_derivedCacheService.IsCompatibleSourcePath(pending.Hash, sourcePath, policy))
+        if (policy is not { } requested)
             return;
 
+        if (!TryResolveTextureSourcePath(pending.Hash, policy, out var sourcePath))
+        {
+            if (requested.PreserveFormat && !TextureDerivedCacheService.IsXubc7Path(pending.FilePath, _fileCacheManager.CacheFolder))
+                return;
+            sourcePath = pending.FilePath;
+            if (!_derivedCacheService.IsCompatibleSourcePath(pending.Hash, sourcePath, policy))
+                return;
+        }
+
         var (gamePath, mapKind) = _downscaleService.SelectTextureMap(pending.GamePaths, sourcePath);
-        ScheduleTexture(pending.Hash, sourcePath, gamePath, mapKind, priority, token, pending.Source, download);
+        if (AssetPathClassifier.IsTexturePath(gamePath))
+            ScheduleTexture(pending.Hash, sourcePath, gamePath, mapKind, priority, token, pending.Source, download: download);
     }
 
     internal TextureDownscaleService.DownloadCompression? TryBeginDownload(string hash, string[] paths, CancellationToken token)
@@ -214,31 +198,35 @@ public sealed class TextureDownloadOptimizationService
     internal readonly record struct PendingTextureReference(string Hash, string FilePath, string Source, string[] GamePaths)
     {
         public static PendingTextureReference? Create(string hash, string filePath, IReadOnlyCollection<string> gamePaths, string source)
+            => CollectTexturePaths(gamePaths) is { } paths ? new(hash, filePath, source, paths) : null;
+    }
+
+    private static string[]? CollectTexturePaths(IReadOnlyCollection<string> gamePaths)
+    {
+        string? firstPath = null;
+        HashSet<string>? seen = null;
+        List<string>? paths = null;
+        foreach (var path in gamePaths)
         {
-            string? firstPath = null;
-            HashSet<string>? seen = null;
-            List<string>? paths = null;
-            foreach (string gamePath in gamePaths)
+            if (AssetPathClassifier.IsEffectTexturePath(path))
+                return null;
+            if (path is null || !AssetPathClassifier.IsTexturePath(path))
+                continue;
+
+            if (firstPath is null)
             {
-                if (AssetPathClassifier.IsEffectTexturePath(gamePath))
-                    return null;
-                if (!AssetPathClassifier.IsTexturePath(gamePath))
-                    continue;
-
-                if (firstPath is null)
-                {
-                    firstPath = gamePath;
-                    continue;
-                }
-
-                seen ??= new HashSet<string>(StringComparer.OrdinalIgnoreCase) { firstPath };
-                if (seen.Add(gamePath))
-                    (paths ??= [firstPath]).Add(gamePath);
+                firstPath = path;
+                continue;
             }
 
-            return firstPath is null ? null : new PendingTextureReference(hash, filePath, source, paths?.ToArray() ?? [firstPath]);
-        }
+            if (seen is null && string.Equals(firstPath, path, StringComparison.OrdinalIgnoreCase))
+                continue;
 
+            seen ??= new(StringComparer.OrdinalIgnoreCase) { firstPath };
+            if (seen.Add(path))
+                (paths ??= [firstPath]).Add(path);
+        }
+        return firstPath is null ? null : paths?.ToArray() ?? [firstPath];
     }
 }
 
@@ -249,8 +237,8 @@ public sealed class TextureDownloadOptimizationSession
     private readonly AssetProcessingPriority _priority;
     private readonly IReadOnlyDictionary<string, DownloadAssetRequest> _assets;
     private readonly IReadOnlyDictionary<string, string[]> _texturePathsByHash;
-    private readonly ConcurrentDictionary<string, TextureDownloadOptimizationService.PendingTextureReference> _pendingTextures = new(StringComparer.OrdinalIgnoreCase);
-    private readonly ConcurrentDictionary<string, string> _pendingMaterials = new(StringComparer.OrdinalIgnoreCase);
+    private readonly ConcurrentDictionary<string, TextureDownloadOptimizationService.PendingTextureReference>? _pendingTextures;
+    private readonly ConcurrentDictionary<string, string>? _pendingMaterials;
 
     internal TextureDownloadOptimizationSession(
         TextureDownloadOptimizationService service,
@@ -272,19 +260,22 @@ public sealed class TextureDownloadOptimizationSession
             _texturePathsByHash = ReadOnlyDictionary<string, string[]>.Empty;
         }
         _assets = assets;
-        if (!IsActive)
+        if (_textureLookup.Count == 0)
             return;
 
+        _pendingTextures = new(StringComparer.OrdinalIgnoreCase);
         foreach (FileReplacementData replacement in replacements)
         {
             string? materialPath = replacement?.GamePaths?.FirstOrDefault(TextureMaterialLookupService.IsMaterialPath);
             if (materialPath is not null && !string.IsNullOrWhiteSpace(replacement!.Hash)
                 && !service.TryTrackCachedMaterial(replacement.Hash, materialPath) && assets.ContainsKey(replacement.Hash))
-                _pendingMaterials.TryAdd(replacement.Hash, materialPath);
+                (_pendingMaterials ??= new(StringComparer.OrdinalIgnoreCase)).TryAdd(replacement.Hash, materialPath);
         }
     }
 
-    private bool IsActive => _textureLookup.Count > 0;
+    private bool IsActive => _pendingTextures is not null;
+
+    private bool HasPendingMaterials => _pendingMaterials is { IsEmpty: false };
 
     public void ScheduleTexture(string hash, string filePath, string gamePath, CancellationToken token, string source)
     {
@@ -307,28 +298,30 @@ public sealed class TextureDownloadOptimizationSession
         => TrackStoredFile(hash, filePath, gamePath, token, null);
 
     internal TextureDownscaleService.DownloadCompression? TryBeginDownload(string hash, CancellationToken token)
-        => IsActive && _pendingMaterials.IsEmpty && _texturePathsByHash.TryGetValue(hash, out var paths)
+        => IsActive && !HasPendingMaterials && _texturePathsByHash.TryGetValue(hash, out var paths)
+            && _assets[hash].OutputPolicy is { PreserveFormat: false }
             ? _service.TryBeginDownload(hash, paths, token) : null;
 
     internal bool CanReplaceOriginal(string hash, TextureDownscaleService.DownloadCompression download)
-        => download.CanReplaceOriginal(hash) && IsActive && _pendingMaterials.IsEmpty
+        => download.CanReplaceOriginal(hash) && IsActive && !HasPendingMaterials
             && _texturePathsByHash.TryGetValue(hash, out var paths)
             && download.MatchesSelection(_service.ResolveDownloadMapKind(hash, paths));
 
     internal void TrackStoredFile(string hash, string filePath, string gamePath, CancellationToken token,
         TextureDownscaleService.DownloadCompression? download)
     {
-        if (token.IsCancellationRequested || !IsActive || !_service.HasEnabledTextureProcessing)
+        if (token.IsCancellationRequested || _pendingTextures is not { } textures || !_service.HasEnabledTextureProcessing)
             return;
 
-        _pendingMaterials.TryGetValue(hash, out var materialPath);
+        string? materialPath = null;
+        _pendingMaterials?.TryGetValue(hash, out materialPath);
         var materialTextures = _service.TrackStoredMaterial(materialPath ?? gamePath, filePath);
 
         if (AssetPathClassifier.IsTexturePath(gamePath))
         {
-            if (download is not null && _pendingMaterials.IsEmpty && _texturePathsByHash.TryGetValue(hash, out var paths))
+            if (download is not null && !HasPendingMaterials && _texturePathsByHash.TryGetValue(hash, out var paths))
             {
-                _pendingTextures.TryRemove(hash, out _);
+                textures.TryRemove(hash, out _);
                 SchedulePendingTexture(new(hash, filePath, "queued", paths), token, download);
             }
             else
@@ -341,34 +334,34 @@ public sealed class TextureDownloadOptimizationSession
 
             foreach (string textureHash in references)
             {
-                Xubc7TextureOutputPolicy policy = _assets[textureHash].OutputPolicy;
-                if (_service.TryResolveTextureSourcePath(textureHash, policy, out string sourcePath))
+                if (_service.TryResolveTextureSourcePath(textureHash, _assets[textureHash].OutputPolicy, out string sourcePath))
                     AddPendingTexture(textureHash, sourcePath, "material index");
             }
         }
 
         if (materialPath is not null)
-            _pendingMaterials.TryRemove(hash, out _);
+            _pendingMaterials?.TryRemove(hash, out _);
         FlushReady(token);
     }
 
     private void FlushReady(CancellationToken token)
     {
-        if (_pendingMaterials.IsEmpty)
+        if (!HasPendingMaterials)
             Flush(token);
     }
 
     public void Flush(CancellationToken token)
     {
-        if (token.IsCancellationRequested || !IsActive || !_service.HasEnabledTextureProcessing || _pendingTextures.Count == 0)
+        if (token.IsCancellationRequested || _pendingTextures is not { IsEmpty: false } textures
+            || !_service.HasEnabledTextureProcessing)
             return;
 
-        foreach (var hash in _pendingTextures.SnapshotKeys())
+        foreach (var hash in textures.SnapshotKeys())
         {
             if (token.IsCancellationRequested)
                 return;
 
-            if (!_pendingTextures.TryRemove(hash, out var pending))
+            if (!textures.TryRemove(hash, out var pending))
                 continue;
 
             SchedulePendingTexture(pending, token);
@@ -386,10 +379,12 @@ public sealed class TextureDownloadOptimizationSession
         if (!_texturePathsByHash.TryGetValue(hash, out string[]? paths))
             return;
         TextureDownloadOptimizationService.PendingTextureReference pending = new(hash, filePath, source, paths);
-        _pendingTextures.AddOrUpdate(hash, pending, (_, existing) => pending with
-        {
-            FilePath = File.Exists(filePath) ? filePath : existing.FilePath,
-            Source = string.Equals(existing.Source, source, StringComparison.OrdinalIgnoreCase) ? source : "session",
-        });
+        _pendingTextures?.AddOrUpdate(hash, static (_, incoming) => incoming,
+            static (_, existing, incoming) => incoming with
+            {
+                FilePath = string.Equals(incoming.FilePath, existing.FilePath, StringComparison.Ordinal) || File.Exists(incoming.FilePath)
+                    ? incoming.FilePath : existing.FilePath,
+                Source = string.Equals(existing.Source, incoming.Source, StringComparison.OrdinalIgnoreCase) ? incoming.Source : "session",
+            }, pending);
     }
 }

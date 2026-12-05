@@ -33,13 +33,11 @@ internal sealed partial class PairHandler
 
     private sealed class ActivePlayerRealization(
         PlayerRealizationPlan plan,
-        CharacterSyncSnapshot sourceDesiredSnapshot,
         CancellationTokenSource preparationCancellation) : IDisposable
     {
         public PlayerRealizationPlan Plan { get; } = plan;
 
-        // Desired state used to create this realization attempt.
-        public CharacterSyncSnapshot SourceDesiredSnapshot { get; } = sourceDesiredSnapshot;
+        public PairPlayerApplyState.OptimizationReplay? OptimizationReplay { get; init; }
         public CancellationTokenSource PreparationCancellation { get; } = preparationCancellation;
         public CancellationTokenSource? LiveApplyCancellation { get; private set; }
         public PairTarget? TargetAuthority { get; private set; }
@@ -116,7 +114,6 @@ internal sealed partial class PairHandler
     }
 
     private readonly record struct PairPostApplyOptimizationWork(
-        Guid ApplicationBase,
         CharacterSyncSnapshot AppliedSnapshot,
         PairPostApplyOptimization FollowUp);
 
@@ -181,14 +178,6 @@ internal sealed partial class PairHandler
         public int MissingForbiddenMods => _runner.MissingForbiddenMods;
         public int MissingInvalidMods => _runner.MissingInvalidMods;
 
-        private bool IsAcknowledgedFieldCurrent(CharacterSyncSnapshot appliedSnapshot, PairChangeType type)
-        {
-            lock (_gate)
-            {
-                return _appliedState.IsFieldCurrent(appliedSnapshot, type);
-            }
-        }
-
         public void SetDesired(PairEffectiveDesiredState desired, bool forceReplay)
         {
             CancellationTokenSource? cancellation = null;
@@ -202,11 +191,11 @@ internal sealed partial class PairHandler
 
                 MergeReadyUnsafe(desired.PlayerTypes, forceReplay);
 
-                if (_active is { } active && IsSuperseded(active, desired.Snapshot))
+                if (_active is { } active && IsSuperseded(active.Plan, desired.Snapshot))
                 {
-                    MergeReadyUnsafe(active.Plan.ChangeSet.Get(ObjectKind.Player), active.Plan.ForceReplay);
+                    MergeReadyUnsafe(active.Plan.ChangeSet.Player, active.Plan.ForceReplay);
                     cancellation = active.Phase == PlayerRealizationPhase.Applying ? active.LiveApplyCancellation :
-                        PreparationInputsChanged(active, desired.Snapshot) ? active.PreparationCancellation : null;
+                        PreparationInputsChanged(active.Plan, desired.Snapshot) ? active.PreparationCancellation : null;
                 }
             }
 
@@ -309,45 +298,31 @@ internal sealed partial class PairHandler
 
         public bool TryBeginLiveApply(ActivePlayerRealization active, out CancellationToken token)
         {
-            bool signal;
             lock (_gate)
             {
-                if (!ReferenceEquals(_active, active) || _desired is null || IsSuperseded(active, _desired.Snapshot))
+                if (!ReferenceEquals(_active, active) || _desired is null || IsSuperseded(active.Plan, _desired.Snapshot))
                 {
-                    if (_desired is not null)
-                    {
-                        MergeReadyUnsafe(active.Plan.ChangeSet.Get(ObjectKind.Player), active.Plan.ForceReplay);
-                    }
-
-                    token = CancellationToken.None;
-                    signal = true;
+                    token = default;
+                    return false;
                 }
-                else
-                {
-                    token = active.BeginLiveApply();
-                    return true;
-                }
-            }
 
-            if (signal)
-            {
-                Signal();
+                token = active.BeginLiveApply();
+                return true;
             }
-
-            return false;
         }
 
         public bool TryClaimTarget(ActivePlayerRealization active, PairTarget target)
         {
             lock (_gate)
             {
-                if (!ReferenceEquals(_active, active) || active.Phase != PlayerRealizationPhase.Applying)
+                if (!ReferenceEquals(_active, active) || active.Phase != PlayerRealizationPhase.Applying
+                    || _desired is null || IsSuperseded(active.Plan, _desired.Snapshot))
                 {
                     return false;
                 }
 
                 active.ClaimTarget(target);
-                _appliedState.BeginApply(active.Plan.ChangeSet.Get(ObjectKind.Player));
+                _appliedState.BeginApply(active.Plan.ChangeSet.Player);
                 return true;
             }
         }
@@ -377,7 +352,7 @@ internal sealed partial class PairHandler
                         {
                             result = new PairPlayerRealizationResult
                             {
-                                WaitForWakeTypes = active.Plan.ChangeSet.Get(ObjectKind.Player)
+                                WaitForWakeTypes = active.Plan.ChangeSet.Player
                             };
                         }
                         catch (Exception exception)
@@ -386,7 +361,7 @@ internal sealed partial class PairHandler
                                 _host.GetLogIdentifier());
                             result = new PairPlayerRealizationResult
                             {
-                                RetryAfterTypes = active.Plan.ChangeSet.Get(ObjectKind.Player)
+                                RetryAfterTypes = active.Plan.ChangeSet.Player
                             };
                         }
 
@@ -413,35 +388,37 @@ internal sealed partial class PairHandler
                 }
 
                 var now = DateTimeOffset.UtcNow;
-                var due = _pending.Where(item => item.Value.IsDue(now)).ToArray();
-                if (due.Length == 0)
+                PairChangeType due = PairChangeType.None;
+                foreach (var (type, pending) in _pending)
                 {
-                    var deadlines = _pending.Values.Where(static item => item.NotBefore.HasValue)
-                        .Select(static item => item.NotBefore!.Value)
-                        .ToArray();
-                    retryAt = deadlines.Length == 0 ? null : deadlines.Min();
-                    return false;
+                    if (pending.IsDue(now))
+                        due |= type;
+                    else
+                        retryAt = Earlier(retryAt, pending.NotBefore);
                 }
 
-                if (!_host.CanStartPlayerReconciliation(out retryAt))
-                {
+                if (due == PairChangeType.None || !_host.CanStartPlayerReconciliation(out retryAt))
                     return false;
-                }
 
                 var selectedTypes = PairChangeType.None;
                 var forceReplay = false;
-                foreach (var (type, pending) in due)
+                var realizationSnapshot = _desired.Snapshot;
+                var originalAssets = _host._pair.OriginalAssetOverrides;
+                var optimizationReplay = due.Has(PairChangeType.ModdedPaths)
+                    ? _appliedState.GetOptimizationReplay(realizationSnapshot, originalAssets) : null;
+                foreach (var type in due.EnumerateInOrder())
                 {
-                    _pending.Remove(type);
+                    _pending.Remove(type, out var pending);
                     if (!_desired.PlayerTypes.Has(type))
                     {
                         continue;
                     }
 
-                    if (_appliedState.ShouldAttempt(type, _desired.Snapshot, pending.ForceReplay))
+                    bool replay = pending.ForceReplay || type == PairChangeType.ModdedPaths && optimizationReplay is not null;
+                    if (_appliedState.ShouldAttempt(type, realizationSnapshot, replay))
                     {
                         selectedTypes |= type;
-                        forceReplay |= pending.ForceReplay;
+                        forceReplay |= replay;
                     }
                 }
 
@@ -452,13 +429,11 @@ internal sealed partial class PairHandler
                 }
 
                 var applicationBase = Guid.NewGuid();
-                var realizationSnapshot = _desired.Snapshot;
                 var acknowledged = _appliedState.CaptureAcknowledged();
-                var acknowledgedSnapshot = _host.ProjectBlockedPapForDiff(acknowledged.Snapshot);
-                var acknowledgedPatch = _host._characterSyncAlgebra.CreatePatch(acknowledgedSnapshot,
-                    acknowledged.Patch.Fields);
-                var changeSet = _host._applyChangeSetResolver.Resolve(acknowledgedPatch,
-                    _host.ProjectBlockedPapForDiff(realizationSnapshot), selectedTypes, forceReplay);
+                bool includesMods = selectedTypes.Has(PairChangeType.ModdedPaths);
+                var acknowledgedPatch = includesMods ? _host.ProjectBlockedPapForDiff(acknowledged.Patch) : acknowledged.Patch;
+                var projectedDesired = includesMods ? _host.ProjectBlockedPapForDiff(realizationSnapshot) : realizationSnapshot;
+                var changeSet = _host._applyChangeSetResolver.Resolve(acknowledgedPatch, projectedDesired, selectedTypes, forceReplay);
                 if (!changeSet.HasChanges)
                 {
                     _host._applyMetricsTracker.RecordDrop("dispatch planner returned empty plan", applicationBase);
@@ -466,11 +441,17 @@ internal sealed partial class PairHandler
                     return false;
                 }
 
-                var redrawPlan = PairRedrawPlan.Create(acknowledgedSnapshot, realizationSnapshot, changeSet,
-                    acknowledged.UnsettledTypes);
-                var plan = new PlayerRealizationPlan(applicationBase, forceReplay, realizationSnapshot, changeSet,
-                    redrawPlan);
-                active = new ActivePlayerRealization(plan, _desired.Snapshot, _host.CreateOperationCancellation());
+                if (!includesMods)
+                    optimizationReplay = null;
+
+                var redrawPlan = PairRedrawPlan.Create(acknowledgedPatch, realizationSnapshot, changeSet,
+                    acknowledged.UnsettledTypes, optimizationReplay?.Redraw ?? PairRedrawDecision.None);
+                var plan = new PlayerRealizationPlan(applicationBase, forceReplay, realizationSnapshot, originalAssets,
+                    changeSet, redrawPlan);
+                active = new ActivePlayerRealization(plan, _host.CreateOperationCancellation())
+                {
+                    OptimizationReplay = optimizationReplay,
+                };
                 _appliedState.BeginAttempt();
                 _active = active;
                 return true;
@@ -479,6 +460,7 @@ internal sealed partial class PairHandler
 
         private void CompleteAttempt(ActivePlayerRealization active, PairPlayerRealizationResult result)
         {
+            var plan = active.Plan;
             PairPostApplyOptimizationWork? postApplyOptimization = null;
             var recognized = false;
             lock (_gate)
@@ -486,7 +468,14 @@ internal sealed partial class PairHandler
                 if (ReferenceEquals(_active, active))
                 {
                     recognized = true;
-                    var canAccept = _desired is not null && !IsSuperseded(active, _desired.Snapshot);
+                    var selectedTypes = plan.ChangeSet.Player;
+                    if (_desired is not null && !plan.UsesCurrentOriginalAssets(_host._pair.OriginalAssetOverrides))
+                    {
+                        _appliedState.Invalidate(PairChangeType.ModdedPaths);
+                        MergeReadyUnsafe(PairChangeType.ModdedPaths | result.RetryAfterTypes, plan.ForceReplay);
+                    }
+
+                    var canAccept = _desired is not null && !HasDesiredDifference(plan, _desired.Snapshot);
                     if (canAccept)
                     {
                         if (result.AppliedTypes != PairChangeType.None && result.PreparedSnapshot is null)
@@ -507,7 +496,6 @@ internal sealed partial class PairHandler
                             result.PostApplyOptimization = null;
                         }
 
-                        var selectedTypes = active.Plan.ChangeSet.Get(ObjectKind.Player);
                         var invalidatedTypes = _appliedState.InvalidatedTypes & selectedTypes;
                         result.AppliedTypes &= ~invalidatedTypes;
                         result.DeferredTypes &= ~invalidatedTypes;
@@ -521,26 +509,27 @@ internal sealed partial class PairHandler
                                               result.WaitForWakeTypes;
                         result.RetryAfterTypes |= selectedTypes & ~classifiedTypes;
 
-                        var settledTypes = result.AppliedTypes |
-                                           result.RetryNowTypes |
-                                           result.RetryAfterTypes |
-                                           result.WaitForWakeTypes;
+                        var retryOrWakeTypes = result.RetryNowTypes | result.RetryAfterTypes | result.WaitForWakeTypes;
                         foreach (var type in result.DeferredTypes.EnumerateInOrder())
                         {
-                            _appliedState.Defer(type, active.SourceDesiredSnapshot);
+                            _appliedState.Defer(type, plan.DesiredSnapshot);
                         }
 
-                        _appliedState.ForgetDeferred(settledTypes);
+                        _appliedState.ForgetDeferred(retryOrWakeTypes & ~result.AppliedTypes);
                         if (result.AppliedTypes != PairChangeType.None)
                         {
                             _appliedState.ApplySuccessfulFields(result.PreparedSnapshot!, result.AppliedTypes);
-                            postApplyOptimization = result.PostApplyOptimization;
+                            if (result.AppliedTypes.Has(PairChangeType.ModdedPaths))
+                            {
+                                _appliedState.CompleteOptimizationReplay(active.OptimizationReplay);
+                                postApplyOptimization = result.PostApplyOptimization;
+                            }
                         }
 
-                        MergeReadyUnsafe(result.RetryNowTypes, active.Plan.ForceReplay);
-                        MergeRetryUnsafe(result.RetryAfterTypes, active.Plan.ForceReplay,
+                        MergeReadyUnsafe(result.RetryNowTypes, plan.ForceReplay);
+                        MergeRetryUnsafe(result.RetryAfterTypes, plan.ForceReplay,
                             DateTimeOffset.UtcNow + RetryDelay);
-                        MergeWaitForWakeUnsafe(result.WaitForWakeTypes, active.Plan.ForceReplay);
+                        MergeWaitForWakeUnsafe(result.WaitForWakeTypes, plan.ForceReplay);
                     }
 
                     _active = null;
@@ -556,7 +545,8 @@ internal sealed partial class PairHandler
             _host.NotifyPerformanceMetricsChanged();
             if (postApplyOptimization is { } work)
             {
-                SchedulePostApplyOptimizationReapply(work);
+                _ = WaitForOptimizationAndReapplyAsync(work, plan,
+                    _host._disposeCancellationTokenSource.Token);
             }
 
             Signal();
@@ -606,20 +596,26 @@ internal sealed partial class PairHandler
             return left <= right ? left : right;
         }
 
-        private bool IsSuperseded(ActivePlayerRealization active, CharacterSyncSnapshot latestDesired)
+        private bool IsSuperseded(PlayerRealizationPlan plan, CharacterSyncSnapshot latestDesired)
+            => !plan.UsesCurrentOriginalAssets(_host._pair.OriginalAssetOverrides) || HasDesiredDifference(plan, latestDesired);
+
+        private bool HasDesiredDifference(PlayerRealizationPlan plan, CharacterSyncSnapshot latestDesired)
         {
-            return _host._characterSyncAlgebra.HasPlayerRealizationDifference(active.SourceDesiredSnapshot, latestDesired,
-                GetRealizationDependencies(active.Plan.ChangeSet));
+            return _host._characterSyncAlgebra.HasPlayerRealizationDifference(plan.DesiredSnapshot, latestDesired,
+                GetRealizationDependencies(plan.ChangeSet));
         }
 
-        private bool PreparationInputsChanged(ActivePlayerRealization active, CharacterSyncSnapshot latestDesired)
+        private bool PreparationInputsChanged(PlayerRealizationPlan plan, CharacterSyncSnapshot latestDesired)
         {
-            var dependencies = GetRealizationDependencies(active.Plan.ChangeSet);
+            if (!plan.UsesCurrentOriginalAssets(_host._pair.OriginalAssetOverrides))
+                return true;
+
+            var dependencies = GetRealizationDependencies(plan.ChangeSet);
             var modFilesChanged = dependencies.Has(PairChangeType.ModdedPaths) &&
-                                  _host._characterSyncAlgebra.HasPlayerRealizationDifference(active.SourceDesiredSnapshot,
+                                  _host._characterSyncAlgebra.HasPlayerRealizationDifference(plan.DesiredSnapshot,
                                       latestDesired, PairChangeType.ModdedPaths);
             var pulsarFilesChanged = dependencies.Has(PairChangeType.Pulsar) &&
-                                     !HaveSamePulsarFiles(active.SourceDesiredSnapshot, latestDesired);
+                                     !HaveSamePulsarFiles(plan.DesiredSnapshot, latestDesired);
             return modFilesChanged || pulsarFilesChanged;
         }
 
@@ -645,7 +641,7 @@ internal sealed partial class PairHandler
 
         private static PairChangeType GetRealizationDependencies(PairApplyChangeSet changeSet)
         {
-            return changeSet.Get(ObjectKind.Player) |
+            return changeSet.Player |
                    (changeSet.RequiresModdedPathUpdate
                        ? PairChangeType.ModdedPaths | PairChangeType.Manipulation
                        : PairChangeType.None);
@@ -689,30 +685,16 @@ internal sealed partial class PairHandler
             catch (ObjectDisposedException) { }
         }
 
-        private void SchedulePostApplyOptimizationReapply(PairPostApplyOptimizationWork work)
+        private async Task WaitForOptimizationAndReapplyAsync(PairPostApplyOptimizationWork work,
+            PlayerRealizationPlan plan, CancellationToken token)
         {
-            if (!work.FollowUp.HasWork)
-            {
-                return;
-            }
-
-            _ = WaitForOptimizationAndReapplyAsync(work.ApplicationBase, work.FollowUp.TextureWork,
-                work.FollowUp.ModelWork, work.AppliedSnapshot, _host._disposeCancellationTokenSource.Token);
-        }
-
-        private async Task WaitForOptimizationAndReapplyAsync(Guid applicationBase,
-            IReadOnlyList<PairAssetOptimizationWork> textureWork, IReadOnlyList<PairAssetOptimizationWork> modelWork,
-            CharacterSyncSnapshot appliedSnapshot, CancellationToken token)
-        {
+            PairRedrawDecision redraw;
             try
             {
-                await Task.WhenAll(
-                        _host._textureDownscaleService.WaitForPendingJobsAsync(
-                            textureWork.Select(static work => work.Hash),
-                            token),
-                        _host._modelDecimationService.WaitForPendingJobsAsync(modelWork.Select(static work => work.Hash),
-                            token))
+                var (texturesChanged, modelsChanged) = await _host._assetOptimizationScheduler
+                    .WaitForChangesAsync(work.FollowUp.TextureWork, work.FollowUp.ModelWork, token)
                     .ConfigureAwait(false);
+                redraw = PairPostApplyOptimization.GetReplayRedrawDecision(texturesChanged, modelsChanged);
             }
             catch (OperationCanceledException) when (token.IsCancellationRequested)
             {
@@ -721,42 +703,29 @@ internal sealed partial class PairHandler
             catch (Exception ex)
             {
                 _host.Logger.LogDebug(ex, "[BASE-{appBase}] Failed waiting for optimization completion for {handler}",
-                    applicationBase, _host.GetLogIdentifier());
+                    plan.ApplicationBase, _host.GetLogIdentifier());
                 return;
             }
 
-            var completedTextureHashes = textureWork
-                .Where(item => _host._textureDownscaleService.GetOutputVersion(item.Hash) > item.OutputVersion)
-                .Select(static item => item.Hash)
-                .ToArray();
-            var completedModelHashes = modelWork
-                .Where(item => _host._modelDecimationService.GetOutputVersion(item.Hash) > item.OutputVersion)
-                .Select(static item => item.Hash)
-                .ToArray();
-            if (completedTextureHashes.Length == 0 && completedModelHashes.Length == 0)
+            if (redraw == PairRedrawDecision.None || token.IsCancellationRequested)
             {
                 return;
             }
 
-            _runner.MarkPerformanceMetricsDirty();
-
-            if (token.IsCancellationRequested)
+            lock (_gate)
             {
-                return;
+                if (token.IsCancellationRequested || _desired is not { } desired || !desired.PlayerTypes.Has(PairChangeType.ModdedPaths)
+                    || !_appliedState.QueueOptimizationReplay(desired.Snapshot, _host._pair.OriginalAssetOverrides,
+                        work.AppliedSnapshot, new(plan.DesiredSnapshot, plan.OriginalAssets, redraw)))
+                    return;
+
+                MergeReadyUnsafe(PairChangeType.ModdedPaths, forceReplay: false);
             }
 
-            if (!IsAcknowledgedFieldCurrent(appliedSnapshot, PairChangeType.ModdedPaths))
-            {
-                return;
-            }
-
-            var redrawDecision = PairPostApplyOptimization.GetReplayRedrawDecision(
-                completedTextureHashes.Length, completedModelHashes.Length);
-            _host.Logger.LogTrace(
-                "[BASE-{appBase}] Optimization finished for current mod state on {handler}; scheduling reapply",
-                applicationBase, _host.GetLogIdentifier());
-            _host._pairRedrawManager.QueueNextApplyPlayerRedraw(redrawDecision);
-            Wake(PairChangeType.ModdedPaths, true);
+            if (_host.Logger.IsEnabled(LogLevel.Trace))
+                _host.Logger.LogTrace("[{applicationId}] Queued optimized asset reapply for {handler} (redraw={redraw})",
+                    plan.ApplicationBase, _host.GetLogIdentifier(), redraw);
+            Signal();
         }
     }
 }

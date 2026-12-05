@@ -2,6 +2,7 @@ using LightlessSync.API.Data;
 using LightlessSync.FileCache;
 using LightlessSync.LightlessConfiguration;
 using LightlessSync.LightlessConfiguration.Configurations;
+using LightlessSync.PlayerData.Integrations;
 using LightlessSync.PlayerData.Pairs;
 using LightlessSync.Services.Diagnostics.Profiling;
 using LightlessSync.Services.Events;
@@ -27,7 +28,7 @@ public class PlayerPerformanceService : DisposableMediatorSubscriberBase, IHoste
     private readonly PlayerPerformanceConfigService _playerPerformanceConfigService;
     private readonly PlayerHeightThresholdService _playerHeightThresholdService;
     private readonly TextureDownscaleService _textureDownscaleService;
-    private readonly ConcurrentDictionary<string, bool> _warnedForPlayers = new(StringComparer.Ordinal);
+    private readonly ConcurrentDictionary<string, byte> _vramWarnings = new(StringComparer.Ordinal);
     private readonly ConcurrentDictionary<string, (long WarningLimit, bool WarningEnabled, bool Warn, bool Pause)> _activeTriangleThresholds = new(StringComparer.Ordinal);
     private readonly ConcurrentDictionary<string, PlayerHeightThresholdDiagnostic> _heightThresholdDiagnostics = new(StringComparer.Ordinal);
     private readonly ConcurrentDictionary<string, long> _pendingHeightAutoPauseUntil = new(StringComparer.Ordinal);
@@ -54,8 +55,13 @@ public class PlayerPerformanceService : DisposableMediatorSubscriberBase, IHoste
         Mediator.Subscribe<PairManuallyUnpausedMessage>(this, msg => RemoveTrackedPlayer(msg.UserData.UID));
         Mediator.Subscribe<SnoozeAutoPauseMessage>(this, msg => SnoozeAutoPause(msg.UserData, msg.Minutes));
         Mediator.Subscribe<AddPerformanceWhitelistMessage>(this, msg => AddPerformanceWhitelist(msg.UserData, msg.ThresholdKind));
-        Mediator.Subscribe<PairRemovedMessage>(this, msg => RemoveHeightThresholdState(msg.UserData.UID));
-        Mediator.Subscribe<PairRemovedMessage>(this, msg => _activeTriangleThresholds.TryRemove(msg.UserData.UID, out _));
+        Mediator.Subscribe<PairRemovedMessage>(this, msg =>
+        {
+            var uid = msg.UserData.UID;
+            _vramWarnings.TryRemove(uid, out _);
+            _activeTriangleThresholds.TryRemove(uid, out _);
+            RemoveHeightThresholdState(uid);
+        });
         _playerPerformanceConfigService.ConfigSave += HandlePerformanceConfigChanged;
         _playerPerformanceConfigService.ConfigReload += HandlePerformanceConfigChanged;
     }
@@ -156,7 +162,7 @@ public class PlayerPerformanceService : DisposableMediatorSubscriberBase, IHoste
 
         _pendingHeightAutoPauseUntil.TryRemove(uid, out _);
         ClearHeightThresholdDiagnostic(uid);
-        _warnedForPlayers.TryRemove(uid, out _);
+        _vramWarnings.TryRemove(uid, out _);
 
         Logger.LogInformation("AUTO-PAUSE SNOOZE: Suppressing auto-pause for UID {uid} for {minutes} minute(s)", uid, duration);
         Mediator.Publish(new UnpauseMessage(userData));
@@ -183,7 +189,7 @@ public class PlayerPerformanceService : DisposableMediatorSubscriberBase, IHoste
 
         _pendingHeightAutoPauseUntil.TryRemove(uid, out _);
         ClearHeightThresholdDiagnostic(uid);
-        _warnedForPlayers.TryRemove(uid, out _);
+        _vramWarnings.TryRemove(uid, out _);
 
         Logger.LogInformation("PERFORMANCE WHITELIST: Added UID {uid} to the {kind} whitelist", uid, thresholdKind);
         Mediator.Publish(new UnpauseMessage(userData));
@@ -269,19 +275,20 @@ public class PlayerPerformanceService : DisposableMediatorSubscriberBase, IHoste
 
     internal PlayerPerformanceCheckResult EvaluatePerformanceThresholds(IPairPerformanceSubject pairHandler,
         IPlayerPerformanceDataView dataView, CancellationToken cancellationToken,
-        IReadOnlyDictionary<(string GamePath, string? Hash), string>? resolvedPaths = null)
+        IReadOnlyDictionary<(string GamePath, string? Hash), string>? resolvedPaths = null,
+        PairOriginalAssetOverrides? originalAssets = null)
     {
         cancellationToken.ThrowIfCancellationRequested();
         var config = _playerPerformanceConfigService.Current;
-        var (vramUsage, effectiveVramUsage) = MeasureVramUsage(pairHandler, dataView, [], true, resolvedPaths);
+        var originalTextures = (originalAssets ?? pairHandler.OriginalAssetOverrides).Textures;
+        var measurement = MeasureVramUsage(originalTextures, dataView, [], true, resolvedPaths);
+        long vramUsage = measurement.VramThresholdBytes;
         cancellationToken.ThrowIfCancellationRequested();
         if (!ApplyVramAutoPauseThreshold(pairHandler, vramUsage))
         {
-            return new PlayerPerformanceCheckResult(false,
-                new PlayerPerformanceMeasurement(vramUsage, effectiveVramUsage));
+            return new PlayerPerformanceCheckResult(false, measurement);
         }
 
-        var measurement = new PlayerPerformanceMeasurement(vramUsage, effectiveVramUsage);
         if (IsIgnoredPlayer(config, pairHandler))
             return new PlayerPerformanceCheckResult(true, measurement);
 
@@ -290,24 +297,18 @@ public class PlayerPerformanceService : DisposableMediatorSubscriberBase, IHoste
         bool exceedsVram = CheckForThreshold(config.WarnOnExceedingThresholds, config.VRAMSizeWarningThresholdMiB * 1024L * 1024L,
             vramUsage, config.WarnOnPreferredPermissionsExceedingThresholds, isPrefPerm);
 
-        if (_warnedForPlayers.TryGetValue(pairHandler.UserData.UID, out bool hadWarning) && hadWarning)
+        var uid = pairHandler.UserData.UID;
+        if (!exceedsVram)
         {
-            _warnedForPlayers[pairHandler.UserData.UID] = exceedsVram;
-            return new PlayerPerformanceCheckResult(true, measurement);
+            _vramWarnings.TryRemove(uid, out _);
         }
-
-        _warnedForPlayers[pairHandler.UserData.UID] = exceedsVram;
-
-        if (exceedsVram)
+        else if (_vramWarnings.TryAdd(uid, 0))
         {
+            var usage = $"{UiSharedService.ByteToString(vramUsage, addSuffix: true)}/{config.VRAMSizeWarningThresholdMiB} MiB";
             Mediator.Publish(new EventMessage(new Event(pairHandler.PlayerName, pairHandler.UserData, nameof(PlayerPerformanceService), EventSeverity.Warning,
-                $"Exceeds VRAM threshold: ({UiSharedService.ByteToString(vramUsage, addSuffix: true)}/{config.VRAMSizeWarningThresholdMiB} MiB)")));
-        }
-
-        if (exceedsVram)
-        {
+                $"Exceeds VRAM threshold: ({usage})")));
             string warningText = $"Player {pairHandler.PlayerName} ({pairHandler.UserData.AliasOrUID}) exceeds your configured VRAM warning threshold\n" +
-                $"{UiSharedService.ByteToString(vramUsage, true)}/{config.VRAMSizeWarningThresholdMiB} MiB";
+                usage;
 
             Mediator.Publish(new PerformanceNotificationMessage(
                 $"{pairHandler.PlayerName} ({pairHandler.UserData.AliasOrUID}) exceeds performance threshold(s)",
@@ -338,7 +339,7 @@ public class PlayerPerformanceService : DisposableMediatorSubscriberBase, IHoste
 
     internal async Task<HeightThresholdCheckOutcome> CheckHeightUsageThresholdsAsync(
         IPairPerformanceSubject pairHandler,
-        CharacterData charaData,
+        CharacterSyncSnapshot snapshot,
         CancellationToken cancellationToken)
     {
         var uid = pairHandler.UserData.UID;
@@ -363,7 +364,7 @@ public class PlayerPerformanceService : DisposableMediatorSubscriberBase, IHoste
             else
             {
                 var result = await _playerHeightThresholdService.EvaluateAsync(
-                        charaData,
+                        PlayerHeightInput.FromSnapshot(snapshot),
                         policy.ThresholdPercent,
                         policy.UseFixedThreshold,
                         policy.FixedThresholdCentimeters,
@@ -549,9 +550,9 @@ public class PlayerPerformanceService : DisposableMediatorSubscriberBase, IHoste
         bool warningEnabled = !ignored && config.WarnOnExceedingThresholds && warningLimit > 0
             && (!pairHandler.HasStickyPermissions || config.WarnOnPreferredPermissionsExceedingThresholds);
         bool warn = warningEnabled && activeTriangles.Value > warningLimit;
+        long pauseLimit = config.TrisAutoPauseThresholdThousands * 1000L;
         bool pause = !ignored && !IsAutoPauseSuppressed(pairHandler.UserData.UID)
-            && CheckForThreshold(config.AutoPausePlayersExceedingThresholds,
-                config.TrisAutoPauseThresholdThousands * 1000L, activeTriangles.Value,
+            && CheckForThreshold(config.AutoPausePlayersExceedingThresholds, pauseLimit, activeTriangles.Value,
                 config.AutoPausePlayersWithPreferredPermissionsExceedingThresholds, pairHandler.HasStickyPermissions);
 
         _activeTriangleThresholds.TryGetValue(pairHandler.UserData.UID, out var previous);
@@ -562,13 +563,16 @@ public class PlayerPerformanceService : DisposableMediatorSubscriberBase, IHoste
             return;
 
         _activeTriangleThresholds[pairHandler.UserData.UID] = next;
-        if (pause && !previous.Pause && !ApplyTriangleAutoPauseThreshold(pairHandler, activeTriangles.Value))
+        if (pause && !previous.Pause)
+        {
+            PublishTriangleAutoPause(pairHandler, activeTriangles.Value, pauseLimit);
             return;
+        }
 
         if (!warn || alreadyWarned || pause)
             return;
 
-        string details = $"{activeTriangles.Value}/{config.TrisWarningThresholdThousands * 1000L} active triangles";
+        string details = $"{activeTriangles.Value}/{warningLimit} active triangles";
         Mediator.Publish(new EventMessage(new Event(pairHandler.PlayerName, pairHandler.UserData, nameof(PlayerPerformanceService),
             EventSeverity.Warning, $"Exceeds triangle threshold: {details}")));
         Mediator.Publish(new PerformanceNotificationMessage(
@@ -577,47 +581,19 @@ public class PlayerPerformanceService : DisposableMediatorSubscriberBase, IHoste
             pairHandler.UserData, false, pairHandler.PlayerName));
     }
 
-    private bool ApplyTriangleAutoPauseThreshold(IPairPerformanceSubject pairHandler, long triUsage)
+    private void PublishTriangleAutoPause(IPairPerformanceSubject pairHandler, long triangles, long limit)
     {
-        var config = _playerPerformanceConfigService.Current;
-        // no warning of any kind on ignored pairs
-        if (IsIgnoredPlayer(config, pairHandler))
-            return true;
-
-        // skip auto pause while the player is snoozed or within their post-unpause grace period
-        if (IsAutoPauseSuppressed(pairHandler.UserData.UID))
-            return true;
-
-        bool isPrefPerm = pairHandler.HasStickyPermissions;
-
-        // now check auto pause
-        if (CheckForThreshold(config.AutoPausePlayersExceedingThresholds, config.TrisAutoPauseThresholdThousands * 1000L,
-            triUsage, config.AutoPausePlayersWithPreferredPermissionsExceedingThresholds, isPrefPerm))
-        {
-            var message = $"Player {pairHandler.PlayerName} ({pairHandler.UserData.AliasOrUID}) exceeded your configured triangle auto pause threshold and has been automatically paused\n" +
-                $"{triUsage}/{config.TrisAutoPauseThresholdThousands * 1000} triangles";
-            
-            Mediator.Publish(new PerformanceNotificationMessage(
-                $"{pairHandler.PlayerName} ({pairHandler.UserData.AliasOrUID}) automatically paused",
-                message,
-                pairHandler.UserData,
-                true,
-                pairHandler.PlayerName));
-
-            Mediator.Publish(new EventMessage(new Event(pairHandler.PlayerName, pairHandler.UserData, nameof(PlayerPerformanceService), EventSeverity.Warning,
-                $"Exceeds triangle threshold: automatically paused ({triUsage}/{config.TrisAutoPauseThresholdThousands * 1000} triangles)")));
-
-            Mediator.Publish(new PauseMessage(pairHandler.UserData));
-
-            Logger.LogInformation("AUTO-PAUSE: Player {name} ({uid}) exceeded triangle threshold ({tris}/{limit})",
-                pairHandler.PlayerName, pairHandler.UserData.AliasOrUID, triUsage, config.TrisAutoPauseThresholdThousands * 1000);
-
-            RecordAutoPause(pairHandler.PlayerName, pairHandler.UserData, $"Triangle threshold exceeded: {triUsage}/{config.TrisAutoPauseThresholdThousands * 1000} triangles");
-
-            return false;
-        }
-
-        return true;
+        var usage = $"{triangles}/{limit} triangles";
+        var message = $"Player {pairHandler.PlayerName} ({pairHandler.UserData.AliasOrUID}) exceeded your configured triangle auto pause threshold and has been automatically paused\n" + usage;
+        Mediator.Publish(new PerformanceNotificationMessage(
+            $"{pairHandler.PlayerName} ({pairHandler.UserData.AliasOrUID}) automatically paused",
+            message, pairHandler.UserData, true, pairHandler.PlayerName));
+        Mediator.Publish(new EventMessage(new Event(pairHandler.PlayerName, pairHandler.UserData, nameof(PlayerPerformanceService), EventSeverity.Warning,
+            $"Exceeds triangle threshold: automatically paused ({usage})")));
+        Mediator.Publish(new PauseMessage(pairHandler.UserData));
+        Logger.LogInformation("AUTO-PAUSE: Player {name} ({uid}) exceeded triangle threshold ({tris}/{limit})",
+            pairHandler.PlayerName, pairHandler.UserData.AliasOrUID, triangles, limit);
+        RecordAutoPause(pairHandler.PlayerName, pairHandler.UserData, $"Triangle threshold exceeded: {usage}");
     }
 
     public bool ComputeAndAutoPauseOnVRAMUsageThresholds(
@@ -636,36 +612,36 @@ public class PlayerPerformanceService : DisposableMediatorSubscriberBase, IHoste
     internal bool ComputeAndAutoPauseOnVRAMUsageThresholds(
         IPairPerformanceSubject pairHandler,
         IPlayerPerformanceDataView dataView,
-        List<DownloadFileTransfer> toDownloadFiles,
+        IReadOnlyList<DownloadFileTransfer> toDownloadFiles,
         bool commitMetrics = true)
     {
-        var (vramUsage, effectiveVramUsage) = MeasureVramUsage(pairHandler, dataView, toDownloadFiles, commitMetrics);
+        var measurement = MeasureVramUsage(pairHandler.OriginalAssetOverrides.Textures,
+            dataView, toDownloadFiles, commitMetrics);
 
         if (commitMetrics)
         {
-            pairHandler.LastAppliedApproximateVRAMBytes = vramUsage;
-            pairHandler.LastAppliedApproximateEffectiveVRAMBytes = effectiveVramUsage;
+            pairHandler.LastAppliedVram = measurement;
         }
 
         Logger.LogDebug("{mode} VRAM usage for {p}", commitMetrics ? "Calculated" : "Estimated", pairHandler);
-        return ApplyVramAutoPauseThreshold(pairHandler, vramUsage);
+        return ApplyVramAutoPauseThreshold(pairHandler, measurement.VramThresholdBytes);
     }
 
-    private (long Original, long Effective) MeasureVramUsage(IPairPerformanceSubject pairHandler,
-        IPlayerPerformanceDataView dataView, List<DownloadFileTransfer> toDownloadFiles, bool allowDiskFallback,
+    private PlayerPerformanceMeasurement MeasureVramUsage(IReadOnlySet<string> originalTextures,
+        IPlayerPerformanceDataView dataView, IReadOnlyList<DownloadFileTransfer> toDownloadFiles, bool allowDiskFallback,
         IReadOnlyDictionary<(string GamePath, string? Hash), string>? resolvedPaths = null)
     {
         using var profile = LightlessProfiler.Measure(ProfileZone.PairPerformanceVram);
         IReadOnlyList<string> moddedTextureHashes = dataView.PlayerTextureHashes;
         if (moddedTextureHashes.Count == 0)
         {
-            return (0, 0);
+            return PlayerPerformanceMeasurement.Empty;
         }
 
         var pendingRawSizes = BuildDownloadRawSizeLookup(toDownloadFiles);
         var resolvedSizes = allowDiskFallback && resolvedPaths is not null
             ? GetResolvedTextureSizes(moddedTextureHashes, resolvedPaths) : null;
-        return CalculateVramUsage(pairHandler, moddedTextureHashes, pendingRawSizes, allowDiskFallback, resolvedSizes);
+        return CalculateVramUsage(originalTextures, moddedTextureHashes, pendingRawSizes, allowDiskFallback, resolvedSizes);
     }
 
     private bool ApplyVramAutoPauseThreshold(IPairPerformanceSubject pairHandler, long vramUsage)
@@ -711,20 +687,13 @@ public class PlayerPerformanceService : DisposableMediatorSubscriberBase, IHoste
         return true;
     }
 
-    private static Dictionary<string, long> BuildDownloadRawSizeLookup(List<DownloadFileTransfer> toDownloadFiles)
+    private static Dictionary<string, long>? BuildDownloadRawSizeLookup(IReadOnlyList<DownloadFileTransfer> toDownloadFiles)
     {
-        var result = new Dictionary<string, long>(StringComparer.OrdinalIgnoreCase);
+        Dictionary<string, long>? result = null;
         foreach (var download in toDownloadFiles)
         {
-            if (string.IsNullOrWhiteSpace(download.Hash))
-            {
-                continue;
-            }
-
-            if (download.TotalRaw > 0)
-            {
-                result[download.Hash] = download.TotalRaw;
-            }
+            if (download.TotalRaw > 0 && !string.IsNullOrWhiteSpace(download.Hash))
+                (result ??= new Dictionary<string, long>(StringComparer.OrdinalIgnoreCase))[download.Hash] = download.TotalRaw;
         }
 
         return result;
@@ -766,7 +735,7 @@ public class PlayerPerformanceService : DisposableMediatorSubscriberBase, IHoste
         }
 
         var computed = playerReplacements
-            .Where(static replacement => string.IsNullOrEmpty(replacement.FileSwapPath) && replacement.GamePaths.Any(path => path.EndsWith(".tex", StringComparison.OrdinalIgnoreCase)))
+            .Where(static replacement => string.IsNullOrEmpty(replacement.FileSwapPath) && replacement.GamePaths.Any(AssetPathClassifier.IsTexturePath))
             .Select(static replacement => replacement.Hash)
             .Where(static hash => !string.IsNullOrWhiteSpace(hash))
             .Distinct(StringComparer.OrdinalIgnoreCase)
@@ -780,53 +749,52 @@ public class PlayerPerformanceService : DisposableMediatorSubscriberBase, IHoste
         return computed;
     }
 
-    private (long Original, long Effective) CalculateVramUsage(
-        IPairPerformanceSubject pairHandler,
+    private PlayerPerformanceMeasurement CalculateVramUsage(
+        IReadOnlySet<string> originalTextures,
         IReadOnlyList<string> textureHashes,
-        IReadOnlyDictionary<string, long> pendingRawSizes,
+        Dictionary<string, long>? pendingRawSizes,
         bool allowDiskFallback,
         IReadOnlyDictionary<string, long>? resolvedSizes)
     {
         long originalTotal = 0;
         long effectiveTotal = 0;
+        long thresholdTotal = 0;
+        bool originalComplete = true;
 
         foreach (var hash in textureHashes)
         {
-            var (fileSize, effectiveSize) = ResolveTextureSizeMetrics(
-                pairHandler,
+            var (originalSize, effectiveSize) = ResolveTextureSizeMetrics(
+                originalTextures,
                 hash,
                 pendingRawSizes,
                 allowDiskFallback,
                 resolvedSizes);
 
-            if (fileSize <= 0)
-            {
-                continue;
-            }
-
-            originalTotal += fileSize;
+            originalComplete &= originalSize > 0;
+            originalTotal += originalSize;
             effectiveTotal += effectiveSize;
+            thresholdTotal += originalSize > 0 ? originalSize : effectiveSize;
         }
 
-        return (originalTotal, effectiveTotal);
+        return new PlayerPerformanceMeasurement(originalTotal > 0 ? originalTotal : -1, effectiveTotal, thresholdTotal,
+            IsOriginalVramPartial: originalTotal > 0 && !originalComplete);
     }
 
     private (long Original, long Effective) ResolveTextureSizeMetrics(
-        IPairPerformanceSubject pairHandler,
+        IReadOnlySet<string> originalTextures,
         string hash,
-        IReadOnlyDictionary<string, long> pendingRawSizes,
+        Dictionary<string, long>? pendingRawSizes,
         bool allowDiskFallback,
         IReadOnlyDictionary<string, long>? resolvedSizes)
     {
         long originalSize = 0;
-        if (pendingRawSizes.TryGetValue(hash, out var rawSize) && rawSize > 0)
-        {
-            originalSize = rawSize;
-        }
-
         if (_fileCacheManager.TryGetSizeInfo(hash, out var sizeInfo) && sizeInfo.Original > 0)
         {
             originalSize = sizeInfo.Original;
+        }
+        else if (pendingRawSizes is not null)
+        {
+            pendingRawSizes.TryGetValue(hash, out originalSize);
         }
 
         FileCacheEntity? fileEntry = null;
@@ -847,34 +815,28 @@ public class PlayerPerformanceService : DisposableMediatorSubscriberBase, IHoste
             }
         }
 
-        if (originalSize <= 0)
-        {
-            return (0, 0);
-        }
-
-        long effectiveSize = originalSize;
-        if (allowDiskFallback && !pairHandler.ShouldUseOriginalTexture(hash))
+        if (allowDiskFallback && (originalSize == 0 || !originalTextures.Contains(hash)))
         {
             if (resolvedSizes is not null)
             {
                 if (resolvedSizes.TryGetValue(hash, out long resolvedSize) && resolvedSize > 0)
-                    effectiveSize = resolvedSize;
+                    return (originalSize, resolvedSize);
             }
-            else
+            else if (originalSize > 0)
             {
                 fileEntry ??= _fileCacheManager.GetFileCacheByHash(hash);
                 if (fileEntry is not null)
-                    effectiveSize = _textureDownscaleService.GetEffectiveSize(hash, fileEntry, originalSize);
+                    return (originalSize, _textureDownscaleService.GetEffectiveSize(hash, fileEntry, originalSize));
             }
         }
-        return (originalSize, effectiveSize);
+        return (originalSize, originalSize);
     }
 
     private Dictionary<string, long> GetResolvedTextureSizes(
         IReadOnlyList<string> textureHashes,
         IReadOnlyDictionary<(string GamePath, string? Hash), string> resolvedPaths)
     {
-        Dictionary<string, long> sizes = new(StringComparer.OrdinalIgnoreCase);
+        Dictionary<string, long> sizes = new(textureHashes.Count, StringComparer.OrdinalIgnoreCase);
         Dictionary<string, long> pathSizes = new(StringComparer.Ordinal);
         foreach (string hash in textureHashes)
             sizes[hash] = 0;

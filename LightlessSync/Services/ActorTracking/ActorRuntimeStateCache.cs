@@ -37,15 +37,20 @@ internal sealed class ActorRuntimeStateCache(
     public TResult WithFreshState<TResult>(GameObjectHandler.ObjectIdentity identity,
         Func<ActorObjectService.ObjectRuntimeState?, TResult> action)
     {
-        _samples.Remove(identity.Address);
         try
         {
-            return action(ReadState(identity));
+            return action(ReadFresh(identity));
         }
         finally
         {
             _samples.Remove(identity.Address);
         }
+    }
+
+    public ActorObjectService.ObjectRuntimeState? ReadFresh(GameObjectHandler.ObjectIdentity identity)
+    {
+        _samples.Remove(identity.Address);
+        return ReadState(identity);
     }
 
     private ActorObjectService.ObjectRuntimeState? ReadState(GameObjectHandler.ObjectIdentity identity)

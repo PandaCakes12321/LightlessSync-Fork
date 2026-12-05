@@ -9,9 +9,9 @@ using LightlessSync.Services.ModelDecimation;
 using LightlessSync.Services.Notifications;
 using LightlessSync.Services.TextureCompression;
 using LightlessSync.UI;
+using LightlessSync.Utils;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
-using System.Collections.Concurrent;
 
 namespace LightlessSync.FileCache;
 
@@ -25,7 +25,6 @@ public sealed class CacheSizeTracker : DisposableMediatorSubscriberBase, IHosted
     private readonly PairManager _pairManager;
     private readonly StorageCapacityService _storageCapacity;
     private CacheInventory Inventory => _fileDbManager.CacheInventory;
-    private readonly ConcurrentDictionary<string, byte> _activeCacheMaintenanceDownloads = new(StringComparer.Ordinal);
     private readonly CancellationTokenSource _periodicCalculationTokenSource = new();
     private readonly SemaphoreSlim _cacheSizeAuditSemaphore = new(1, 1);
     private readonly Lock _periodicTaskLock = new();
@@ -34,7 +33,6 @@ public sealed class CacheSizeTracker : DisposableMediatorSubscriberBase, IHosted
     private Task? _periodicCalculationTask;
     private Task? _cacheSizeAuditTask;
     private Task? _cacheSizeDirtyAuditTask;
-    private long _lastDownloadActivityUtcTicks = DateTime.UtcNow.Ticks;
     private bool _cacheSizeAuditWorkerRunning;
     private bool _cacheSizeAuditRerunPending;
     private bool _cacheSizeAuditForceFullPending;
@@ -45,7 +43,6 @@ public sealed class CacheSizeTracker : DisposableMediatorSubscriberBase, IHosted
     private long _requestedFreeSpaceBytes;
     private static readonly TimeSpan CacheSizeAuditMinInterval = TimeSpan.FromMinutes(1);
     private static readonly TimeSpan CacheSizeDirtyAuditDebounce = TimeSpan.FromSeconds(3);
-    private static readonly TimeSpan CacheMaintenanceDownloadIdleDelay = TimeSpan.FromSeconds(5);
     private const int CacheEvictionDeleteAttempts = 3;
     private const long CacheSizeAuditMutationThresholdBytes = 128L * 1024 * 1024;
 
@@ -80,9 +77,6 @@ public sealed class CacheSizeTracker : DisposableMediatorSubscriberBase, IHosted
         _storageCapacity = storageCapacity;
 
         Mediator.Subscribe<FileCacheInitializedMessage>(this, _ => MarkReadyAndQueueAudit());
-        Mediator.Subscribe<DownloadStartedMessage>(this, OnDownloadStarted);
-        Mediator.Subscribe<DownloadFinishedMessage>(this, OnDownloadFinished);
-        Mediator.Subscribe<DownloadClearedMessage>(this, OnDownloadCleared);
         Mediator.Subscribe<StoragePressureDetectedMessage>(this, OnStoragePressureDetected);
         Mediator.Subscribe<StorageCapacityRecoveredMessage>(this,
             _ => Interlocked.Exchange(ref _requestedFreeSpaceBytes, 0));
@@ -91,6 +85,7 @@ public sealed class CacheSizeTracker : DisposableMediatorSubscriberBase, IHosted
         _fileDbManager.CachePathRemoved += TrackCacheCandidateRemoval;
         _fileDbManager.CacheInventoryReset += ResetTrackedCacheState;
         _fileDbManager.CacheInventoryDirty += MarkTrackedCacheDirty;
+        _fileDbManager.CacheDownloadFinished += QueuePostDownloadCacheAudit;
         _fileCompactor.FileSizeOnDiskChanged += OnTrackedFileSizeChanged;
     }
 
@@ -173,41 +168,6 @@ public sealed class CacheSizeTracker : DisposableMediatorSubscriberBase, IHosted
         MarkTrackedCacheDirty();
     }
 
-    private void OnDownloadStarted(DownloadStartedMessage message)
-    {
-        if (!string.IsNullOrWhiteSpace(message.DownloadKey))
-        {
-            _activeCacheMaintenanceDownloads[message.DownloadKey] = 0;
-        }
-
-        Volatile.Write(ref _lastDownloadActivityUtcTicks, DateTime.UtcNow.Ticks);
-        MarkTrackedCacheDirty();
-    }
-
-    private void OnDownloadFinished(DownloadFinishedMessage message)
-    {
-        if (!string.IsNullOrWhiteSpace(message.DownloadKey))
-        {
-            _activeCacheMaintenanceDownloads.TryRemove(message.DownloadKey, out _);
-        }
-
-        QueuePostDownloadCacheAudit();
-    }
-
-    private void OnDownloadCleared(DownloadClearedMessage message)
-    {
-        if (string.IsNullOrWhiteSpace(message.DownloadKey))
-        {
-            _activeCacheMaintenanceDownloads.Clear();
-        }
-        else
-        {
-            _activeCacheMaintenanceDownloads.TryRemove(message.DownloadKey, out _);
-        }
-
-        QueuePostDownloadCacheAudit();
-    }
-
     private void OnStoragePressureDetected(StoragePressureDetectedMessage message)
     {
         var requiredFreeBytes = Math.Max(0, message.RequiredFreeBytes);
@@ -226,7 +186,6 @@ public sealed class CacheSizeTracker : DisposableMediatorSubscriberBase, IHosted
 
     private void QueuePostDownloadCacheAudit()
     {
-        Volatile.Write(ref _lastDownloadActivityUtcTicks, DateTime.UtcNow.Ticks);
         if (Interlocked.Read(ref _requestedFreeSpaceBytes) > 0)
         {
             QueueImmediateCacheSizeAudit(forceFullAudit: true);
@@ -235,23 +194,6 @@ public sealed class CacheSizeTracker : DisposableMediatorSubscriberBase, IHosted
         {
             MarkTrackedCacheDirty();
         }
-    }
-
-    private bool ShouldDeferCacheMaintenanceForDownloads(bool ignoreIdleDelay = false)
-    {
-        if (!_activeCacheMaintenanceDownloads.IsEmpty)
-        {
-            return true;
-        }
-
-        if (ignoreIdleDelay)
-        {
-            return false;
-        }
-
-        var lastActivityUtcTicks = Volatile.Read(ref _lastDownloadActivityUtcTicks);
-        var lastActivityUtc = new DateTime(lastActivityUtcTicks, DateTimeKind.Utc);
-        return DateTime.UtcNow - lastActivityUtc < CacheMaintenanceDownloadIdleDelay;
     }
 
     private void OnTrackedFileSizeChanged(string filePath, long _, long newSizeOnDisk)
@@ -285,7 +227,7 @@ public sealed class CacheSizeTracker : DisposableMediatorSubscriberBase, IHosted
         }
 
         long rootEpoch = Inventory.RootEpoch;
-        if (string.IsNullOrWhiteSpace(path) || !_fileDbManager.CanMutateCacheFilePath(path))
+        if (!CachePathUtils.IsCacheManagedPath(path, _configService.Current.CacheFolder))
         {
             MarkTrackedCacheDirty();
             return;
@@ -391,9 +333,9 @@ public sealed class CacheSizeTracker : DisposableMediatorSubscriberBase, IHosted
             {
                 await Task.Delay(CacheSizeDirtyAuditDebounce, token).ConfigureAwait(false);
 
-                while (ShouldDeferCacheMaintenanceForDownloads())
+                while (_fileDbManager.HasDownloadActivity())
                 {
-                    await Task.Delay(CacheMaintenanceDownloadIdleDelay, token).ConfigureAwait(false);
+                    await Task.Delay(FileCacheManager.DownloadIdleDelay, token).ConfigureAwait(false);
                 }
 
                 lock (_cacheSizeDirtyAuditLock)
@@ -600,7 +542,7 @@ public sealed class CacheSizeTracker : DisposableMediatorSubscriberBase, IHosted
         var state = Inventory.Snapshot;
         if (!state.HasFullAudit)
             return true;
-        if (ShouldDeferCacheMaintenanceForDownloads())
+        if (_fileDbManager.HasDownloadActivity())
             return false;
         return (forceFullAudit && state.Dirty)
             || ((state.Dirty || state.BytesChanged >= CacheSizeAuditMutationThresholdBytes)
@@ -684,7 +626,7 @@ public sealed class CacheSizeTracker : DisposableMediatorSubscriberBase, IHosted
             return;
         }
         candidates = Inventory.GetEvictionCandidates();
-        if (ShouldDeferCacheMaintenanceForDownloads(ignoreIdleDelay: evictionPlan.StoragePressure))
+        if (_fileDbManager.HasDownloadActivity(ignoreIdleDelay: evictionPlan.StoragePressure))
         {
             return;
         }
@@ -804,6 +746,7 @@ public sealed class CacheSizeTracker : DisposableMediatorSubscriberBase, IHosted
     private HashSet<string> CollectPinnedCacheHashes()
     {
         var hashes = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var lookup = hashes.GetAlternateLookup<ReadOnlySpan<char>>();
         foreach (var pair in _pairManager.EnumeratePairs())
         {
             var modPaths = pair.LastAppliedModPaths;
@@ -814,10 +757,10 @@ public sealed class CacheSizeTracker : DisposableMediatorSubscriberBase, IHosted
 
             foreach (var localPath in modPaths.Values)
             {
-                var fileName = Path.GetFileNameWithoutExtension(localPath);
-                if (IsSupportedCacheHashName(fileName))
+                var fileName = Path.GetFileNameWithoutExtension(localPath.AsSpan());
+                if (FileCacheKey.IsValidHash(fileName))
                 {
-                    hashes.Add(fileName);
+                    lookup.Add(fileName);
                 }
             }
         }
@@ -933,8 +876,8 @@ public sealed class CacheSizeTracker : DisposableMediatorSubscriberBase, IHosted
             return false;
         }
 
-        var fileName = Path.GetFileNameWithoutExtension(filePath);
-        if (string.IsNullOrEmpty(fileName) || !IsSupportedCacheHashName(fileName))
+        var fileName = Path.GetFileNameWithoutExtension(filePath.AsSpan());
+        if (!FileCacheKey.IsValidHash(fileName))
         {
             return false;
         }
@@ -943,25 +886,7 @@ public sealed class CacheSizeTracker : DisposableMediatorSubscriberBase, IHosted
             .Replace(Path.AltDirectorySeparatorChar, Path.DirectorySeparatorChar);
         var sanitizedRelative = relative.TrimStart(Path.DirectorySeparatorChar);
         prefixedPath = Path.Combine(FileCacheManager.CachePrefix, sanitizedRelative);
-        hash = fileName;
-        return true;
-    }
-
-    private static bool IsSupportedCacheHashName(string value)
-    {
-        if (value.Length is not (40 or 64))
-        {
-            return false;
-        }
-
-        foreach (var ch in value)
-        {
-            if (!Uri.IsHexDigit(ch))
-            {
-                return false;
-            }
-        }
-
+        hash = fileName.ToString();
         return true;
     }
 
@@ -972,6 +897,7 @@ public sealed class CacheSizeTracker : DisposableMediatorSubscriberBase, IHosted
         _fileDbManager.CachePathRemoved -= TrackCacheCandidateRemoval;
         _fileDbManager.CacheInventoryReset -= ResetTrackedCacheState;
         _fileDbManager.CacheInventoryDirty -= MarkTrackedCacheDirty;
+        _fileDbManager.CacheDownloadFinished -= QueuePostDownloadCacheAudit;
         _fileCompactor.FileSizeOnDiskChanged -= OnTrackedFileSizeChanged;
         _periodicCalculationTokenSource.Cancel();
         WaitForWorkersAsync().GetAwaiter().GetResult();

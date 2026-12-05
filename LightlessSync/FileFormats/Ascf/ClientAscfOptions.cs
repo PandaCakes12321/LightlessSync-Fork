@@ -28,11 +28,19 @@ internal static class ClientAscfOptions
 
     public static Lz4FormatOptions Lz4 { get; } = Lz4FormatOptions.Default;
 
-    public static AscfReaderOptions CreateHashingReader(string expectedHash)
+    public static Lz4FormatOptions Lz4FileHashing { get; } = Lz4 with
+    {
+        CopyBufferSize = 256 * 1024,
+        PreferNativeBlake3 = true,
+    };
+
+    public static AscfReaderOptions CreateHashingReader(string expectedHash, long expectedRawSize = 0)
         => Reader with
         {
             ResultHashAlgorithms = GetRawHashAlgorithm(expectedHash),
+            PreferNativeBlake3 = true,
             VerifyAdditionalStoredHashes = false,
+            MaxRawFileBytes = expectedRawSize > 0 ? Math.Min(Reader.MaxRawFileBytes, expectedRawSize) : Reader.MaxRawFileBytes,
         };
 
     public static AscfWriterOptions CreateUploadWriter(string expectedHash)

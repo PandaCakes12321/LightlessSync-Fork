@@ -1,6 +1,6 @@
 ﻿namespace LightlessSync.Utils;
 
-public class ValueProgress<T> : Progress<T>
+public sealed class ValueProgress<T> : IProgress<T>
 {
     private readonly Lock _lock = new();
     private T? _value;
@@ -19,19 +19,7 @@ public class ValueProgress<T> : Progress<T>
         }
     }
 
-    protected override void OnReport(T value)
-    {
-        Value = value;
-        base.OnReport(value);
-    }
+    public void Report(T value) => Value = value;
 
-    public void Report(T value)
-    {
-        OnReport(value);
-    }
-
-    public void Clear()
-    {
-        Value = default;
-    }
+    public void Clear() => Value = default;
 }

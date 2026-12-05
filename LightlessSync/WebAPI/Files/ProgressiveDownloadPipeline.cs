@@ -1,4 +1,3 @@
-using LightlessSync.Utils;
 using System.Runtime.ExceptionServices;
 
 namespace LightlessSync.WebAPI.Files;
@@ -17,18 +16,20 @@ internal sealed class ProgressiveDownloadPipeline
         long availableLength,
         Func<ProgressiveFileReadStream, CancellationToken, Task> consumer,
         Func<CancellationToken, ValueTask<IAsyncDisposable>> acquireContext,
-        CancellationToken token)
+        CancellationToken token,
+        int recentByteCapacity = 0,
+        Task<bool>? shouldConsume = null)
     {
         ArgumentNullException.ThrowIfNull(consumer);
         ArgumentNullException.ThrowIfNull(acquireContext);
 
-        var stream = new ProgressiveFileReadStream(path, availableLength);
+        var stream = new ProgressiveFileReadStream(path, availableLength, recentByteCapacity);
         try
         {
             _cancellationTokenSource = CancellationTokenSource.CreateLinkedTokenSource(token);
             _stream = stream;
             TransferToken = _cancellationTokenSource.Token;
-            _consumerTask = ConsumeAsync(consumer, acquireContext);
+            _consumerTask = ConsumeAsync(consumer, acquireContext, shouldConsume);
         }
         catch
         {
@@ -39,13 +40,12 @@ internal sealed class ProgressiveDownloadPipeline
 
     public CancellationToken TransferToken { get; }
 
-    public void Publish(long availableLength)
-    {
-        _consumerFailure?.Throw();
-        if (_consumerTask.IsFaulted || _consumerTask.IsCanceled)
-            _consumerTask.GetAwaiter().GetResult();
+    public bool WouldUnblockReader(long availableLength) => _stream.WouldUnblockReader(availableLength);
 
-        _stream.AdvanceTo(availableLength);
+    public void Publish(long availableLength, ReadOnlySpan<byte> appended = default)
+    {
+        Volatile.Read(ref _consumerFailure)?.Throw();
+        _stream.AdvanceTo(availableLength, appended);
     }
 
     public Task CompleteAsync()
@@ -62,38 +62,24 @@ internal sealed class ProgressiveDownloadPipeline
         BeginFinish();
         Volatile.Write(ref _producerFailure, producerFailure);
         _stream.Complete(producerFailure);
-        await ShutdownSequence.RunAsync(_cancellationTokenSource.CancelAsync, async () =>
-            {
-                try
-                {
-                    await FinishAsync().ConfigureAwait(false);
-                }
-                catch
-                {
-                    // consumer failures are restored below after resources are released
-                }
-
-                _consumerFailure?.Throw();
-            })
-            .ConfigureAwait(false);
+        await _cancellationTokenSource.CancelAsync().ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
+        await FinishAsync(aborting: true).ConfigureAwait(false);
     }
 
     private async Task ConsumeAsync(
         Func<ProgressiveFileReadStream, CancellationToken, Task> consumer,
-        Func<CancellationToken, ValueTask<IAsyncDisposable>> acquireContext)
+        Func<CancellationToken, ValueTask<IAsyncDisposable>> acquireContext,
+        Task<bool>? shouldConsume)
     {
         try
         {
-            await using (await acquireContext(TransferToken).ConfigureAwait(false))
+            await using (_stream.ConfigureAwait(false))
             {
-                try
-                {
-                    await consumer(_stream, TransferToken).ConfigureAwait(false);
-                }
-                finally
-                {
-                    await _stream.DisposeAsync().ConfigureAwait(false);
-                }
+                if (shouldConsume is not null && !await shouldConsume.WaitAsync(TransferToken).ConfigureAwait(false))
+                    return;
+
+                _stream.OwnReadContext(await acquireContext(TransferToken).ConfigureAwait(false));
+                await consumer(_stream, TransferToken).ConfigureAwait(false);
             }
         }
         catch (Exception ex)
@@ -102,28 +88,21 @@ internal sealed class ProgressiveDownloadPipeline
             if (producerFailure is null
                 || (!ReferenceEquals(ex, producerFailure) && ex is not OperationCanceledException))
             {
-                Interlocked.CompareExchange(
-                    ref _consumerFailure,
-                    ExceptionDispatchInfo.Capture(ex),
-                    null);
+                Volatile.Write(ref _consumerFailure, ExceptionDispatchInfo.Capture(ex));
             }
 
-            await _cancellationTokenSource.CancelAsync().ConfigureAwait(false);
+            await _cancellationTokenSource.CancelAsync().ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
             throw;
         }
     }
 
-    private async Task FinishAsync()
+    private async Task FinishAsync(bool aborting = false)
     {
-        try
-        {
-            await _consumerTask.ConfigureAwait(false);
-        }
-        finally
-        {
-            await _stream.DisposeAsync().ConfigureAwait(false);
-            _cancellationTokenSource.Dispose();
-        }
+        using var cancellation = _cancellationTokenSource;
+        await _consumerTask.ConfigureAwait(aborting ? ConfigureAwaitOptions.SuppressThrowing : ConfigureAwaitOptions.None);
+
+        if (aborting)
+            _consumerFailure?.Throw();
     }
 
     private void BeginFinish()
