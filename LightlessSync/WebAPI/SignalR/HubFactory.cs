@@ -1,3 +1,4 @@
+using Dalamud.Networking.Http;
 using LightlessSync.API.Dto.User;
 using LightlessSync.API.Routing;
 using LightlessSync.API.SignalR;
@@ -21,7 +22,8 @@ namespace LightlessSync.WebAPI.SignalR;
 public sealed class HubFactory(
     ILogger<HubFactory> logger,
     ILoggerProvider pluginLog,
-    [FromKeyedServices(GatewayDirectory.HttpClientKey)] HttpClient serviceHttpClient)
+    [FromKeyedServices(GatewayDirectory.HttpClientKey)] HttpClient serviceHttpClient,
+    HappyEyeballsCallback happyEyeballs)
 {
     private static readonly TimeSpan ShutdownTimeout = TimeSpan.FromSeconds(5);
     private static readonly ClientCapabilitiesDto ClientCapabilities = CreateClientCapabilities(
@@ -54,7 +56,11 @@ public sealed class HubFactory(
         return new HubConnectionBuilder()
             .WithUrl(new Uri(authentication.Route.BaseUri, ILightlessHub.Path), options =>
             {
-                options.HttpMessageHandlerFactory = handler => ServiceOriginHandler.Protect(handler, authentication.Route.BaseUri);
+                options.HttpMessageHandlerFactory = handler =>
+                {
+                    handler.Dispose();
+                    return new ServiceOriginHandler(ServiceOriginHandler.CreateTransport(happyEyeballs), authentication.Route.BaseUri);
+                };
                 options.WebSocketFactory = (context, cancellationToken) => ServiceOriginHandler.ConnectWebSocketAsync(
                     context, serviceHttpClient, authentication.Route.BaseUri, cancellationToken);
                 options.AccessTokenProvider = authentication.GetAccessTokenAsync;
