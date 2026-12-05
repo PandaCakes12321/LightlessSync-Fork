@@ -1,4 +1,3 @@
-using LightlessSync.API.Data;
 using LightlessSync.LightlessConfiguration.Configurations;
 using LightlessSync.Utils;
 
@@ -12,6 +11,8 @@ namespace LightlessSync.Services.TextureCompression
         public int MaxDimension { get; }
         public bool IsFull => MaxDimension == 0;
         public static Xubc7TextureOutputPolicy Full => default;
+
+        internal bool CanSatisfy(Xubc7TextureOutputPolicy requested) => IsFull || this == requested;
 
         internal static Xubc7TextureOutputPolicy Partial(int maxDimension)
             => new(TextureOptimizationDefaults.ResolveMaxDimension(maxDimension));
@@ -40,34 +41,12 @@ namespace LightlessSync.Services.TextureCompression
             foreach (string gamePath in gamePaths)
             {
                 hasPath = true;
-                if (!AssetPathClassifier.IsTexturePath(gamePath)
+                if (string.IsNullOrWhiteSpace(gamePath) || !AssetPathClassifier.IsTexturePath(gamePath)
                     || determineMapKind(gamePath) is TextureMapKind.Unknown or TextureMapKind.Index)
                     return Xubc7TextureOutputPolicy.Full;
             }
 
             return hasPath ? Xubc7TextureOutputPolicy.Partial(MaxDimension) : Xubc7TextureOutputPolicy.Full;
-        }
-
-        internal Dictionary<string, Xubc7TextureOutputPolicy> ResolveByHash(
-            IEnumerable<FileReplacementData> replacements,
-            Func<string, TextureMapKind> determineMapKind,
-            IReadOnlySet<string>? originalTextureHashes = null)
-        {
-            Dictionary<string, Xubc7TextureOutputPolicy> policies = new(StringComparer.OrdinalIgnoreCase);
-            foreach (FileReplacementData replacement in replacements)
-            {
-                if (replacement is null || string.IsNullOrWhiteSpace(replacement.Hash))
-                    continue;
-
-                if (policies.TryGetValue(replacement.Hash, out Xubc7TextureOutputPolicy existing) && existing.IsFull)
-                    continue;
-
-                policies[replacement.Hash] = originalTextureHashes?.Contains(replacement.Hash) == true
-                    ? Xubc7TextureOutputPolicy.Full
-                    : Resolve(replacement.GamePaths ?? [], determineMapKind);
-            }
-
-            return policies;
         }
     }
 }

@@ -27,7 +27,7 @@ public abstract class ConfigurationServiceBase<T> : IConfigService<T> where T : 
     {
         get
         {
-            var current = Volatile.Read(ref _currentConfigInternal).Value;
+            var current = ReadCurrent();
             if (Interlocked.Exchange(ref _saveDefaultConfigPending, 0) != 0)
             {
                 Save();
@@ -38,6 +38,8 @@ public abstract class ConfigurationServiceBase<T> : IConfigService<T> where T : 
     }
     public abstract string ConfigurationName { get; }
     public string ConfigurationPath => Path.Combine(ConfigurationDirectory, ConfigurationName);
+
+    internal T ReadCurrent() => Volatile.Read(ref _currentConfigInternal).Value;
 
     public void Dispose()
     {

@@ -3,17 +3,16 @@ using LightlessSync.Interop.Ipc.Framework;
 using LightlessSync.PlayerData.Handlers;
 using LightlessSync.Services;
 using LightlessSync.Services.Mediator;
-using Microsoft.Extensions.Logging;
 using Luna;
 using Penumbra.Api.IpcSubscribers;
 
 namespace LightlessSync.Interop.Ipc.Penumbra;
 
 public sealed class PenumbraResource(
-    ILogger logger,
+    IpcServiceBase owner,
     IDalamudPluginInterface pluginInterface,
     DalamudUtilService dalamudUtil,
-    LightlessMediator mediator) : PenumbraBase(logger, dalamudUtil, mediator)
+    LightlessMediator mediator) : PenumbraBase(owner, dalamudUtil)
 {
     private readonly GetGameObjectResourcePaths _gameObjectResourcePaths = new(pluginInterface);
     private readonly ResolvePlayerPathsAsync _resolvePlayerPaths = new(pluginInterface);
@@ -64,6 +63,7 @@ public sealed class PenumbraResource(
 
     internal string GetPlayerMetaManipulationsForCapture()
     {
+        DalamudUtil.EnsureIsOnFramework();
         if (!IsAvailable)
         {
             throw new InvalidOperationException("Penumbra IPC is unavailable");
@@ -103,9 +103,8 @@ public sealed class PenumbraResource(
         return await _resolvePlayerPaths.Invoke(forwardPaths, reversePaths).ConfigureAwait(false);
     }
 
-    public override void Dispose()
+    protected override void DisposeCore()
     {
-        base.Dispose();
         _gameObjectResourcePathResolved.Dispose();
     }
 }

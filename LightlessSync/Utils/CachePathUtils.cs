@@ -7,6 +7,10 @@ namespace LightlessSync.Utils;
 
 public static partial class CachePathUtils
 {
+    internal static StringComparison LocalPathComparison
+        => OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
+    internal static StringComparer LocalPathComparer { get; } = StringComparer.FromComparison(LocalPathComparison);
+
     internal static string ResolveDirectory(string path, IPlatformPaths paths, IUnixCommandRunner commands)
     {
         if (!paths.SupportsUnix)
@@ -15,6 +19,9 @@ public static partial class CachePathUtils
                 throw new IOException("Could not resolve directory path");
             return canonical;
         }
+
+        if (paths.ResolveUnixDirectory(path) is { } resolvedDirectory)
+            return resolvedDirectory;
 
         UnixCommandResult result = commands.Run("/bin/sh",
             ["-c", "cd -P \"$1\" || exit\nprintf '%s\\000' \"$PWD\"", "lightless-realpath", paths.ToUnixPath(path)],
@@ -167,7 +174,7 @@ public static partial class CachePathUtils
             .Replace(Path.AltDirectorySeparatorChar, Path.DirectorySeparatorChar);
 
     private static bool IsPathUnderCore(string fullPath, string fullDirectory)
-        => IsPathUnderCore(fullPath, fullDirectory, StringComparison.OrdinalIgnoreCase, Path.DirectorySeparatorChar);
+        => IsPathUnderCore(fullPath, fullDirectory, LocalPathComparison, Path.DirectorySeparatorChar);
 
     private static bool IsPathUnderCore(string fullPath, string fullDirectory, StringComparison comparison, char separator)
     {
@@ -202,6 +209,17 @@ public static partial class CachePathUtils
         foreach (var segment in segments)
         {
             current = Path.Combine(current, segment);
+            if (!OperatingSystem.IsWindows())
+            {
+                try
+                {
+                    if ((File.GetAttributes(current) & FileAttributes.ReparsePoint) != 0)
+                        return true;
+                }
+                catch (FileNotFoundException) { break; }
+                catch (DirectoryNotFoundException) { break; }
+                continue;
+            }
             uint attributes = GetFileAttributesW(WindowsFilePath.EnsureExtendedPrefix(current));
             if (attributes == uint.MaxValue)
             {
@@ -276,13 +294,19 @@ public static partial class CachePathUtils
 
     private static unsafe bool TryGetFinalPath(string fullPath, out string finalPath)
     {
+        if (!OperatingSystem.IsWindows())
+        {
+            finalPath = PlatformPaths.ResolveExistingUnixPath(fullPath) ?? string.Empty;
+            return finalPath.Length != 0;
+        }
+
         finalPath = string.Empty;
         using var handle = CreateFileW(
             fullPath,
             FileReadAttributes,
-            FileShareRead | FileShareWrite | FileShareDelete,
+            SharedFileAccess,
             nint.Zero,
-            OpenExisting,
+            FileMode.Open,
             FileFlagBackupSemantics,
             nint.Zero);
         if (handle.IsInvalid)
@@ -325,11 +349,23 @@ public static partial class CachePathUtils
         }
     }
 
+    internal static SafeFileHandle? OpenExistingForRead(string path)
+    {
+        if (!OperatingSystem.IsWindows())
+            return File.Exists(path) ? File.OpenHandle(path, FileMode.Open, FileAccess.Read, SharedFileAccess) : null;
+
+        const uint genericRead = 0x80000000;
+        const uint securitySqosPresent = 0x00100000;
+        var fullPath = WindowsFilePath.EnsureExtendedPrefix(Path.GetFullPath(path));
+        var handle = CreateFileW(fullPath, genericRead, SharedFileAccess, 0, FileMode.Open, securitySqosPresent, 0);
+        if (!handle.IsInvalid)
+            return handle;
+        handle.Dispose();
+        return null;
+    }
+
     private const uint FileReadAttributes = 0x0080;
-    private const uint FileShareRead = 0x00000001;
-    private const uint FileShareWrite = 0x00000002;
-    private const uint FileShareDelete = 0x00000004;
-    private const uint OpenExisting = 3;
+    private const FileShare SharedFileAccess = FileShare.ReadWrite | FileShare.Delete;
     private const uint FileFlagBackupSemantics = 0x02000000;
 
     [LibraryImport("kernel32.dll", SetLastError = true, StringMarshalling = StringMarshalling.Utf16)]
@@ -339,9 +375,9 @@ public static partial class CachePathUtils
     private static extern SafeFileHandle CreateFileW(
         string fileName,
         uint desiredAccess,
-        uint shareMode,
+        FileShare shareMode,
         nint securityAttributes,
-        uint creationDisposition,
+        FileMode creationDisposition,
         uint flagsAndAttributes,
         nint templateFile);
 

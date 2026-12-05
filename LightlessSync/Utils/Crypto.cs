@@ -93,13 +93,13 @@ public static class Crypto
     /// <exception cref="ArgumentOutOfRangeException">Not a valid HashAlgo or Filepath</exception>
     public static string ComputeFileHash(string filePath, HashAlgo algo)
     {
-        using var stream = OpenFileForHashing(filePath, asynchronous: false);
+        using var stream = OpenFileForHashing(filePath);
         return ComputeStreamHash(stream, algo);
     }
 
     internal static FileHashes ComputeFileHashes(string filePath)
     {
-        using var stream = OpenFileForHashing(filePath, asynchronous: false);
+        using var stream = OpenFileForHashing(filePath);
         return ComputeStreamHashes(stream);
     }
 
@@ -167,7 +167,7 @@ public static class Crypto
     private static string ComputeStreamHashSha1(Stream stream, CancellationToken cancellationToken)
     {
         using var sha1 = IncrementalHash.CreateHash(HashAlgorithmName.SHA1);
-        var buffer = ArrayPool<byte>.Shared.Rent(_bufferSize);
+        var buffer = RentHashBuffer(stream);
 
         try
         {
@@ -225,7 +225,7 @@ public static class Crypto
     private static string ComputeStreamHashBlake3(Stream stream, CancellationToken cancellationToken)
     {
         using var hasher = CreateBlake3Hasher();
-        var buffer = ArrayPool<byte>.Shared.Rent(_bufferSize);
+        var buffer = RentHashBuffer(stream);
 
         try
         {
@@ -244,6 +244,12 @@ public static class Crypto
         }
     }
 
+    private static byte[] RentHashBuffer(Stream stream)
+    {
+        const int largeFileBufferSize = 256 * 1024;
+        return ArrayPool<byte>.Shared.Rent(stream is FileStream { CanSeek: true, Length: >= largeFileBufferSize }
+            ? largeFileBufferSize : _bufferSize);
+    }
 
     /// <summary>
     /// Computes an file hash with Blake3 asynchronously
@@ -275,7 +281,7 @@ public static class Crypto
         }
     }
 
-    private static FileStream OpenFileForHashing(string filePath, bool asynchronous)
+    internal static FileStream OpenFileForHashing(string filePath, bool asynchronous = false)
         => new(
             filePath,
             FileMode.Open,

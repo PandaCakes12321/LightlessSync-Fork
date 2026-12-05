@@ -24,6 +24,9 @@ internal static partial class NativeExecutableCodeMemory
     }
 
     public static Instruction[] ReadInstructions(nint address, nint sectionStart, int sectionLength)
+        => ReadInstructions(address, sectionStart, sectionLength, sectionStart);
+
+    public static Instruction[] ReadInstructions(nint address, nint sectionStart, int sectionLength, nint sourceSectionStart)
     {
         nint end = sectionStart + sectionLength;
         if (sectionLength <= 0 || address < sectionStart || address >= end)
@@ -32,7 +35,7 @@ internal static partial class NativeExecutableCodeMemory
         if (length > end - address)
             throw new InvalidOperationException("Native unwind range extends beyond the executable section");
         byte[] bytes = new byte[length];
-        Marshal.Copy(address, bytes, 0, length);
+        Marshal.Copy(sourceSectionStart + (address - sectionStart), bytes, 0, length);
         return NativeInstructionDecoder.Decode(bytes, (ulong)address);
     }
 

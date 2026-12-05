@@ -5,12 +5,14 @@ namespace LightlessSync.LightlessConfiguration;
 public static class ConfigurationExtensions
 {
     public static bool HasValidSetup(this LightlessConfig configuration)
-        => !configuration.SetupPending && configuration.HasValidStorage();
+        => configuration.HasCompletedSetup() && Directory.Exists(configuration.CacheFolder);
+
+    internal static bool HasCompletedSetup(this LightlessConfig configuration)
+        => !configuration.SetupPending && configuration.HasConfiguredStorage();
+
+    internal static bool HasConfiguredStorage(this LightlessConfig configuration)
+        => configuration.AcceptedAgreement && configuration.InitialScanComplete && !string.IsNullOrEmpty(configuration.CacheFolder);
 
     public static bool HasValidStorage(this LightlessConfig configuration)
-    {
-        return configuration.AcceptedAgreement && configuration.InitialScanComplete
-                    && !string.IsNullOrEmpty(configuration.CacheFolder)
-                    && Directory.Exists(configuration.CacheFolder);
-    }
+        => configuration.HasConfiguredStorage() && Directory.Exists(configuration.CacheFolder);
 }

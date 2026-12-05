@@ -106,13 +106,14 @@ public class RedrawManager(
         Func<ICharacter, PenumbraRedrawOperationResult> action,
         CancellationToken token)
     {
-        lightlessMediator.Publish(new PenumbraStartRedrawMessage(handler.Address));
+        var redrawId = Guid.NewGuid();
+        lightlessMediator.Publish(new PenumbraStartRedrawMessage(redrawId, handler.Address));
 
         try
         {
             using var disposalCancellation = CreateRedrawCancellation(token);
             var disposalToken = disposalCancellation.Token;
-            using var actionCts = CancellationTokenSource.CreateLinkedTokenSource(token, disposalToken);
+            using var actionCts = CancellationTokenSource.CreateLinkedTokenSource(disposalToken);
             actionCts.CancelAfter(TimeSpan.FromSeconds(15));
 
             var operationResult = PenumbraRedrawOperationResult.Failed;
@@ -144,7 +145,6 @@ public class RedrawManager(
             if (operationResult == PenumbraRedrawOperationResult.Applied
                 && !disposalToken.IsCancellationRequested)
             {
-                using var waitCts = CancellationTokenSource.CreateLinkedTokenSource(token, disposalToken);
                 bool drawCompleted;
                 using (OperationTimingProfile.MeasureCurrent("redraw.post_wait"))
                 {
@@ -154,13 +154,13 @@ public class RedrawManager(
                             handler,
                             applicationId,
                             ActorDrawReadinessService.ActorDrawWaitOptions.AfterMutation(30000),
-                            waitCts.Token)
+                            disposalToken)
                         .ConfigureAwait(false);
                 }
 
                 if (!drawCompleted)
                 {
-                    waitCts.Token.ThrowIfCancellationRequested();
+                    disposalToken.ThrowIfCancellationRequested();
                     logger.LogDebug("[{applicationId}] Redraw draw wait did not complete for {handler}", applicationId, handler);
                     return PenumbraRedrawOperationResult.Failed;
                 }
@@ -172,7 +172,7 @@ public class RedrawManager(
         }
         finally
         {
-            lightlessMediator.Publish(new PenumbraEndRedrawMessage(handler.Address));
+            lightlessMediator.Queue(new PenumbraEndRedrawMessage(redrawId), executionGuard: null);
         }
     }
 

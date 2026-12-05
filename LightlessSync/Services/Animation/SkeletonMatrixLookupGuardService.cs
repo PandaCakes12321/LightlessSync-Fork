@@ -30,13 +30,7 @@ internal sealed class SkeletonMatrixLookupGuardService(
 
         try
         {
-            var patches = ResolvePatches(cancellationToken);
-            var transaction = new ExecutableBytePatchTransaction(
-                patches,
-                NativeExecutableCodeMemory.ReadByte,
-                NativeExecutableCodeMemory.WriteByte);
-
-            await FrameworkThreadUtility.RunAsync(framework, () => Install(transaction), cancellationToken)
+            await FrameworkThreadUtility.PrepareAndRunAsync(framework, ResolveAddresses, Install, cancellationToken)
                 .ConfigureAwait(false);
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
@@ -88,11 +82,11 @@ internal sealed class SkeletonMatrixLookupGuardService(
         LookupPatchDefinition definition,
         Func<nint, byte> readByte)
     {
-        ValidateBranchTarget(match, definition.Name, "missing handle", definition.MissingHandleBranchOffset,
+        _ = ReadBranchDisplacement(match, definition.Name, "missing handle", definition.MissingHandleBranchOffset,
             0x74, definition.IdentityBlockOffset, readByte);
         NativeExecutableCodeMemory.ValidateInstructions(match + definition.NullBlockOffset, [0x33, 0xC0], readByte);
         NativeExecutableCodeMemory.ValidateInstructions(match + definition.IdentityBlockOffset, [0x48, 0x8D, 0x05], readByte);
-        ValidateBranchTarget(match, definition.Name, "out of range", definition.RangeBranchOffset,
+        byte originalDisplacement = ReadBranchDisplacement(match, definition.Name, "out of range", definition.RangeBranchOffset,
             0x76, definition.NullBlockOffset, readByte);
 
         var displacementAddress = match + definition.RangeBranchOffset + 1;
@@ -103,35 +97,25 @@ internal sealed class SkeletonMatrixLookupGuardService(
         return new ExecutableBytePatch(
             definition.Name,
             displacementAddress,
-            readByte(displacementAddress),
+            originalDisplacement,
             unchecked((byte)(sbyte)replacementDisplacement));
     }
 
-    private IReadOnlyList<ExecutableBytePatch> ResolvePatches(CancellationToken cancellationToken)
-    {
-        var patches = new List<ExecutableBytePatch>(PatchDefinitions.Length);
-        foreach (var definition in PatchDefinitions)
-        {
-            var matches = sigScanner.ScanAllText(definition.Signature, cancellationToken).ToArray();
-            if (matches.Length != 1)
-            {
-                throw new InvalidOperationException(
-                    $"{definition.Name} signature returned {matches.Length} matches; expected exactly one");
-            }
+    private nint[] ResolveAddresses(CancellationToken cancellationToken)
+        => PatchDefinitions.Select(definition => sigScanner.ScanUniqueText(definition.Signature, cancellationToken)).ToArray();
 
-            patches.Add(ResolvePatch(matches[0], definition, NativeExecutableCodeMemory.ReadByte));
-        }
-
-        return patches;
-    }
-
-    private void Install(ExecutableBytePatchTransaction transaction)
+    private void Install(nint[] addresses)
     {
         lock (_lifecycleLock)
         {
             if (_disposed)
                 return;
 
+            var patches = new ExecutableBytePatch[addresses.Length];
+            for (int i = 0; i < addresses.Length; ++i)
+                patches[i] = ResolvePatch(addresses[i], PatchDefinitions[i], NativeExecutableCodeMemory.ReadByte);
+            var transaction = new ExecutableBytePatchTransaction(patches,
+                NativeExecutableCodeMemory.ReadByte, NativeExecutableCodeMemory.WriteByte);
             _transaction = transaction;
             try
             {
@@ -173,7 +157,7 @@ internal sealed class SkeletonMatrixLookupGuardService(
         }
     }
 
-    private static void ValidateBranchTarget(
+    private static byte ReadBranchDisplacement(
         nint match,
         string name,
         string branchName,
@@ -190,13 +174,14 @@ internal sealed class SkeletonMatrixLookupGuardService(
                 $"{name} {branchName} branch contained opcode 0x{actualOpcode:X2}; expected 0x{opcode:X2}");
         }
 
-        var displacement = unchecked((sbyte)readByte(branchAddress + 1));
-        var actualTarget = branchOffset + 2 + displacement;
+        byte displacement = readByte(branchAddress + 1);
+        var actualTarget = branchOffset + 2 + unchecked((sbyte)displacement);
         if (actualTarget != targetOffset)
         {
             throw new InvalidOperationException(
                 $"{name} {branchName} branch targeted +0x{actualTarget:X}; expected +0x{targetOffset:X}");
         }
+        return displacement;
     }
 
     internal readonly record struct LookupPatchDefinition(

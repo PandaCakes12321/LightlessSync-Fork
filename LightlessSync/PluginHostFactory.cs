@@ -10,7 +10,6 @@ using LightlessSync.WebAPI.Routing;
 using LightlessSync.Interop;
 using LightlessSync.Interop.Ipc;
 using LightlessSync.Interop.Ipc.Framework;
-using LightlessSync.Interop.Ipc.Penumbra;
 using LightlessSync.LightlessConfiguration;
 using LightlessSync.LightlessConfiguration.Configurations;
 using LightlessSync.PlayerData.Factories;
@@ -44,6 +43,7 @@ using LightlessSync.UI.Components.Popup;
 using LightlessSync.UI.Handlers;
 using LightlessSync.UI.Optimization.Rows;
 using LightlessSync.UI.PairList;
+using LightlessSync.UI.ServerInfoBar;
 using LightlessSync.UI.Services;
 using LightlessSync.UI.Tags;
 using LightlessSync.Utils;
@@ -58,23 +58,25 @@ using Microsoft.Extensions.Logging;
 using NReco.Logging.File;
 using System.Net;
 using System.Net.Http.Headers;
-using System.Reflection;
 
 namespace LightlessSync;
 
 internal static class PluginHostFactory
 {
+    private static readonly ProductInfoHeaderValue UserAgent = new("LightlessSync",
+        typeof(PluginHostFactory).Assembly.GetName().Version!.ToString(3));
+
     public static IHost Build(string traceDirectory, PluginHostDependencies dependencies,
-        ShutdownParticipants terminalShutdown)
+        ShutdownParticipants terminalShutdown, LightlessConfigService mainConfig)
     {
-        return new HostBuilder().UseContentRoot(dependencies.PluginInterface.ConfigDirectory.FullName)
+        return new HostBuilder().UseContentRoot(mainConfig.ConfigurationDirectory)
             .UseDefaultServiceProvider(options =>
             {
                 options.ValidateScopes = true;
                 options.ValidateOnBuild = true;
             })
             .ConfigureLogging(logging => ConfigureLogging(logging, traceDirectory, dependencies))
-            .ConfigureServices(services => ConfigureServices(services, dependencies, terminalShutdown))
+            .ConfigureServices(services => ConfigureServices(services, dependencies, terminalShutdown, mainConfig))
             .Build();
     }
 
@@ -93,11 +95,12 @@ internal static class PluginHostFactory
     }
 
     internal static void ConfigureServices(IServiceCollection services, PluginHostDependencies dependencies,
-        ShutdownParticipants terminalShutdown)
+        ShutdownParticipants terminalShutdown, LightlessConfigService mainConfig)
     {
-        var configDir = dependencies.PluginInterface.ConfigDirectory.FullName;
+        var configDir = mainConfig.ConfigurationDirectory;
 
         // Core infrastructure
+        services.AddSingleton(TimeProvider.System);
         services.AddSingleton(new WindowSystem("LightlessSync"));
         services.AddSingleton<FileDialogManager>();
         services.AddSingleton(new Dalamud.Localization("LightlessSync.Localization.", string.Empty, useEmbedded: true));
@@ -129,7 +132,6 @@ internal static class PluginHostFactory
         services.AddSingleton<CacheFolderValidator>();
         services.AddSingleton<IPlatformFileSystem, PlatformFileSystem>();
         services.AddSingleton<FileCacheMutationService>();
-        services.AddSingleton<FileCacheHashService>();
         services.AddSingleton<CacheLeaseRegistry>();
         services.AddSingleton<FileCacheManager>();
         services.AddSingleton<StorageCapacityService>();
@@ -189,6 +191,7 @@ internal static class PluginHostFactory
         services.AddSingleton<MdlDecimationPipeline>();
         services.AddSingleton<ModelDecimationService>();
         services.AddSingleton<PairAssetResolutionScheduler>();
+        services.AddSingleton<PairAssetResolver>();
         services.AddSingleton<PairAssetOptimizationScheduler>();
         services.AddSingleton<PairOptimizationService>();
         services.AddSingleton<PairOutboundDispatchRules>();
@@ -198,6 +201,7 @@ internal static class PluginHostFactory
         services.AddSingleton<ILocalCharacterDataSnapshotProvider>(sp =>
             sp.GetRequiredService<LocalCharacterDataSnapshotStore>());
         services.AddSingleton<GameObjectHandlerFactory>();
+        services.AddSingleton<LocalCapturePipeline>();
         services.AddSingleton<PlayerDataFactory>();
         services.AddSingleton<FileDownloadDeduplicator>();
         services.AddSingleton<ShardHealthTracker>();
@@ -293,44 +297,10 @@ internal static class PluginHostFactory
         services.AddSingleton<PairInboundFilterPolicy>();
         services.AddSingleton<PairUiService>();
         services.AddSingleton<TextureIconService>();
-        services.AddSingleton(sp => new PairHandlerFactory(
-            sp.GetRequiredService<ILoggerFactory>(),
-            sp.GetRequiredService<LightlessMediator>(),
-            sp.GetRequiredService<GameObjectHandlerFactory>(),
-            sp.GetRequiredService<IpcManager>(),
-            sp.GetRequiredService<FileDownloadManager>(),
-            sp.GetRequiredService<PluginWarningNotificationService>(),
-            sp.GetRequiredService<DalamudUtilService>(),
-            sp.GetRequiredService<ActorObjectService>(), sp.GetRequiredService<ActorDrawReadinessService>(),
-            dependencies.Framework,
-            sp.GetRequiredService<FileCacheManager>(),
-            sp.GetRequiredService<PlayerPerformanceConfigService>(),
-            sp.GetRequiredService<PlayerPerformanceService>(),
-            sp.GetRequiredService<XivDataAnalyzer>(),
-            sp.GetRequiredService<PairProcessingLimiter>(),
-            sp.GetRequiredService<ServerConfigurationManager>(),
-            sp.GetRequiredService<TextureDownscaleService>(),
-            sp.GetRequiredService<TextureDerivedCacheService>(),
-            sp.GetRequiredService<ModelDecimationService>(),
-            sp.GetRequiredService<PairAssetResolutionScheduler>(),
-            sp.GetRequiredService<PairAssetOptimizationScheduler>(), sp.GetRequiredService<PapAnimationService>(),
-            sp.GetRequiredService<PapRebuildArtifactProcessScope>(),
-            sp.GetRequiredService<LightlessConfigService>(),
-            sp.GetRequiredService<BlacklistService>(),
-            sp.GetRequiredService<SoundActivityMonitor>(), sp.GetRequiredService<PairInboundFilterPolicy>(),
-            sp.GetRequiredService<PairRedrawEventTracker>(), sp.GetRequiredService<PenumbraIntegration>(),
-            sp.GetRequiredService<PulsarIntegration>(), sp.GetRequiredService<PairIntegrationApplyRunner>(),
-            sp.GetRequiredService<PairIntegrationCleanupFactory>(), sp.GetRequiredService<CharacterSyncAlgebra>()));
+        services.AddSingleton<PairHandlerFactory>();
 
-        services.AddSingleton(sp => new DtrEntry(sp.GetRequiredService<ILogger<DtrEntry>>(), dependencies.DtrBar,
-            sp.GetRequiredService<LightlessConfigService>(),
-            sp.GetRequiredService<LightlessMediator>(),
-            sp.GetRequiredService<PairUiService>(),
-            sp.GetRequiredService<PairRequestService>(),
-            sp.GetRequiredService<ApiController>(),
-            sp.GetRequiredService<ServerConfigurationManager>(),
-            sp.GetRequiredService<LightFinderService>(), sp.GetRequiredService<LightFinderPlayerService>(),
-            sp.GetRequiredService<DalamudUtilService>()));
+        services.AddSingleton<IServerInfoBarEntry, SyncStatusEntry>();
+        services.AddSingleton<IServerInfoBarEntry, LightfinderEntry>();
 
         // Light finder / redraw / context menu
         services.AddSingleton<RedrawManager>();
@@ -389,38 +359,30 @@ internal static class PluginHostFactory
                 // "The DefaultRequestVersion property doesn't apply to the SendAsync method"
                 DefaultRequestVersion = HttpVersion.Version30,
             };
-            var ver = Assembly.GetExecutingAssembly().GetName().Version;
-            httpClient.DefaultRequestHeaders.UserAgent.Add(new ProductInfoHeaderValue("LightlessSync",
-                $"{ver!.Major}.{ver.Minor}.{ver.Build}"));
+            httpClient.DefaultRequestHeaders.UserAgent.Add(UserAgent);
             return httpClient;
         });
 
-        services.AddKeyedSingleton<HttpClient>(GatewayDirectory.HttpClientKey, (_, _) =>
+        services.AddKeyedSingleton<SocketsHttpHandler>(GatewayDirectory.HttpClientKey, (_, _) => new()
         {
-            SocketsHttpHandler handler = new()
-            {
-                AllowAutoRedirect = false,
-                UseCookies = false,
-                EnableMultipleHttp2Connections = true,
-                PooledConnectionLifetime = TimeSpan.FromMinutes(2),
-                ConnectTimeout = TimeSpan.FromSeconds(10),
-            };
-            HttpClient client = new(handler);
-            Version version = Assembly.GetExecutingAssembly().GetName().Version!;
-            client.DefaultRequestHeaders.UserAgent.Add(new ProductInfoHeaderValue("LightlessSync",
-                $"{version.Major}.{version.Minor}.{version.Build}"));
+            AllowAutoRedirect = false,
+            UseCookies = false,
+            EnableMultipleHttp2Connections = true,
+            PooledConnectionLifetime = TimeSpan.FromMinutes(2),
+            ConnectTimeout = TimeSpan.FromSeconds(10),
+        });
+        services.AddKeyedSingleton<HttpClient>(GatewayDirectory.HttpClientKey, (sp, _) => CreateServiceHttpClient(sp));
+        services.AddKeyedSingleton<HttpClient>(ServerConfigurationManager.TokenPollHttpClientKey, (sp, _) =>
+        {
+            HttpClient client = CreateServiceHttpClient(sp);
+            client.Timeout = ServerConfigurationManager.XivAuthLoginTimeout;
             return client;
         });
         services.AddSingleton<GatewayRouteService>();
 
         // Lightless Config services
-        AddConfigService(services, sp =>
-        {
-            var cfg = new LightlessConfigService(configDir);
-            var theme = sp.GetRequiredService<UiThemeConfigService>();
-            LightlessSync.UI.Style.MainStyle.Init(cfg, theme);
-            return cfg;
-        });
+        services.AddSingleton(mainConfig);
+        services.AddSingleton<IConfigService<ILightlessConfiguration>>(mainConfig);
         AddConfigService(services, _ => new UiThemeConfigService(configDir));
         AddConfigService(services, _ => new ChatConfigService(configDir));
         AddConfigService(services, _ => new TempCollectionConfigService(configDir));
@@ -570,7 +532,7 @@ internal static class PluginHostFactory
         services.AddHostedService(sp => sp.GetRequiredService<PenumbraTempCollectionJanitor>());
         services.AddHostedService(sp => sp.GetRequiredService<DalamudUtilService>());
         services.AddHostedService(sp => sp.GetRequiredService<PerformanceCollectorService>());
-        services.AddHostedService(sp => sp.GetRequiredService<DtrEntry>());
+        services.AddHostedService<ServerInfoBarService>();
         services.AddHostedService(sp => sp.GetRequiredService<EventAggregator>());
         services.AddHostedService(sp => sp.GetRequiredService<IpcProvider>());
         services.AddHostedService(sp => sp.GetRequiredService<AnimationCacheSafetyService>());
@@ -586,6 +548,14 @@ internal static class PluginHostFactory
         services.AddHostedService(sp => sp.GetRequiredService<LightFinderPlateHandler>());
         services.AddHostedService(sp => sp.GetRequiredService<PlayerPerformanceService>());
         services.AddHostedService(sp => sp.GetRequiredService<LightFinderNativePlateHandler>());
+    }
+
+    private static HttpClient CreateServiceHttpClient(IServiceProvider services)
+    {
+        var handler = services.GetRequiredKeyedService<SocketsHttpHandler>(GatewayDirectory.HttpClientKey);
+        HttpClient client = new(handler, disposeHandler: false);
+        client.DefaultRequestHeaders.UserAgent.Add(UserAgent);
+        return client;
     }
 
     private static void AddConfigService<TService>(IServiceCollection services, Func<IServiceProvider, TService> factory)

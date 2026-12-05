@@ -51,9 +51,11 @@ public sealed class LightFinderPlayerService : DisposableMediatorSubscriberBase
         Mediator.Subscribe<PairDataChangedMessage>(this, _ => InvalidateSnapshot());
     }
 
+    internal int SnapshotVersion => Volatile.Read(ref _snapshotVersion);
+
     public IReadOnlyList<LightFinderPlayer> GetNearbyPlayers()
     {
-        int version = Volatile.Read(ref _snapshotVersion);
+        int version = SnapshotVersion;
         if (_builtSnapshotVersion == version)
         {
             return _snapshot;
@@ -66,7 +68,7 @@ public sealed class LightFinderPlayerService : DisposableMediatorSubscriberBase
 
         lock (_snapshotLock)
         {
-            version = Volatile.Read(ref _snapshotVersion);
+            version = SnapshotVersion;
             if (_builtSnapshotVersion == version)
             {
                 return _snapshot;

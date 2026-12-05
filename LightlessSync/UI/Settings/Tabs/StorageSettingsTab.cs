@@ -553,7 +553,7 @@ internal sealed class StorageSettingsTab : IDisposable
             if (_validationTask.IsCompletedSuccessfully)
             {
                 UiSharedService.TextWrapped(_validationTask.Result.Count > 0
-                    ? $"Storage validation complete: removed {_validationTask.Result.Count} invalid files."
+                    ? $"Storage validation found {_validationTask.Result.Count} issues."
                     : "Storage validation complete. No issues found.");
             }
             else if (_validationTask.IsCanceled)

@@ -16,6 +16,8 @@ internal sealed record ConnectionConfigurationSignature(
     string Uid,
     OAuthMisconfigReason MisconfigReason)
 {
+    internal string? PreferredGatewayId { get; init; }
+
     internal static ConnectionConfigurationSignature Create(
         int currentServerIndex,
         ServerStorage server,
@@ -35,7 +37,10 @@ internal sealed record ConnectionConfigurationSignature(
             server.UseOAuth2,
             ComputeCredentialFingerprint(credential),
             server.UseOAuth2 ? uid ?? string.Empty : string.Empty,
-            server.UseOAuth2 ? misconfigReason : OAuthMisconfigReason.None);
+            server.UseOAuth2 ? misconfigReason : OAuthMisconfigReason.None)
+        {
+            PreferredGatewayId = server.EnableGateways ? server.PreferredGatewayId : null,
+        };
     }
 
     private static string ComputeCredentialFingerprint(string? credential)

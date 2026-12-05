@@ -1,4 +1,4 @@
-using LightlessSync.Services.TextureCompression;
+using System.Collections.ObjectModel;
 
 namespace LightlessSync.WebAPI.Files.Models;
 
@@ -24,6 +24,6 @@ internal readonly record struct DownloadPreparationResult(
     long ObservedStateVersion,
     FileTransferConnection? Connection)
 {
-    public IReadOnlyDictionary<string, Xubc7TextureOutputPolicy>? Xubc7OutputPolicies { get; init; }
-    public IReadOnlySet<string>? OriginalTextureHashes { get; init; }
+    public IReadOnlyDictionary<string, DownloadAssetRequest> Assets { get; init; }
+        = ReadOnlyDictionary<string, DownloadAssetRequest>.Empty;
 }

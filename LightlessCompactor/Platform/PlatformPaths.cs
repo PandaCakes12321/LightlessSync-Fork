@@ -19,6 +19,10 @@ namespace LightlessSync.Platform
         /// <returns> an absolute path in the current Unix namespace, not necessarily outside a container </returns>
         string ToUnixPath(string processPath);
 
+        /// <summary> resolves an existing directory to its physical Unix path without starting a process </summary>
+        /// <returns> the canonical absolute path, or null when the runtime lacks this operation </returns>
+        string? ResolveUnixDirectory(string processPath);
+
         /// <summary> converts an absolute Unix path into a path usable by this process </summary>
         /// <returns> a process path, or throws when translation is unavailable </returns>
         string ToProcessPath(string unixPath);
@@ -114,18 +118,18 @@ namespace LightlessSync.Platform
             }
         }
 
-        private static string DecodeUnixPath(byte* source)
+        private static string DecodeUnixPath(byte* source, int sourceLength = -1)
         {
-            int length = MultiByteToWideChar(UnixCodePage, RejectInvalidBytes, source, -1, null, 0);
+            int length = MultiByteToWideChar(UnixCodePage, RejectInvalidBytes, source, sourceLength, null, 0);
             if (length <= 0)
                 throw new Win32Exception(Marshal.GetLastPInvokeError());
             char[] characters = new char[length];
             fixed (char* destination = characters)
             {
-                if (MultiByteToWideChar(UnixCodePage, RejectInvalidBytes, source, -1, destination, length) != length)
+                if (MultiByteToWideChar(UnixCodePage, RejectInvalidBytes, source, sourceLength, destination, length) != length)
                     throw new Win32Exception(Marshal.GetLastPInvokeError());
             }
-            return new string(characters, 0, length - 1);
+            return new string(characters, 0, sourceLength < 0 ? length - 1 : length);
         }
 
         private void RequireUnix()

@@ -1,29 +1,25 @@
-using Dalamud.Plugin;
 using Dalamud.Plugin.Services;
+using LightlessSync.LightlessConfiguration;
 using LightlessSync.PlayerData.Integrations;
+using LightlessSync.Services.Diagnostics;
 using LightlessSync.Services.TextureCompression;
+using LightlessSync.UI.Style;
 using LightlessSync.Utils;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
 using OtterTex;
-using System.Diagnostics;
 using System.Runtime.ExceptionServices;
 
 namespace LightlessSync;
 
-internal sealed class PluginLifecycle(
-    IDalamudPluginInterface pluginInterface,
-    IFramework framework,
-    IGameLifecycle gameLifecycle,
-    Func<string, ShutdownParticipants, IHost> hostFactory) : IAsyncDisposable
+internal sealed class PluginLifecycle(PluginHostDependencies dependencies, IGameLifecycle gameLifecycle) : IAsyncDisposable
 {
     private const int TraceFileRetentionCount = 9;
-    private const int TraceFileDeleteRetryCount = 5;
-    private static readonly TimeSpan TraceFileDeleteRetryDelay = TimeSpan.FromMilliseconds(500);
     private static readonly TimeSpan ExternalCleanupTimeout = TimeSpan.FromSeconds(30);
 
     private readonly ShutdownParticipants _terminalShutdown = new();
+    private LightlessConfigService? _mainConfig;
     private IHost? _host;
     private int _disposeStarted;
     private bool _hostStartRequested;
@@ -33,42 +29,42 @@ internal sealed class PluginLifecycle(
     public async Task LoadAsync(CancellationToken cancellationToken)
     {
         cancellationToken.ThrowIfCancellationRequested();
-        long startupStarted = Stopwatch.GetTimestamp();
+        var timings = new PhaseTimings(TimeProvider.System);
+        Task configLoad = Task.CompletedTask;
 
         try
         {
             InitializeNativeModules();
-            long nativeInitialized = Stopwatch.GetTimestamp();
+            timings.CompletePhase("native initialization");
             var traceDirectory = EnsureTraceDirectory();
             await CleanupOldTraceFilesAsync(traceDirectory, cancellationToken).ConfigureAwait(false);
-            long traceFilesCleaned = Stopwatch.GetTimestamp();
+            timings.CompletePhase("trace cleanup");
 
-            _host = hostFactory(traceDirectory, _terminalShutdown);
-            long hostBuilt = Stopwatch.GetTimestamp();
+            _mainConfig = new LightlessConfigService(dependencies.PluginInterface.ConfigDirectory.FullName);
+            configLoad = Task.Run(_mainConfig.ReadCurrent, cancellationToken);
+            _host = PluginHostFactory.Build(traceDirectory, dependencies, _terminalShutdown, _mainConfig);
+            MainStyle.Init(_mainConfig, _host.Services.GetRequiredService<UiThemeConfigService>());
+            timings.CompletePhase("host build");
 
             // Construct CharacterSyncAlgebra now to validate field registration.
             // Its constructor does not initialize plugins or file transfers.
             _ = _host.Services.GetRequiredService<CharacterSyncAlgebra>();
-            long schemaValidated = Stopwatch.GetTimestamp();
+            timings.CompletePhase("schema validation");
+            await configLoad.ConfigureAwait(false);
+            timings.CompletePhase("config wait");
 
             _hostStartRequested = true;
             await _host.StartAsync(cancellationToken).ConfigureAwait(false);
             _hostStarted = true;
-            long hostStarted = Stopwatch.GetTimestamp();
+            timings.CompletePhase("host start");
 
             _host.Services.GetRequiredService<ILogger<PluginLifecycle>>().LogInformation(
-                "Plugin startup completed in {totalMs:0.###} ms: native initialization {nativeMs:0.###} ms, "
-                + "trace cleanup {traceMs:0.###} ms, host build {buildMs:0.###} ms, "
-                + "schema validation {schemaMs:0.###} ms, host start {startMs:0.###} ms",
-                Stopwatch.GetElapsedTime(startupStarted, hostStarted).TotalMilliseconds,
-                Stopwatch.GetElapsedTime(startupStarted, nativeInitialized).TotalMilliseconds,
-                Stopwatch.GetElapsedTime(nativeInitialized, traceFilesCleaned).TotalMilliseconds,
-                Stopwatch.GetElapsedTime(traceFilesCleaned, hostBuilt).TotalMilliseconds,
-                Stopwatch.GetElapsedTime(hostBuilt, schemaValidated).TotalMilliseconds,
-                Stopwatch.GetElapsedTime(schemaValidated, hostStarted).TotalMilliseconds);
+                "Plugin startup completed in {totalMs:0.###} ms: {phases}", timings.Total.TotalMilliseconds, timings.FormatSummary());
         }
         catch
         {
+            // The host can fail to build while the config worker is still reading.
+            await configLoad.ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
             try
             {
                 await DisposeAsync().ConfigureAwait(false);
@@ -92,7 +88,11 @@ internal sealed class PluginLifecycle(
         await ShutdownSequence.RunAsync(_hostStarted && _host is not null ? (Func<Task>)PreparePluginForUnloadAsync : null,
                 () => _hostStartRequested && _host is not null ? _host.StopAsync() : Task.CompletedTask,
                 _terminalShutdown.ShutdownAsync,
-                () => FrameworkThreadUtility.RunDuringShutdownAsync(framework, () => _host?.Dispose()), () =>
+                () => FrameworkThreadUtility.RunDuringShutdownAsync(dependencies.Framework, () => _host?.Dispose()), () =>
+                {
+                    _mainConfig?.Dispose();
+                    return Task.CompletedTask;
+                }, () =>
                 {
                     UnloadNativeModules();
                     return Task.CompletedTask;
@@ -107,7 +107,7 @@ internal sealed class PluginLifecycle(
             return;
         }
 
-        var pluginDirectory = pluginInterface.AssemblyLocation.DirectoryName ??
+        var pluginDirectory = dependencies.PluginInterface.AssemblyLocation.DirectoryName ??
                               throw new InvalidOperationException("plugin assembly directory is unavailable");
         _nativeModulesInitialized = true;
         NativeDll.Initialize(pluginDirectory);
@@ -138,7 +138,7 @@ internal sealed class PluginLifecycle(
     private async Task PreparePluginForUnloadAsync()
     {
         var plugin = _host!.Services.GetRequiredService<LightlessPlugin>();
-        var shutdownMode = PluginShutdownModeResolver.Resolve(gameLifecycle, framework);
+        var shutdownMode = PluginShutdownModeResolver.Resolve(gameLifecycle, dependencies.Framework);
         if (shutdownMode == PluginShutdownMode.LocalOnly)
         {
             await plugin.PrepareForPluginUnloadAsync(shutdownMode, CancellationToken.None).ConfigureAwait(false);
@@ -153,35 +153,37 @@ internal sealed class PluginLifecycle(
 
     private string EnsureTraceDirectory()
     {
-        var traceDirectory = Path.Join(pluginInterface.ConfigDirectory.FullName, "tracelog");
+        var traceDirectory = Path.Join(dependencies.PluginInterface.ConfigDirectory.FullName, "tracelog");
         Directory.CreateDirectory(traceDirectory);
         return traceDirectory;
     }
 
-    private static async Task CleanupOldTraceFilesAsync(string traceDirectory, CancellationToken cancellationToken)
+    internal static Task CleanupOldTraceFilesAsync(string traceDirectory, CancellationToken cancellationToken)
     {
-        foreach (var file in new DirectoryInfo(traceDirectory).EnumerateFiles()
-                     .OrderByDescending(static file => file.LastWriteTimeUtc)
-                     .Skip(TraceFileRetentionCount))
+        return Task.Run(() =>
         {
-            for (var attempt = 1; attempt <= TraceFileDeleteRetryCount; ++attempt)
+            try
             {
-                cancellationToken.ThrowIfCancellationRequested();
-                try
+                foreach (var file in new DirectoryInfo(traceDirectory).EnumerateFiles()
+                             .OrderByDescending(static file => file.LastWriteTimeUtc)
+                             .Skip(TraceFileRetentionCount))
                 {
-                    file.Delete();
-                    break;
-                }
-                catch when (attempt < TraceFileDeleteRetryCount)
-                {
-                    await Task.Delay(TraceFileDeleteRetryDelay, cancellationToken).ConfigureAwait(false);
-                }
-                catch
-                {
-                    break;
+                    cancellationToken.ThrowIfCancellationRequested();
+                    try
+                    {
+                        file.Delete();
+                    }
+                    catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+                    {
+                        // Leave locked traces for a later startup.
+                    }
                 }
             }
-        }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                // Trace retention must not prevent the plugin from starting.
+            }
+        }, cancellationToken);
     }
 
     private static Exception? CaptureFailure(Exception? failure, Action action)

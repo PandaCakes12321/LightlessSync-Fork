@@ -1,29 +1,71 @@
 using ASCF.Lz4;
 using LightlessSync.FileFormats.Ascf;
 using LightlessSync.FileFormats.Shared;
+using LightlessSync.Services.Diagnostics;
 using LightlessSync.Services.Diagnostics.Profiling;
 using LightlessSync.Utils;
 
 namespace LightlessSync.FileCache;
 
 /// <summary> computes and validates hashes for cached file content </summary>
-public sealed class FileCacheHashService
+public static class FileCacheHashService
 {
     internal static int MaximumIdentityCheckConcurrency { get; } = Math.Clamp(Environment.ProcessorCount / 2, 1, 4);
-    internal static int MaximumRawFileHashConcurrency { get; } = 1;
-    private static readonly SemaphoreSlim _rawFileHashSlots = new(MaximumRawFileHashConcurrency);
+    internal static int MaximumRecoveryWorkers { get; } = Environment.ProcessorCount >= 8 ? 2 : 1;
+
+    internal readonly struct HashSlot : IDisposable
+    {
+        private static readonly SemaphoreSlim _ordinary = new(1, 1);
+        private static readonly SemaphoreSlim _all = new(MaximumRecoveryWorkers, MaximumRecoveryWorkers);
+        private readonly bool _holdsOrdinary;
+
+        private HashSlot(bool holdsOrdinary) => _holdsOrdinary = holdsOrdinary;
+
+        public static HashSlot Enter(CancellationToken token)
+        {
+            using var wait = OperationTimingProfile.MeasureCurrent("work.raw_hash_wait");
+            _ordinary.Wait(token);
+            try
+            {
+                _all.Wait(token);
+                return new(true);
+            }
+            catch
+            {
+                _ordinary.Release();
+                throw;
+            }
+        }
+
+        public static async ValueTask<HashSlot> EnterRecoveryAsync(bool batch, CancellationToken token)
+        {
+            using var wait = OperationTimingProfile.MeasureCurrent("work.raw_hash_wait");
+
+            if (!batch)
+                await _ordinary.WaitAsync(token).ConfigureAwait(false);
+            try
+            {
+                await _all.WaitAsync(token).ConfigureAwait(false);
+                return new(!batch);
+            }
+            catch
+            {
+                if (!batch)
+                    _ordinary.Release();
+                throw;
+            }
+        }
+
+        public void Dispose()
+        {
+            _all.Release();
+            if (_holdsOrdinary)
+                _ordinary.Release();
+        }
+    }
 
     public readonly record struct HashValidationResult(bool IsValid, string ComputedHash, Exception? Error);
-    internal readonly record struct RawFileHashSnapshot(
-        string Hash,
-        long LastModifiedTicks,
-        long Length,
-        FileGenerationIdentity? Generation = null);
-    internal readonly record struct RawFileHashesSnapshot(
-        Crypto.FileHashes Hashes,
-        long LastModifiedTicks,
-        long Length,
-        FileGenerationIdentity? Generation = null);
+    internal readonly record struct RawFileHashSnapshot(string Hash, FileGenerationSnapshot File);
 
     internal static bool TryComputeStableRawFileHash(
         string filePath,
@@ -31,14 +73,27 @@ public sealed class FileCacheHashService
         out RawFileHashSnapshot snapshot,
         CancellationToken cancellationToken = default)
     {
-        if (TryComputeStableFile(
+        using var slot = HashSlot.Enter(cancellationToken);
+        return TryReadRawFileHash(filePath, algorithm, out snapshot, cancellationToken);
+    }
+
+    internal static async ValueTask<RawFileHashSnapshot?> ReadRecoveryHashAsync(
+        string path, string expectedHash, bool batch, CancellationToken token)
+    {
+        using var slot = await HashSlot.EnterRecoveryAsync(batch, token).ConfigureAwait(false);
+        return TryReadRawFileHash(path, Crypto.DetectAlgo(expectedHash), out var snapshot, token) ? snapshot : null;
+    }
+
+    private static bool TryReadRawFileHash(string filePath, Crypto.HashAlgo algorithm, out RawFileHashSnapshot snapshot, CancellationToken cancellationToken)
+    {
+        if (TryReadStableFile(
                 filePath,
                 stream => Crypto.ComputeStreamHash(stream, algorithm, cancellationToken),
                 out var hash,
                 out var file,
                 cancellationToken))
         {
-            snapshot = new(hash, file.LastModifiedTicks, file.Length, GetValidGeneration(file));
+            snapshot = new(hash, file);
             return true;
         }
 
@@ -49,11 +104,10 @@ public sealed class FileCacheHashService
     internal static bool TryValidateStableRawFileHash(
         string filePath,
         string expectedHash,
-        out RawFileHashSnapshot snapshot,
         out bool matches,
         CancellationToken cancellationToken = default)
     {
-        if (!TryComputeStableRawFileHash(filePath, Crypto.DetectAlgo(expectedHash), out snapshot, cancellationToken))
+        if (!TryComputeStableRawFileHash(filePath, Crypto.DetectAlgo(expectedHash), out var snapshot, cancellationToken))
         {
             matches = false;
             return false;
@@ -63,58 +117,28 @@ public sealed class FileCacheHashService
         return true;
     }
 
-    internal static bool TryComputeStableRawFileHash(
-        string filePath,
-        Func<string, string> computeHash,
-        out RawFileHashSnapshot snapshot,
-        CancellationToken cancellationToken = default)
-    {
-        if (TryComputeStablePathFile(filePath, computeHash, out var hash, out var stamp, cancellationToken))
-        {
-            snapshot = new(hash, stamp.LastModifiedTicks, stamp.Length);
-            return true;
-        }
-
-        snapshot = default;
-        return false;
-    }
-
     internal static bool TryComputeStableRawFileHashes(
         string filePath,
-        out RawFileHashesSnapshot snapshot,
+        out Crypto.FileHashes hashes,
+        out FileGenerationSnapshot file,
         CancellationToken cancellationToken = default)
     {
-        if (TryComputeStableFile(
-                filePath,
-                stream => Crypto.ComputeStreamHashes(stream, cancellationToken),
-                out var hashes,
-                out var file,
-                cancellationToken))
-        {
-            snapshot = new(hashes, file.LastModifiedTicks, file.Length, GetValidGeneration(file));
-            return true;
-        }
-
-        snapshot = default;
-        return false;
+        using var slot = HashSlot.Enter(cancellationToken);
+        return TryReadStableFile(filePath, stream => Crypto.ComputeStreamHashes(stream, cancellationToken),
+            out hashes, out file, cancellationToken);
     }
 
-    internal static bool TryReadFileGeneration(string filePath, out FileGenerationSnapshot snapshot)
-        => FileGenerationIdentityReader.TryRead(filePath, out snapshot);
-
-    internal static bool TryReadFileMetadata(string filePath, out FileGenerationSnapshot snapshot)
+    internal static bool TryReadFileMetadata(FileInfo file, out FileGenerationSnapshot snapshot)
     {
         try
         {
-            var file = new FileInfo(filePath);
-            file.Refresh();
             if (!file.Exists)
             {
                 snapshot = default;
                 return false;
             }
 
-            snapshot = new(null, file.LastWriteTimeUtc.Ticks, file.Length);
+            snapshot = FileGenerationSnapshot.ReadMetadata(file);
             return true;
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or NotSupportedException)
@@ -124,97 +148,50 @@ public sealed class FileCacheHashService
         }
     }
 
-    private static bool TryComputeStableFile<T>(
+    internal static (FileGenerationSnapshot File, int RawSize)? ReadWrappedUploadMetadata(string path)
+    {
+        using var stream = Crypto.OpenFileForHashing(path);
+        var file = FileGenerationSnapshot.Read(stream.SafeFileHandle);
+        Span<byte> header = stackalloc byte[WrappedLz4FileFormat.HeaderSize];
+        return stream.ReadAtLeast(header, header.Length, throwOnEndOfStream: false) == header.Length
+            && WrappedLz4FileFormat.TryReadHeader(file.Length, header, ClientAscfOptions.Lz4) is { } wrapped
+                ? (file, wrapped.OutputLength) : null;
+    }
+
+    internal static bool TryReadStableFile<T>(
         string filePath,
         Func<Stream, T> compute,
         out T result,
         out FileGenerationSnapshot snapshot,
         CancellationToken cancellationToken)
     {
-        _rawFileHashSlots.Wait(cancellationToken);
-        try
-        {
-            using var profile = LightlessProfiler.Measure(ProfileZone.FileCacheContentHashing);
-            const int attempts = 2;
+        using var hashTiming = OperationTimingProfile.MeasureCurrent("work.raw_hash");
+        using var profile = LightlessProfiler.Measure(ProfileZone.FileCacheContentHashing);
+        const int attempts = 2;
 
-            for (var attempt = 0; attempt < attempts; attempt++)
+        for (var attempt = 0; attempt < attempts; attempt++)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            using var stream = Crypto.OpenFileForHashing(filePath);
+            var before = FileGenerationSnapshot.Read(stream.SafeFileHandle);
+
+            result = compute(stream);
+
+            // Check the current path while the original handle is still open.
+            if (before.IsCurrent(filePath))
             {
-                cancellationToken.ThrowIfCancellationRequested();
-                var beforeStamp = ReadFileStamp(filePath);
-                using var stream = OpenFileForHashing(filePath);
-                var hasGeneration = FileGenerationIdentityReader.TryRead(stream.SafeFileHandle, out var beforeGeneration);
-                result = compute(stream);
-
-                if (hasGeneration)
-                {
-                    if (FileGenerationIdentityReader.TryRead(stream.SafeFileHandle, out var afterGeneration)
-                        && beforeGeneration == afterGeneration
-                        && FileGenerationIdentityReader.TryRead(filePath, out var currentGeneration)
-                        && afterGeneration == currentGeneration)
-                    {
-                        snapshot = currentGeneration;
-                        return true;
-                    }
-
-                    continue;
-                }
-
-                var afterStamp = ReadFileStamp(filePath);
-                if (beforeStamp == afterStamp)
-                {
-                    snapshot = new(default, afterStamp.LastModifiedTicks, afterStamp.Length);
-                    return true;
-                }
+                snapshot = before;
+                return true;
             }
-
-            result = default!;
-            snapshot = default;
-            return false;
         }
-        finally
-        {
-            _rawFileHashSlots.Release();
-        }
-    }
 
-    private static bool TryComputeStablePathFile<T>(
-        string filePath,
-        Func<string, T> compute,
-        out T result,
-        out (long LastModifiedTicks, long Length) stamp,
-        CancellationToken cancellationToken)
-    {
-        _rawFileHashSlots.Wait(cancellationToken);
-        try
-        {
-            using var profile = LightlessProfiler.Measure(ProfileZone.FileCacheContentHashing);
-            const int attempts = 2;
-
-            for (var attempt = 0; attempt < attempts; attempt++)
-            {
-                cancellationToken.ThrowIfCancellationRequested();
-                var before = ReadFileStamp(filePath);
-                result = compute(filePath);
-                var after = ReadFileStamp(filePath);
-                if (before == after)
-                {
-                    stamp = after;
-                    return true;
-                }
-            }
-
-            result = default!;
-            stamp = default;
-            return false;
-        }
-        finally
-        {
-            _rawFileHashSlots.Release();
-        }
+        result = default!;
+        snapshot = default;
+        return false;
     }
 
     /// <summary> validate wrapped lz4 upload bytes against the expected content hash </summary>
-    public bool TryValidateWrappedLz4Bytes(string expectedHash, byte[] compressed, out string computedHash, out Exception? error)
+    public static bool TryValidateWrappedLz4Bytes(string expectedHash, byte[] compressed, out string computedHash, out Exception? error)
     {
         computedHash = string.Empty;
         error = null;
@@ -233,7 +210,7 @@ public sealed class FileCacheHashService
     }
 
     /// <summary> validate a wrapped lz4 upload file against the expected content hash </summary>
-    public async Task<HashValidationResult> TryValidateWrappedLz4FileAsync(string expectedHash, string compressedFilePath, CancellationToken token)
+    public static async Task<HashValidationResult> TryValidateWrappedLz4FileAsync(string expectedHash, string compressedFilePath, CancellationToken token)
     {
         try
         {
@@ -287,28 +264,4 @@ public sealed class FileCacheHashService
     /// <summary> compute the hash for raw file content bytes </summary>
     public static string ComputeRawBufferHash(ReadOnlySpan<byte> data, Crypto.HashAlgo algo)
         => FileContentHash.ComputeBufferHash(data, algo);
-
-    private static (long LastModifiedTicks, long Length) ReadFileStamp(string filePath)
-    {
-        var fileInfo = new FileInfo(filePath);
-        fileInfo.Refresh();
-        if (!fileInfo.Exists)
-        {
-            throw new FileNotFoundException("File was removed while computing its hash.", filePath);
-        }
-
-        return (fileInfo.LastWriteTimeUtc.Ticks, fileInfo.Length);
-    }
-
-    private static FileStream OpenFileForHashing(string filePath)
-        => new(
-            filePath,
-            FileMode.Open,
-            FileAccess.Read,
-            FileShare.ReadWrite | FileShare.Delete,
-            64 * 1024,
-            FileOptions.SequentialScan);
-
-    private static FileGenerationIdentity? GetValidGeneration(FileGenerationSnapshot snapshot)
-        => snapshot.Identity is { IsValid: true } ? snapshot.Identity : null;
 }

@@ -101,15 +101,11 @@ jobs:
           -m:3
 
       - name: Publish plugin
-        run: >-
-          dotnet publish LightlessSync/LightlessSync.csproj
-          --configuration Release
-          --no-restore
-          -p:Platform=x64
-          -p:Version=${{ steps.version.outputs.build_version }}
-          -p:RunAnalyzers=true
-          -p:RunAnalyzersDuringBuild=true
-          -m:3
+        shell: bash
+        env:
+          SIXLABORS_LICENSE: ${{ secrets.SIXLABORS_LICENSE }}
+          BUILD_VERSION: ${{ steps.version.outputs.build_version }}
+        run: bash ./.gitea/scripts/Publish-LightlessPlugin.sh "-p:Version=$BUILD_VERSION"
 
       - name: Validate package
         shell: bash

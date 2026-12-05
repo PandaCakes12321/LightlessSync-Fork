@@ -76,7 +76,8 @@ public sealed partial class CacheMonitor
                 _startupAuditPath = null;
             }
             ResetPenumbraWatcherProcessing();
-            Logger.LogWarning("Penumbra is not connected or its path is not set, cannot start its file watcher");
+            if (!string.IsNullOrWhiteSpace(penumbraPath))
+                Logger.LogWarning("Could not start the file watcher for the configured Penumbra mod directory");
             return;
         }
 
@@ -119,14 +120,8 @@ public sealed partial class CacheMonitor
                 return;
             }
 
-            bool invalidateEntry = IsCacheFilePath(eventArgs.FullPath)
-                && !_fileCacheManager.ShouldSuppressManagedCacheWatcherChange(eventArgs.FullPath, eventArgs.ChangeType);
-            _fileCacheManager.InvalidateFileCachePath(eventArgs.FullPath, invalidateEntry);
-            if (!invalidateEntry)
-                return;
-
-            _lightlessChanges.Set(eventArgs.FullPath, new(eventArgs.ChangeType));
-            ScheduleWatcherProcessing(_lightlessWatcherTimer, LightlessWatcherDelay, ref _lightlessWatcherProcessingScheduled);
+            if (QueueCacheChange(eventArgs.FullPath, eventArgs.ChangeType))
+                ScheduleWatcherProcessing(_lightlessWatcherTimer, LightlessWatcherDelay, ref _lightlessWatcherProcessingScheduled);
         }
     }
 
@@ -139,17 +134,10 @@ public sealed partial class CacheMonitor
                 return;
             }
 
-            if (_fileCacheManager.ShouldSuppressManagedCacheWatcherRename(eventArgs.FullPath))
-            {
-                _fileCacheManager.InvalidateFileCachePath(eventArgs.OldFullPath, invalidateEntry: false);
-                _fileCacheManager.InvalidateFileCachePath(eventArgs.FullPath, invalidateEntry: false);
-                return;
-            }
-
-            if (QueueCacheRename(eventArgs.OldFullPath, eventArgs.FullPath))
-            {
+            var removed = QueueCacheChange(eventArgs.OldFullPath, WatcherChangeTypes.Deleted);
+            var changed = QueueCacheChange(eventArgs.FullPath, WatcherChangeTypes.Changed);
+            if (removed || changed)
                 ScheduleWatcherProcessing(_lightlessWatcherTimer, LightlessWatcherDelay, ref _lightlessWatcherProcessingScheduled);
-            }
         }
     }
 
@@ -202,7 +190,7 @@ public sealed partial class CacheMonitor
 
     private bool IsAllowedPenumbraFilePath(string path)
     {
-        var root = _penumbraWatcherPath ?? _ipcManager.Penumbra.ModDirectory;
+        var root = _penumbraWatcherPath ?? _penumbra.ModDirectory;
         return PenumbraScopePath.TryGet(root ?? string.Empty, path, out var scope)
             && FileInventoryPolicy.ForPenumbra(
                     scope,
@@ -219,7 +207,7 @@ public sealed partial class CacheMonitor
 
     private void QueuePenumbraMove(string previousPath, string currentPath)
     {
-        var root = _penumbraWatcherPath ?? _ipcManager.Penumbra.ModDirectory;
+        var root = _penumbraWatcherPath ?? _penumbra.ModDirectory;
         if (!PenumbraScopePath.TryGet(root ?? string.Empty, previousPath, out var previousScope)
             || !PenumbraScopePath.TryGet(root ?? string.Empty, currentPath, out var currentScope))
         {
@@ -244,7 +232,7 @@ public sealed partial class CacheMonitor
 
     private void QueuePenumbraScope(string path, bool forceRefresh = false)
     {
-        var root = _penumbraWatcherPath ?? _ipcManager.Penumbra.ModDirectory;
+        var root = _penumbraWatcherPath ?? _penumbra.ModDirectory;
         if (!PenumbraScopePath.TryGet(root ?? string.Empty, path, out var scope))
         {
             return;
@@ -254,26 +242,13 @@ public sealed partial class CacheMonitor
         SchedulePenumbraWatcherProcessing();
     }
 
-    private bool QueueCacheRename(string oldPath, string newPath)
+    private bool QueueCacheChange(string path, WatcherChangeTypes change)
     {
-        var queued = false;
-        bool oldIsCacheFile = IsCacheFilePath(oldPath);
-        bool newIsCacheFile = IsCacheFilePath(newPath);
-        _fileCacheManager.InvalidateFileCachePath(oldPath, oldIsCacheFile);
-        _fileCacheManager.InvalidateFileCachePath(newPath, newIsCacheFile);
-        if (oldIsCacheFile)
-        {
-            _lightlessChanges.Set(oldPath, new(WatcherChangeTypes.Deleted));
-            queued = true;
-        }
-
-        if (newIsCacheFile)
-        {
-            _lightlessChanges.Set(newPath, new(WatcherChangeTypes.Changed));
-            queued = true;
-        }
-
-        return queued;
+        var refresh = IsCacheFilePath(path) && !_fileCacheManager.ShouldSuppressManagedCacheWatcherChange(path, change);
+        _fileCacheManager.InvalidateFileCachePath(path, refresh);
+        if (refresh)
+            _lightlessChanges.Set(path, new(change));
+        return refresh;
     }
 
     private void WatcherError(object sender, ErrorEventArgs eventArgs)

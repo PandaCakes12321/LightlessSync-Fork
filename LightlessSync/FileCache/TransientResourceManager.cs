@@ -33,6 +33,7 @@ public sealed partial class TransientResourceManager : DisposableMediatorSubscri
     private readonly Lock _semiTransientResourcesLock = new();
     private readonly Lock _transientResourcesLock = new();
     private readonly TransientRecording _recording = new();
+    private readonly Lock _recordingStateLock = new();
     private readonly RuntimeScopeWorkTracker _workTracker = new();
     private readonly Dictionary<nint, GameObjectHandler> _ownedHandlers = new();
     private IReadOnlyDictionary<nint, TrackedResourceOwner> _trackedResourceOwnersSnapshot = new Dictionary<nint, TrackedResourceOwner>();
@@ -42,9 +43,9 @@ public sealed partial class TransientResourceManager : DisposableMediatorSubscri
     private nint _activeMinionOrMountAddress;
     private long _minionOrMountGeneration;
     private uint _lastClassJobId = uint.MaxValue;
-    private int _isTransientRecording;
+    private object? _recordingSession;
 
-    public bool IsTransientRecording => Volatile.Read(ref _isTransientRecording) != 0;
+    public bool IsTransientRecording => Volatile.Read(ref _recordingSession) is not null;
 
     public TransientResourceManager(ILogger<TransientResourceManager> logger, TransientConfigService configurationService,
             DalamudUtilService dalamudUtil, LightlessMediator mediator, ActorObjectService actorObjectService, GameObjectHandlerFactory gameObjectHandlerFactory) : base(logger, mediator)
@@ -847,8 +848,12 @@ public sealed partial class TransientResourceManager : DisposableMediatorSubscri
 
     private void ClearRuntimeTransientState()
     {
-        Volatile.Write(ref _isTransientRecording, 0);
-        RecordTimeRemaining.Value = TimeSpan.Zero;
+        lock (_recordingStateLock)
+        {
+            Volatile.Write(ref _recordingSession, null);
+            RecordTimeRemaining.Value = TimeSpan.Zero;
+            _recording.Clear();
+        }
         _lastClassJobId = uint.MaxValue;
 
         lock (_trackedAddressLock)
@@ -870,8 +875,6 @@ public sealed partial class TransientResourceManager : DisposableMediatorSubscri
                 Volatile.Write(ref _semiTransientResourcesSnapshot, new Dictionary<ObjectKind, IReadOnlySet<string>>());
             }
         }
-
-        _recording.Clear();
     }
 
     public void RebuildSemiTransientResources()
@@ -1209,39 +1212,52 @@ public sealed partial class TransientResourceManager : DisposableMediatorSubscri
 
     public void StartRecording(CancellationToken token)
     {
-        if (_workTracker.IsClosed)
+        lock (_recordingStateLock)
         {
-            return;
-        }
+            if (_workTracker.IsClosed || _recordingSession is not null)
+                return;
 
-        if (Interlocked.CompareExchange(ref _isTransientRecording, 1, 0) != 0)
-        {
-            return;
-        }
-
-        _recording.Clear();
-
-        RecordTimeRemaining.Value = TimeSpan.FromSeconds(150);
-        if (!_workTracker.TryRun(RunRecordingAsync, token, out _))
-        {
-            Volatile.Write(ref _isTransientRecording, 0);
+            _recording.Clear();
+            RecordTimeRemaining.Value = TimeSpan.FromSeconds(150);
+            object session = new();
+            Volatile.Write(ref _recordingSession, session);
+            if (!_workTracker.TryRun(cancellation => RunRecordingAsync(session, cancellation), token, out _))
+            {
+                Volatile.Write(ref _recordingSession, null);
+                RecordTimeRemaining.Value = TimeSpan.Zero;
+            }
         }
     }
 
-    private async Task RunRecordingAsync(CancellationToken cancellationToken)
+    private async Task RunRecordingAsync(object session, CancellationToken cancellationToken)
     {
         try
         {
-            while (RecordTimeRemaining.Value > TimeSpan.Zero)
+            while (true)
             {
                 await Task.Delay(TimeSpan.FromSeconds(1), cancellationToken).ConfigureAwait(false);
-                RecordTimeRemaining.Value = RecordTimeRemaining.Value.Subtract(TimeSpan.FromSeconds(1));
+                lock (_recordingStateLock)
+                {
+                    if (!ReferenceEquals(_recordingSession, session))
+                        return;
+
+                    RecordTimeRemaining.Value = RecordTimeRemaining.Value.Subtract(TimeSpan.FromSeconds(1));
+                    if (RecordTimeRemaining.Value <= TimeSpan.Zero)
+                        return;
+                }
             }
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested) { }
         finally
         {
-            Volatile.Write(ref _isTransientRecording, 0);
+            lock (_recordingStateLock)
+            {
+                if (ReferenceEquals(_recordingSession, session))
+                {
+                    Volatile.Write(ref _recordingSession, null);
+                    RecordTimeRemaining.Value = TimeSpan.Zero;
+                }
+            }
         }
     }
 

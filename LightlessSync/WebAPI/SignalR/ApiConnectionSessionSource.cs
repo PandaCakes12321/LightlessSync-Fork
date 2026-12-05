@@ -68,6 +68,8 @@ public sealed class ApiConnectionSessionSource(
             _current = session;
             foreach (var subscriber in _subscribers.ToArray())
             {
+                if (!ReferenceEquals(_current, session))
+                    break;
                 try
                 {
                     subscriber(session);

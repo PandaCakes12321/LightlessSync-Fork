@@ -37,9 +37,8 @@ namespace LightlessSync.WebAPI.SignalR
             return token;
         }
 
-        internal void RecoverTransportAuthentication(Exception? exception)
+        internal void RecoverTransportAuthentication(AuthFailure failure)
         {
-            var failure = AuthFailureClassifier.FromException(exception, context: AuthFailureContext.SignalRTransport);
             if (!_lifetime.IsCancellationRequested
                 && failure.Kind == AuthFailureKind.Transient
                 && failure.Status is HttpStatusCode.Unauthorized or HttpStatusCode.Forbidden)

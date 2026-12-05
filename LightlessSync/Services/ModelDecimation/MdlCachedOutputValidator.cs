@@ -1,7 +1,8 @@
-using System.Collections.Concurrent;
 using LightlessSync.FileCache;
+using LightlessSync.Utils;
 using Microsoft.Extensions.Logging;
-using Microsoft.Win32.SafeHandles;
+using System.Buffers;
+using System.Collections.Concurrent;
 
 namespace LightlessSync.Services.ModelDecimation
 {
@@ -16,30 +17,33 @@ namespace LightlessSync.Services.ModelDecimation
             {
                 try
                 {
-                    using SafeFileHandle handle = File.OpenHandle(path, FileMode.Open, FileAccess.Read, FileShare.Read);
-                    bool hasGeneration = FileGenerationIdentityReader.TryRead(handle, out FileGenerationSnapshot generation,
-                        entry.Validation?.Generation.Identity);
-                    if (hasGeneration && entry.Validation is { } cached && cached.Generation == generation)
-                        return cached.Usable;
-
-                    using FileStream stream = new(handle, FileAccess.Read);
+                    using FileStream stream = new(path, FileMode.Open, FileAccess.Read, FileShare.Read, bufferSize: 1);
+                    long length = stream.Length;
                     bool usable = false;
                     string? reason = "The model file length is invalid.";
-                    if (stream.Length > 0 && stream.Length <= Array.MaxLength)
+                    if (length > 0 && length <= Array.MaxLength)
                     {
-                        byte[] data = new byte[(int)stream.Length];
+                        if (entry.Validation is { } cached && length == cached.Length)
+                        {
+                            if (Matches(stream, cached))
+                                return cached.Usable;
+                            stream.Position = 0;
+                        }
+
+                        var handle = stream.SafeFileHandle;
+                        bool hasGeneration = FileGenerationIdentityReader.TryRead(handle, out var generation);
+                        byte[] data = new byte[(int)length];
                         stream.ReadExactly(data);
                         if (stream.Length != data.Length)
                             return false;
-                        usable = MdlPreservedMetadata.TryValidate(data, out reason);
-                    }
-
-                    if (hasGeneration)
-                    {
-                        if (!FileGenerationIdentityReader.TryRead(handle, out FileGenerationSnapshot after, generation.Identity)
-                            || generation != after)
+                        usable = MdlPreservedMetadata.TryValidate(data, out var ranges, out reason);
+                        if (hasGeneration && (!FileGenerationIdentityReader.TryRead(handle, out var after, generation.Identity)
+                            || generation != after))
                             return false;
-                        entry.Validation = new Validation(generation, usable);
+                        using var hasher = Crypto.CreateBlake3Hasher();
+                        hasher.Update(data.AsSpan(0, ranges.PrefixLength));
+                        hasher.Update(data.AsSpan(ranges.IndexOffset, ranges.IndexLength));
+                        entry.Validation = new Validation(length, ranges, hasher.Finalize(), usable);
                     }
 
                     if (!usable)
@@ -58,12 +62,44 @@ namespace LightlessSync.Services.ModelDecimation
         public void Forget(string path)
             => _entries.TryRemove(path, out _);
 
+        private static bool Matches(FileStream stream, Validation cached)
+        {
+            using var hasher = Crypto.CreateBlake3Hasher();
+            var ranges = cached.Ranges;
+            byte[] buffer = ArrayPool<byte>.Shared.Rent(Math.Min(65536, Math.Max(ranges.PrefixLength, ranges.IndexLength)));
+            try
+            {
+                Append(ranges.PrefixLength);
+                if (ranges.IndexLength != 0)
+                {
+                    stream.Position = ranges.IndexOffset;
+                    Append(ranges.IndexLength);
+                }
+                return hasher.Finalize().Equals(cached.Digest);
+            }
+            finally
+            {
+                ArrayPool<byte>.Shared.Return(buffer);
+            }
+
+            void Append(int remaining)
+            {
+                while (remaining > 0)
+                {
+                    var chunk = buffer.AsSpan(0, Math.Min(remaining, buffer.Length));
+                    stream.ReadExactly(chunk);
+                    hasher.Update(chunk);
+                    remaining -= chunk.Length;
+                }
+            }
+        }
+
         private sealed class Entry
         {
             internal readonly Lock Sync = new();
             internal Validation? Validation;
         }
 
-        private readonly record struct Validation(FileGenerationSnapshot Generation, bool Usable);
+        private readonly record struct Validation(long Length, MdlValidationRanges Ranges, Blake3.Hash Digest, bool Usable);
     }
 }

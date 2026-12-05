@@ -380,11 +380,11 @@ internal class LightlessPlugin(
 
     private Task BeginTerminalShutdown(PluginShutdownMode shutdownMode, CancellationToken cancellationToken)
     {
-        pairRuntimeDisposalService.CloseAppearanceRetention();
+        var prepareRetirements = pairRuntimeDisposalService.PrepareForUnloadAsync(shutdownMode);
         var runtimeActivationShutdown = pairManager.CloseRuntimeActivationAdmissionAsync();
         var runtimeShutdown = BeginRuntimeShutdown(true);
         // Stop services in dependency order, but still run later cleanup if an earlier step fails.
-        return ShutdownSequence.RunAsync(() => runtimeActivationShutdown, () => runtimeShutdown,
+        return ShutdownSequence.RunAsync(() => prepareRetirements, () => runtimeActivationShutdown, () => runtimeShutdown,
             () => ClearPairRuntimeStateAsync(shutdownMode, cancellationToken), characterAnalyzer.ShutdownAsync,
             pairRuntimeDisposalService.ShutdownAsync, transientResourceManager.ShutdownAsync);
     }

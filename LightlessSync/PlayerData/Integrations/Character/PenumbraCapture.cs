@@ -84,7 +84,9 @@ internal sealed class PenumbraCapture(
         }
 
         token.ThrowIfCancellationRequested();
-        var manipulation = includeManipulation ? penumbra.GetPlayerMetaManipulationsForCapture() : string.Empty;
+        var manipulation = includeManipulation
+            ? await dalamudUtil.RunOnFrameworkThread(penumbra.GetPlayerMetaManipulationsForCapture, token).ConfigureAwait(false)
+            : string.Empty;
         if (minionOrMountStamp is { } stamp)
         {
             transientResources.EnsureCaptureCurrent(ObjectKind.MinionOrMount, stamp);

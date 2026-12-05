@@ -67,17 +67,26 @@ jobs:
           -p:Platform=x64
           -m:3
 
-      - name: Publish plugin
+      - name: Validate pull request
+        if: github.event_name == 'pull_request'
         run: >-
-          dotnet publish LightlessSync/LightlessSync.csproj
-          --configuration Release
+          dotnet build LightlessSync/LightlessSync.csproj
+          --configuration Debug
           --no-restore
           -p:Platform=x64
           -p:RunAnalyzers=true
           -p:RunAnalyzersDuringBuild=true
           -m:3
 
+      - name: Publish plugin
+        if: github.event_name != 'pull_request'
+        shell: bash
+        env:
+          SIXLABORS_LICENSE: ${{ secrets.SIXLABORS_LICENSE }}
+        run: bash ./.gitea/scripts/Publish-LightlessPlugin.sh
+
       - name: Validate package
+        if: github.event_name != 'pull_request'
         shell: bash
         run: |
           package="LightlessSync/bin/x64/Release/LightlessSync/latest.zip"
@@ -114,6 +123,7 @@ jobs:
           fi
 
       - name: Upload plugin artifact
+        if: github.event_name != 'pull_request'
         uses: ChristopherHX/gitea-upload-artifact@v4
         with:
           name: LightlessSync

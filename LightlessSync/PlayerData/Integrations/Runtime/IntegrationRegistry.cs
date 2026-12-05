@@ -1,5 +1,3 @@
-using LightlessSync.API.Data.Enum;
-using LightlessSync.PlayerData.Pairs;
 using System.Collections.Immutable;
 
 namespace LightlessSync.PlayerData.Integrations;
@@ -10,8 +8,6 @@ namespace LightlessSync.PlayerData.Integrations;
 /// </summary>
 internal sealed class IntegrationRegistry
 {
-    private readonly ImmutableArray<CharacterFieldIntegration>[] _captureIntegrationsByObjectKind;
-
     public static ImmutableArray<CharacterFieldDefinition> SchemaFields { get; } =
     [
         GlamourerIntegration.FieldDefinition,
@@ -78,17 +74,6 @@ internal sealed class IntegrationRegistry
         {
             throw new InvalidOperationException("Character-sync schema and concrete integration composition differ.");
         }
-
-        _captureIntegrationsByObjectKind = new ImmutableArray<CharacterFieldIntegration>[
-            PairTrackedObjectKinds.All.Length];
-        foreach (var objectKind in PairTrackedObjectKinds.All)
-        {
-            _captureIntegrationsByObjectKind[(int)objectKind] =
-            [
-                .. CaptureIntegrations.Where(source =>
-                    source.Fields.Any(field => field.ObjectKinds.Contains(objectKind)))
-            ];
-        }
     }
 
     public ImmutableArray<CharacterFieldIntegration> CaptureIntegrations { get; }
@@ -104,18 +89,4 @@ internal sealed class IntegrationRegistry
     public PenumbraIntegration Penumbra { get; }
 
     public PulsarIntegration Pulsar { get; }
-
-    public ImmutableArray<CharacterFieldIntegration> CaptureIntegrationsFor(ObjectKind objectKind)
-    {
-        return _captureIntegrationsByObjectKind[(int)objectKind];
-    }
-
-    public void SubscribeLocalCapture(LocalChangeSubscriptionContext context)
-    {
-        foreach (var integration in CaptureIntegrations)
-        {
-            context.Attach(integration.CaptureSlot);
-            integration.Subscribe(context);
-        }
-    }
 }

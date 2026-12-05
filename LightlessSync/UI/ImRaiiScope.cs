@@ -14,11 +14,8 @@ internal static class ImRaiiScope
     public static TableScope Table(string id, int columns, ImGuiTableFlags flags, Vector2 cellPadding)
         => new(id, columns, flags, cellPadding);
 
-    public static IDisposable TextWrapPos(float wrapPos = 0f)
-    {
-        ImGui.PushTextWrapPos(wrapPos);
-        return new CallbackDisposable(ImGui.PopTextWrapPos);
-    }
+    public static TextWrapScope TextWrapPos(float wrapPos = 0f)
+        => new(wrapPos);
 
     public ref struct WindowScope
     {
@@ -135,14 +132,14 @@ internal static class ImRaiiScope
             => !value.Success;
     }
 
-    private sealed class CallbackDisposable : IDisposable
+    public ref struct TextWrapScope
     {
-        private readonly Action _disposeAction;
         private bool _disposed;
 
-        public CallbackDisposable(Action disposeAction)
+        public TextWrapScope(float wrapPos)
         {
-            _disposeAction = disposeAction;
+            ImGui.PushTextWrapPos(wrapPos);
+            _disposed = false;
         }
 
         public void Dispose()
@@ -152,7 +149,7 @@ internal static class ImRaiiScope
                 return;
             }
 
-            _disposeAction();
+            ImGui.PopTextWrapPos();
             _disposed = true;
         }
     }

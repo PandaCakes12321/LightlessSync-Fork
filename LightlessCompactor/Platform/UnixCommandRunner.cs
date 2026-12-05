@@ -144,7 +144,7 @@ namespace LightlessSync.Platform
                 token.ThrowIfCancellationRequested();
                 if (limit != Timeout.InfiniteTimeSpan && elapsed.Elapsed >= limit)
                     throw new TimeoutException("Unix command timed out");
-                string status = File.ReadAllText(completed).Trim();
+                string status = File.ReadAllText(Path.Combine(handoff.FullName, "status")).Trim();
                 if (!int.TryParse(status, NumberStyles.None, CultureInfo.InvariantCulture, out int exitCode)
                     || exitCode > 255)
                     throw new IOException("Unix command supervisor returned an invalid exit status");
@@ -189,26 +189,29 @@ namespace LightlessSync.Platform
         {
             bool mac = hostPlatform == OSPlatform.OSX;
             string setup = mac ? "set -m\n" : string.Empty;
-            string tools = mac ? "/bin/kill sleep mv" : "setsid /bin/kill sleep mv";
+            string tools = mac ? "chmod kill sleep" : "chmod kill sleep setsid";
             string launch = mac ? "/bin/sh" : "setsid /bin/sh";
 
             // the supervisor remains outside the command's process group so it can stop the whole group
             return "#!/bin/sh\n" +
-                "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin\nexport PATH\n" +
+                "PATH=\"${PATH:+$PATH:}/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin\"\nexport PATH\n" +
                 "LC_ALL=C\nexport LC_ALL\numask 077\n" +
                 $"cd {Quote(unixDirectory)} || exit 125\n" +
-                "chmod 700 . || exit 125\n: >stdout\n: >stderr\n" +
-                setup + $"for tool in {tools}; do\n" +
+                "finish() { printf '%s' \"$1\" >status; : >completed; }\n" +
+                ": >stdout\n: >stderr\n" +
+                $"for tool in {tools}; do\n" +
                 "  if ! command -v \"$tool\" >/dev/null 2>&1; then\n" +
                 "    printf 'Required Unix tool is missing: %s\\n' \"$tool\" >stderr\n" +
-                "    printf 125 >status.tmp\nmv status.tmp completed\nexit 125\n  fi\ndone\n: >ready\n" +
+                "    finish 125\n    exit 125\n  fi\ndone\n" +
+                "chmod 700 . || { printf 'Could not restrict Unix command directory permissions\\n' >stderr; finish 125; exit 125; }\n" +
+                setup + ": >ready\n" +
                 $"{launch} command.sh >stdout 2>stderr &\nchild=$!\n" +
                 "( while [ ! -f cancel ]; do sleep 0.1; done\n" +
-                "  while :; do /bin/kill -KILL -- -\"$child\" 2>/dev/null; sleep 0.1; done\n) &\nwatcher=$!\n" +
+                "  while :; do kill -s KILL -- -\"$child\" 2>/dev/null; sleep 0.1; done\n) &\nwatcher=$!\n" +
                 "wait \"$child\"\nstatus=$?\n" +
-                "while /bin/kill -0 -- -\"$child\" 2>/dev/null; do sleep 0.1; done\n" +
+                "while kill -s 0 -- -\"$child\" 2>/dev/null; do sleep 0.1; done\n" +
                 "kill \"$watcher\" 2>/dev/null\nwait \"$watcher\" 2>/dev/null\n" +
-                "printf '%s' \"$status\" >status.tmp\nmv status.tmp completed\n";
+                "finish \"$status\"\n";
         }
     }
 }

@@ -58,32 +58,35 @@ namespace LightlessSync.UI
             RespectCloseHotkey = false;
             Flags = ImGuiWindowFlags.AlwaysAutoResize | ImGuiWindowFlags.NoResize | ImGuiWindowFlags.NoCollapse | ImGuiWindowFlags.NoScrollbar;
             SubscribeUi<SwitchToMainUiMessage>(_ => IsOpen = false);
-            SubscribeUi<SwitchToIntroUiMessage>(_ => IsOpen = true);
+            SubscribeUi<SwitchToIntroUiMessage>(_ =>
+            {
+                IsOpen = true;
+                BringToFront();
+            });
         }
 
         public override void OnOpen()
         {
-            _agreement = _configService.Current.AcceptedAgreement;
-            _nextStorageCheck = DateTime.MinValue;
-            RefreshStoragePaths();
+            var config = _configService.Current;
+            _agreement = config.AcceptedAgreement;
+            _nextPenumbraCheck = 0;
             _page = !_agreement ? SetupPage.Welcome
-                : !_configService.Current.HasValidStorage() ? SetupPage.Storage : SetupPage.Account;
-            if (!_configService.Current.SetupPending)
+                : VerifyStorage() ? SetupPage.Account : SetupPage.Storage;
+            if (!config.SetupPending)
             {
                 if (!_agreement)
                 {
-                    _configService.Current.UseCompactor = !_dalamudUtil.IsWine;
+                    config.UseCompactor = !_dalamudUtil.IsWine;
                     if (_btrfsCompressionManager.IsCliAvailable && !_btrfsCompressionManager.IsCompressionEnabled)
                         _btrfsCompressionManager.SetEnabled(true);
                 }
-                _configService.Current.SetupPending = true;
+                config.SetupPending = true;
                 _configService.Save();
             }
         }
 
         public override void OnClose()
         {
-            _nextStorageCheck = DateTime.MinValue;
             _scanRequested = false;
             _folderSelectionId++;
             _folderDialogOpen = false;
@@ -111,6 +114,10 @@ namespace LightlessSync.UI
             ImGui.GetWindowDrawList().AddRectFilled(window + new Vector2(scale, ImGui.GetFrameHeight()),
                 window + ImGui.GetWindowSize() - new Vector2(scale), ImGui.GetColorU32(SetupStyle.Surface));
             DrawNavigation();
+            if (_page == SetupPage.Storage && _cacheFolderSelection.TryComplete(out _))
+                _scanRequested = false;
+            bool folderExists = _page is SetupPage.Storage or SetupPage.Ready
+                && _configService.CacheDirectory.IsAvailable(_configService.Current.CacheFolder);
             float maxBodyHeight = MathF.Max(120 * scale, ImGui.GetMainViewport().WorkSize.Y - 150 * scale);
             using (ImRaii.ChildDisposable body = ImRaii.Child("setup-content", new Vector2(0, MathF.Min(_bodyHeight * scale, maxBodyHeight)), false))
             {
@@ -125,7 +132,7 @@ namespace LightlessSync.UI
                     {
                         case SetupPage.Welcome: DrawWelcome(); break;
                         case SetupPage.Agreement: DrawAgreement(); break;
-                        case SetupPage.Storage: DrawStorage(); break;
+                        case SetupPage.Storage: DrawStorage(folderExists); break;
                         case SetupPage.Account: DrawAccount(); break;
                         case SetupPage.Ready: DrawReady(); break;
                     }
@@ -133,7 +140,7 @@ namespace LightlessSync.UI
                 }
             }
             ImGui.Separator();
-            DrawFooter();
+            DrawFooter(folderExists);
         }
 
         private void DrawNavigation()
@@ -160,11 +167,11 @@ namespace LightlessSync.UI
             }
         }
 
-        private void DrawFooter()
+        private void DrawFooter(bool folderExists)
         {
             ImGui.AlignTextToFramePadding();
             ImGui.TextUnformatted($"Step {(int)_page + 1} of 5");
-            RefreshStoragePaths();
+            bool storageReady = folderExists && _configService.Current.HasConfiguredStorage();
             string next = _page == SetupPage.Ready ? "Open Lightless" : "Continue";
             float buttonsWidth = ImGui.CalcTextSize("Back").X + ImGui.CalcTextSize(next).X
                 + ImGui.GetStyle().FramePadding.X * 4 + ImGui.GetStyle().ItemSpacing.X;
@@ -178,19 +185,18 @@ namespace LightlessSync.UI
             {
                 SetupPage.Welcome => _ipc.Initialized,
                 SetupPage.Agreement => _agreement && _ipc.Initialized,
-                SetupPage.Storage => StorageReady && !_cacheMonitor.HasPendingScan,
+                SetupPage.Storage => storageReady && !_cacheMonitor.HasPendingScan,
                 SetupPage.Account => _uiShared.ApiController.IsConnected,
-                SetupPage.Ready => _ipc.Initialized && StorageReady && _uiShared.ApiController.IsConnected,
+                SetupPage.Ready => _ipc.Initialized && storageReady && _uiShared.ApiController.IsConnected,
                 _ => false,
             };
             using (ImRaii.Disabled(!canContinue || SelectingCacheFolder))
             using (ImRaii.PushColor(ImGuiCol.Button, PopupSurfaceStyle.Header))
             {
                 if (!ImGui.Button(next)) return;
-                if (_page is SetupPage.Storage or SetupPage.Ready && !_configService.Current.HasValidStorage())
+                if (_page is SetupPage.Storage or SetupPage.Ready && !VerifyStorage())
                 {
                     _page = SetupPage.Storage;
-                    _nextStorageCheck = DateTime.MinValue;
                     return;
                 }
                 if (_page == SetupPage.Ready)

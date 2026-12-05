@@ -24,10 +24,16 @@ internal static class FrameworkThreadUtility
             throw new InvalidOperationException("cannot run native framework work outside the active framework thread");
     }
 
+    public static async Task PrepareAndRunAsync<T>(IFramework framework, Func<CancellationToken, T> prepare, Action<T> apply,
+        CancellationToken cancellationToken)
+    {
+        T prepared = await Task.Run(() => prepare(cancellationToken), cancellationToken).ConfigureAwait(false);
+        await RunAsync(framework, () => apply(prepared), cancellationToken).ConfigureAwait(false);
+    }
+
     public static async Task RunAsync(IFramework framework, Action action, CancellationToken cancellationToken = default)
     {
-        cancellationToken.ThrowIfCancellationRequested();
-        FrameworkUnloadUtility.ThrowIfGameFrameworkExiting();
+        ThrowIfDispatchCanceled(cancellationToken);
         if (framework.IsInFrameworkUpdateThread)
         {
             action();
@@ -36,17 +42,15 @@ internal static class FrameworkThreadUtility
 
         await framework.RunOnTick(() =>
         {
-            cancellationToken.ThrowIfCancellationRequested();
+            ThrowIfDispatchCanceled(cancellationToken);
             EnsureFrameworkThread(framework);
-            FrameworkUnloadUtility.ThrowIfGameFrameworkExiting();
             action();
         }, cancellationToken: cancellationToken).ConfigureAwait(false);
     }
 
     public static async Task<T> RunAsync<T>(IFramework framework, Func<T> func, CancellationToken cancellationToken = default)
     {
-        cancellationToken.ThrowIfCancellationRequested();
-        FrameworkUnloadUtility.ThrowIfGameFrameworkExiting();
+        ThrowIfDispatchCanceled(cancellationToken);
         if (framework.IsInFrameworkUpdateThread)
         {
             return func();
@@ -54,9 +58,8 @@ internal static class FrameworkThreadUtility
 
         return await framework.RunOnTick(() =>
         {
-            cancellationToken.ThrowIfCancellationRequested();
+            ThrowIfDispatchCanceled(cancellationToken);
             EnsureFrameworkThread(framework);
-            FrameworkUnloadUtility.ThrowIfGameFrameworkExiting();
             return func();
         }, cancellationToken: cancellationToken).ConfigureAwait(false);
     }
@@ -64,27 +67,42 @@ internal static class FrameworkThreadUtility
     public static bool TryRun(IFramework framework, Action action)
         => TryRunAsync(framework, action).GetAwaiter().GetResult();
 
-    public static Task<bool> TryRunAsync(IFramework framework, Action action)
+    public static async Task<bool> TryRunAsync(IFramework framework, Action action, CancellationToken cancellationToken = default)
     {
-        if (FrameworkUnloadUtility.IsGameFrameworkExiting())
-        {
-            return Task.FromResult(false);
-        }
+        if (cancellationToken.IsCancellationRequested || FrameworkUnloadUtility.IsGameFrameworkExiting())
+            return false;
 
         if (framework.IsInFrameworkUpdateThread)
         {
             action();
-            return Task.FromResult(true);
+            return true;
         }
 
-        return framework.RunOnFrameworkThread(() =>
+        bool invoked = false;
+        try
         {
-            if (!framework.IsInFrameworkUpdateThread || FrameworkUnloadUtility.IsGameFrameworkExiting())
-                return false;
+            await framework.RunOnTick(() =>
+            {
+                if (cancellationToken.IsCancellationRequested || !framework.IsInFrameworkUpdateThread || FrameworkUnloadUtility.IsGameFrameworkExiting())
+                    return;
 
-            action();
-            return true;
-        });
+                invoked = true;
+                action();
+            }, cancellationToken: cancellationToken).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (!invoked)
+        {
+            return false;
+        }
+
+        return invoked;
+    }
+
+    private static void ThrowIfDispatchCanceled(CancellationToken cancellationToken)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        if (FrameworkUnloadUtility.IsGameFrameworkExiting())
+            throw new OperationCanceledException("The game framework is exiting.", new CancellationToken(true));
     }
 
     private static void EnsureFrameworkThread(IFramework framework)

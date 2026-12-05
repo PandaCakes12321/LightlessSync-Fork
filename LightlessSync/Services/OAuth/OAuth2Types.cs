@@ -28,7 +28,7 @@ public enum CapabilityKind
 {
     Unknown,      // probe hasn't completed, or completed with a transient failure
     Supported,    // server returned a non-null endpoint
-    Unsupported,  // server returned 200 OK with a null body
+    Unsupported,  // server returned a null endpoint or does not have the provider route
 }
 
 public sealed record ProviderCapability(CapabilityKind Kind, Uri? Endpoint, DateTime ObservedAt)
@@ -62,6 +62,8 @@ public sealed record OAuth2CapabilityInfo(
 }
 
 public sealed record OAuth2SignInFailure(string Reason);
+
+public sealed record OAuth2SignInConfirmation(Guid AttemptId, OAuth2Provider Provider, string ServiceUri, string AccountName, string? Uid);
 
 public static class OAuth2ProviderExtensions
 {

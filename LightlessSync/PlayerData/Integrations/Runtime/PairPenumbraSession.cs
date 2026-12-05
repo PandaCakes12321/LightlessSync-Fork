@@ -1,7 +1,7 @@
-using System.Collections.Immutable;
 using LightlessSync.FileCache;
 using LightlessSync.Interop.Ipc.Framework;
 using LightlessSync.Interop.Ipc.Penumbra;
+using System.Collections.Immutable;
 
 namespace LightlessSync.PlayerData.Integrations;
 
@@ -337,16 +337,19 @@ internal sealed class PairPenumbraSession : IDisposable
     private bool TryUpdate(PairPenumbraSessionSnapshot expected,
         Func<PairPenumbraSessionSnapshot, PairPenumbraSessionSnapshot> update)
     {
-        lock (_gate)
+        var updated = false;
+        var admitted = expected.Handle.TryRun(() =>
         {
-            if (_current is not { } current || !ReferenceEquals(current.Handle, expected.Handle))
+            lock (_gate)
             {
-                return false;
-            }
+                if (_current is not { } current || !ReferenceEquals(current.Handle, expected.Handle))
+                    return;
 
-            _current = update(current);
-            current.DisposeSources(_current);
-            return true;
-        }
+                _current = update(current);
+                current.DisposeSources(_current);
+                updated = true;
+            }
+        });
+        return admitted && updated;
     }
 }

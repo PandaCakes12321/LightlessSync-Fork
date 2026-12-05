@@ -103,7 +103,7 @@ namespace LightlessSync.Services
 
         internal static bool IsOriginalFile(FileCacheEntity entry)
             => string.Equals(entry.Hash, entry.EffectiveContentHash, StringComparison.OrdinalIgnoreCase)
-                && !ModelDecimationCache.IsDerivedPath(entry.ResolvedFilepath);
+                && !ModelDecimationCache.IsCachedOutput(entry);
 
         private ModelTriangleData? ReadMetadata(string filePath)
         {

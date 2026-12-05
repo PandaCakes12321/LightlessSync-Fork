@@ -28,6 +28,7 @@ internal sealed class CacheCreationService : DisposableMediatorSubscriberBase, I
     private readonly IReadOnlyList<CharacterFieldIntegration> _captureSources;
     private readonly DalamudUtilService _dalamudUtil;
     private readonly PlayerDataFactory _playerDataFactory;
+    private readonly LocalCapturePipeline _capturePipeline;
     private readonly LocalPairModStateCache _localPairModStateCache;
     private readonly TransientResourceManager _transientResourceManager;
     private readonly CharacterSyncAlgebra _syncAlgebra;
@@ -41,19 +42,21 @@ internal sealed class CacheCreationService : DisposableMediatorSubscriberBase, I
 
     public CacheCreationService(ILogger<CacheCreationService> logger, LightlessMediator mediator,
         GameObjectHandlerFactory gameObjectHandlerFactory, PlayerDataFactory playerDataFactory,
+        LocalCapturePipeline capturePipeline,
         DalamudUtilService dalamudUtil, LocalPairModStateCache localPairModStateCache,
-        TransientResourceManager transientResourceManager, IntegrationRegistry integrationRegistry,
+        TransientResourceManager transientResourceManager,
         CharacterSyncAlgebra syncAlgebra, LocalCharacterDataSnapshotStore outboundState,
         ShutdownParticipants shutdownParticipants) : base(logger, mediator)
     {
         _dalamudUtil = dalamudUtil;
         _playerDataFactory = playerDataFactory;
+        _capturePipeline = capturePipeline;
         _localPairModStateCache = localPairModStateCache;
         _transientResourceManager = transientResourceManager;
         _syncAlgebra = syncAlgebra;
         _outboundState = outboundState;
-        _captureSources = integrationRegistry.CaptureIntegrations;
-        _captureActorState = new LocalCaptureActorState(_captureSources.Select(static source => source.CaptureSlot),
+        _captureSources = capturePipeline.Sources;
+        _captureActorState = new LocalCaptureActorState(_captureSources,
             FullCaptureRetryBaseDelay, MaxCacheRetryDelay);
         _captureWorker = new LocalCaptureActorWorker(AdvanceCaptureActorAsync);
         _outboundState.ResetRuntime();
@@ -75,7 +78,7 @@ internal sealed class CacheCreationService : DisposableMediatorSubscriberBase, I
         Mediator.Subscribe<HaltCharaDataCreation>(this, message => HandleHaltCharaDataCreation(message.Resume));
         Mediator.Subscribe<PairOutboundStateSeedRequestedMessage>(this, HandlePairOutboundStateSeedRequested);
         Mediator.Subscribe<TrackedModStateChangedMessage>(this, HandleTrackedModStateChanged);
-        integrationRegistry.SubscribeLocalCapture(
+        _capturePipeline.SubscribeLocalCapture(
             new LocalChangeSubscriptionContext(this, HandleCaptureSlotInvalidated));
 
         shutdownParticipants.Register(ShutdownAsync);
@@ -117,7 +120,7 @@ internal sealed class CacheCreationService : DisposableMediatorSubscriberBase, I
 
     private void HandleTrackedModStateChanged(TrackedModStateChangedMessage message)
     {
-        if (_isZoning || !_localPairModStateCache.NeedsRefresh(message.Stamp))
+        if (!_localPairModStateCache.NeedsRefresh(message.Stamp))
         {
             return;
         }
@@ -203,7 +206,7 @@ internal sealed class CacheCreationService : DisposableMediatorSubscriberBase, I
 
         try
         {
-            capture = await _playerDataFactory.CaptureIncrementalAsync(baseline, baselineModSidecars, this, token)
+            capture = await _capturePipeline.CaptureIncrementalAsync(baseline, baselineModSidecars, this, token)
                 .ConfigureAwait(false);
             foreach (var source in capture.RetrySources)
             {
@@ -230,12 +233,6 @@ internal sealed class CacheCreationService : DisposableMediatorSubscriberBase, I
             var localFileReplacements = changedModKinds.IsEmpty
                 ? null
                 : BuildLocalFileReplacementMap(capture.ModSidecars);
-
-            _modSidecars.Clear();
-            foreach (var (objectKind, sidecar) in capture.ModSidecars)
-            {
-                _modSidecars[objectKind] = sidecar;
-            }
 
             CommitObservedModState(capture.PatchedModKinds, capture.ModSidecars);
             if (!changedObjectKinds.IsEmpty)
@@ -297,25 +294,22 @@ internal sealed class CacheCreationService : DisposableMediatorSubscriberBase, I
         return sidecars.GetValueOrDefault(objectKind) ?? LocalModCaptureSidecar.Empty;
     }
 
-    private Task<LocalFullCaptureResult> CaptureFullOutboundAsync(ObjectKindSet objectKinds,
+    private Task<LocalFullCaptureResult> CaptureFullOutboundAsync(LocalCaptureActorAttempt attempt,
         CancellationToken cancellationToken)
     {
         var observed = _outboundState.CaptureObserved();
-        return _playerDataFactory.CaptureFullAsync(observed, _modSidecars, objectKinds, this, cancellationToken);
+        _playerDataFactory.EnsureCriticalCaptureIntegrationsAvailable();
+        return _capturePipeline.CaptureFullAsync(observed, _modSidecars, attempt.FullCaptureKinds, this,
+            cancellationToken, deferredSources: attempt.DeferredSources);
     }
 
     private void CommitFullOutboundCapture(LocalFullCaptureResult capture, ObjectKindSet objectKinds)
     {
         var localFileReplacements = BuildLocalFileReplacementMap(capture.ModSidecars);
-        _modSidecars.Clear();
-        foreach (var (objectKind, sidecar) in capture.ModSidecars)
-        {
-            _modSidecars[objectKind] = sidecar;
-        }
-
         CommitObservedModState(objectKinds, capture.ModSidecars);
-        _outboundState.CommitObserved(capture.Snapshot, localFileReplacements, objectKinds.ToArray());
-        PublishLocalOutboundStateCommitted(objectKinds.ToArray(), true);
+        var capturedKinds = objectKinds.ToArray();
+        _outboundState.CommitObserved(capture.Snapshot, localFileReplacements, capturedKinds);
+        PublishLocalOutboundStateCommitted(capturedKinds, true);
     }
 
     private async ValueTask<bool> EnsureFullCaptureObjectReadyAsync(ObjectKind objectKind,
@@ -344,9 +338,29 @@ internal sealed class CacheCreationService : DisposableMediatorSubscriberBase, I
     private void CommitObservedModState(ObjectKindSet objectKinds,
         IReadOnlyDictionary<ObjectKind, LocalModCaptureSidecar> modSidecars)
     {
+        EnsureModCaptureCurrent(modSidecars, objectKinds);
+        _modSidecars.Clear();
+        foreach (var (objectKind, sidecar) in modSidecars)
+        {
+            _modSidecars[objectKind] = sidecar;
+        }
+
         foreach (var objectKind in objectKinds)
         {
             CommitObservedModState(objectKind, modSidecars.GetValueOrDefault(objectKind));
+        }
+    }
+
+    private static void EnsureModCaptureCurrent(
+        IReadOnlyDictionary<ObjectKind, LocalModCaptureSidecar> modSidecars, ObjectKindSet objectKinds)
+    {
+        foreach (var objectKind in objectKinds)
+        {
+            if (modSidecars.TryGetValue(objectKind, out var sidecar)
+                && sidecar.ResourceObservationStamp is { Source.IsCurrent: false })
+            {
+                throw new LocalCaptureUnavailableException($"The local {objectKind} changed before capture publication");
+            }
         }
     }
 
@@ -491,7 +505,7 @@ internal sealed class CacheCreationService : DisposableMediatorSubscriberBase, I
         Logger.LogDebug("Creating caches for {objectKinds}", string.Join(", ", attempt.FullCaptureKinds));
         try
         {
-            var capture = await CaptureFullOutboundAsync(attempt.FullCaptureKinds, cancellationToken).ConfigureAwait(false);
+            var capture = await CaptureFullOutboundAsync(attempt, cancellationToken).ConfigureAwait(false);
             foreach (var source in capture.SuccessfulSources)
             {
                 source.CaptureSlot.MarkActiveCoveredByFull();

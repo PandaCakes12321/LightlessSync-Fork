@@ -33,27 +33,25 @@ public sealed class HubFactory(
             DeltaUpdates: true,
             TemporarySync: true);
 
-    internal (HubConnection Hub, string ServiceUri) Create(ServerStorage server, HubAuthentication authentication,
+    internal HubConnection Create(ServerStorage server, HubAuthentication authentication,
         Action connectionUnavailable)
     {
         var transportType = server.HttpTransportType switch
         {
-            HttpTransportType.None => HttpTransportType.WebSockets | HttpTransportType.ServerSentEvents | HttpTransportType.LongPolling,
-            HttpTransportType.WebSockets => HttpTransportType.WebSockets | HttpTransportType.ServerSentEvents | HttpTransportType.LongPolling,
             HttpTransportType.ServerSentEvents => HttpTransportType.ServerSentEvents | HttpTransportType.LongPolling,
             HttpTransportType.LongPolling => HttpTransportType.LongPolling,
             _ => HttpTransportType.WebSockets | HttpTransportType.ServerSentEvents | HttpTransportType.LongPolling,
         };
 
-        var serviceUri = server.ServerUri.Trim().TrimEnd('/');
-        logger.LogDebug("Building new HubConnection for {ServiceUri} using transport {Transport}", serviceUri, transportType);
+        logger.LogDebug("Building new HubConnection for {ServiceUri} through {Origin} using transport {Transport}",
+            authentication.Route.ServiceUri, authentication.Route.BaseUri, transportType);
         var msgpackOptions = MessagePackSerializerOptions.Standard
             .WithCompression(MessagePackCompression.Lz4Block)
             .WithResolver(ContractlessStandardResolver.Instance)
             .WithSecurity(MessagePackSecurity.UntrustedData.WithMaximumObjectGraphDepth(128)
                 .WithMaximumDecompressedSize(64 * 1024 * 1024));
 
-        var hub = new HubConnectionBuilder()
+        return new HubConnectionBuilder()
             .WithUrl(new Uri(authentication.Route.BaseUri, ILightlessHub.Path), options =>
             {
                 options.HttpMessageHandlerFactory = handler => ServiceOriginHandler.Protect(handler, authentication.Route.BaseUri);
@@ -65,15 +63,14 @@ public sealed class HubFactory(
             })
             .AddMessagePackProtocol(options => options.SerializerOptions = msgpackOptions)
             .WithAuthenticationRefresh(options => options.EnableAutoRefresh = false)
-            .WithAutomaticReconnect(new HubRetryPolicy(authentication.RecoverTransportAuthentication, connectionUnavailable))
+            .WithAutomaticReconnect(new HubRetryPolicy(authentication.RecoverTransportAuthentication, connectionUnavailable,
+                reselectFailedGateway: server.EnableGateways && server.PreferredGatewayId is null && !authentication.Route.IsDirect))
             .ConfigureLogging(logging =>
             {
                 logging.ClearProviders().AddProvider(pluginLog);
                 logging.SetMinimumLevel(LogLevel.Information);
             })
             .Build();
-
-        return (hub, serviceUri);
     }
 
     public async Task DisposeAsync(HubConnection hub)

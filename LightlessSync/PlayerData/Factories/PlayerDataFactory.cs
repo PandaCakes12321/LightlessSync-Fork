@@ -1,8 +1,7 @@
-﻿using LightlessSync.API.Data.Enum;
-using LightlessSync.Interop.Ipc;
-using LightlessSync.Interop.Ipc.Framework;
+﻿using LightlessSync.Interop.Ipc;
 using LightlessSync.PlayerData.Handlers;
 using LightlessSync.PlayerData.Integrations;
+using LightlessSync.PlayerData.Services;
 using LightlessSync.Services;
 using LightlessSync.Services.ActorTracking;
 using Microsoft.Extensions.Logging;
@@ -11,57 +10,25 @@ using ObjectKind = LightlessSync.API.Data.Enum.ObjectKind;
 
 namespace LightlessSync.PlayerData.Factories;
 
-/// <summary>
-/// Builds local character data for pair sync and CharaData exports.
-/// <see cref="CacheCreationService"/> schedules and publishes pair captures.
-/// </summary>
-internal sealed class PlayerDataFactory
+/// <summary> Coordinates readiness and player exports around the managed capture pipeline. </summary>
+internal sealed class PlayerDataFactory(
+    ILogger<PlayerDataFactory> logger,
+    DalamudUtilService dalamudUtil,
+    IpcManager ipcManager,
+    ActorDrawReadinessService actorDrawReadiness,
+    PerformanceCollectorService performanceCollector,
+    LocalCapturePipeline captures)
 {
-    private static readonly TimeSpan DefaultPerObjectTimeout = TimeSpan.FromSeconds(30);
-
-    private readonly ActorDrawReadinessService _actorDrawReadiness;
-    private readonly Func<ObjectKind, ImmutableArray<CharacterFieldIntegration>> _captureIntegrationsFor;
-    private readonly IReadOnlyList<CharacterFieldIntegration> _captureSources;
-    private readonly DalamudUtilService _dalamudUtil;
-    private readonly IpcManager _ipcManager;
-    private readonly ILogger<PlayerDataFactory> _logger;
-    private readonly PerformanceCollectorService _performanceCollector;
-    private readonly CharacterSyncAlgebra _syncAlgebra;
-
-    public PlayerDataFactory(ILogger<PlayerDataFactory> logger, DalamudUtilService dalamudUtil, IpcManager ipcManager,
-        ActorDrawReadinessService actorDrawReadiness,
-        PerformanceCollectorService performanceCollector, IntegrationRegistry integrationRegistry,
-        CharacterSyncAlgebra syncAlgebra)
-    {
-        _logger = logger;
-        _dalamudUtil = dalamudUtil;
-        _ipcManager = ipcManager;
-        _actorDrawReadiness = actorDrawReadiness;
-        _performanceCollector = performanceCollector;
-        _captureSources = integrationRegistry.CaptureIntegrations;
-        _captureIntegrationsFor = integrationRegistry.CaptureIntegrationsFor;
-        _syncAlgebra = syncAlgebra;
-    }
-
-    internal PlayerDataFactory(ILogger<PlayerDataFactory> logger,
-        IReadOnlyList<CharacterFieldIntegration> captureIntegrations, CharacterSyncAlgebra syncAlgebra)
-    {
-        _logger = logger;
-        _dalamudUtil = null!;
-        _ipcManager = null!;
-        _actorDrawReadiness = null!;
-        _performanceCollector = null!;
-        _syncAlgebra = syncAlgebra;
-        _captureSources = captureIntegrations.ToArray();
-        _captureIntegrationsFor = objectKind =>
-        [
-            .. _captureSources.Where(source => source.Fields.Any(field => field.ObjectKinds.Contains(objectKind)))
-        ];
-    }
+    private readonly ILogger<PlayerDataFactory>  _logger = logger;
+    private readonly DalamudUtilService          _dalamudUtil = dalamudUtil;
+    private readonly IpcManager                  _ipcManager = ipcManager;
+    private readonly ActorDrawReadinessService   _actorDrawReadiness = actorDrawReadiness;
+    private readonly PerformanceCollectorService _performanceCollector = performanceCollector;
+    private readonly LocalCapturePipeline        _captures = captures;
 
     /// <summary>
-    /// Capture method used by the CharaData system (MCDO/MCDF/gpose lobby). See CaptureFullAsync
-    /// and CaptureIncrementalAsync below for the methods used by the pair system.
+    /// Captures player data for the CharaData system (MCDO/MCDF/gpose lobby), using
+    /// the same <see cref="LocalCapturePipeline"/> as pair sync.
     /// </summary>
     public async Task<LocalFullCaptureResult> CapturePlayerAsync(GameObjectHandler playerRelatedObject,
         CancellationToken token)
@@ -75,7 +42,7 @@ internal sealed class PlayerDataFactory
 
         var environment = new SinglePlayerFullCaptureEnvironment(this, playerRelatedObject);
         var capture = await _performanceCollector.LogPerformance(this, $"CreateCharacterData>{playerRelatedObject.ObjectKind}",
-                async () => await CaptureFullDetachedAsync(CharacterSyncAlgebra.Empty,
+                async () => await _captures.CaptureFullAsync(CharacterSyncAlgebra.Empty,
                         ImmutableDictionary<ObjectKind, LocalModCaptureSidecar>.Empty,
                         ObjectKindSet.From(ObjectKind.Player),
                         environment, token)
@@ -85,161 +52,7 @@ internal sealed class PlayerDataFactory
         return capture;
     }
 
-    public Task<LocalFullCaptureResult> CaptureFullAsync(CharacterSyncSnapshot baseline,
-        IReadOnlyDictionary<ObjectKind, LocalModCaptureSidecar> currentModSidecars, ObjectKindSet requestedObjectKinds,
-        ILocalFullCaptureEnvironment environment, CancellationToken cancellationToken, TimeSpan? perObjectTimeout = null)
-    {
-        EnsureCriticalCaptureIntegrationsAvailable();
-        return CaptureFullDetachedAsync(baseline, currentModSidecars, requestedObjectKinds, environment, cancellationToken,
-            perObjectTimeout);
-    }
-
-    internal async Task<LocalFullCaptureResult> CaptureFullDetachedAsync(CharacterSyncSnapshot baseline,
-        IReadOnlyDictionary<ObjectKind, LocalModCaptureSidecar> currentModSidecars, ObjectKindSet requestedObjectKinds,
-        ILocalFullCaptureEnvironment environment, CancellationToken cancellationToken, TimeSpan? perObjectTimeout = null)
-    {
-        var captureTimeout = perObjectTimeout ?? DefaultPerObjectTimeout;
-        var snapshot = baseline;
-        var sidecars = new Dictionary<ObjectKind, LocalModCaptureSidecar>(currentModSidecars);
-        var coveredSources = new HashSet<CharacterFieldIntegration>(ReferenceEqualityComparer.Instance);
-        var unavailableSources = new HashSet<CharacterFieldIntegration>(ReferenceEqualityComparer.Instance);
-
-        foreach (var objectKind in requestedObjectKinds)
-        {
-            cancellationToken.ThrowIfCancellationRequested();
-            using var objectCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-            objectCts.CancelAfter(captureTimeout);
-            var isCapturable = await environment.EnsureReadyAsync(objectKind, objectCts.Token)
-                .AsTask()
-                .WaitAsync(objectCts.Token)
-                .ConfigureAwait(false);
-            if (!isCapturable)
-            {
-                if (objectKind == ObjectKind.Player)
-                {
-                    throw new LocalCaptureUnavailableException("The local player became unreadable during full capture.");
-                }
-
-                var absentFields = _syncAlgebra.Bindings.Where(field => field.ObjectKinds.Contains(objectKind))
-                    .Select(field => new CharacterFieldKey(field.Type, objectKind))
-                    .ToArray();
-                snapshot = new LocalCaptureResult(_syncAlgebra.CreatePatch(CharacterSyncSnapshot.Empty, absentFields))
-                    .ApplyTo(snapshot, sidecars, _syncAlgebra);
-                foreach (var source in _captureIntegrationsFor(objectKind))
-                {
-                    coveredSources.Add(source);
-                }
-
-                continue;
-            }
-
-            var singletonKind = ObjectKindSet.From(objectKind);
-            foreach (var source in _captureIntegrationsFor(objectKind))
-            {
-                var context = environment.CreateContext(snapshot, sidecars);
-                var required = context.Purpose == LocalCapturePurpose.CharacterData
-                    ? source.IsRequiredForCharacterDataCapture
-                    : source.IsRequiredForFullCapture;
-                LocalCaptureResult result;
-                try
-                {
-                    result = await source.CaptureSlot
-                        .CaptureFullAsync(singletonKind, context, objectCts.Token)
-                        .AsTask()
-                        .WaitAsync(objectCts.Token)
-                        .ConfigureAwait(false);
-                }
-                catch (OperationCanceledException) when (objectCts.IsCancellationRequested)
-                {
-                    throw;
-                }
-                catch (OptionalPluginUnavailableForCaptureException exception) when (!source.IsRequiredForFullCapture
-                    && (!required || CharacterIntegrationIpcState.IsMissingOrDisabled(exception.State)))
-                {
-                    unavailableSources.Add(source);
-                    continue;
-                }
-                catch (Exception exception) when (!required)
-                {
-                    unavailableSources.Add(source);
-                    _logger.LogWarning(exception,
-                        "Full capture failed for optional integration {integration}; preserving its last authoritative value",
-                        source.DisplayName);
-                    continue;
-                }
-
-                objectCts.Token.ThrowIfCancellationRequested();
-                snapshot = result.ApplyTo(snapshot, sidecars, _syncAlgebra);
-                coveredSources.Add(source);
-            }
-        }
-
-        cancellationToken.ThrowIfCancellationRequested();
-        return new LocalFullCaptureResult(snapshot, sidecars,
-            coveredSources.Where(source => !unavailableSources.Contains(source)));
-    }
-
-    public async Task<LocalIncrementalCaptureResult> CaptureIncrementalAsync(CharacterSyncSnapshot baseline,
-        IReadOnlyDictionary<ObjectKind, LocalModCaptureSidecar> currentModSidecars, ILocalCaptureEnvironment environment,
-        CancellationToken cancellationToken)
-    {
-        var snapshot = baseline;
-        var sidecars = new Dictionary<ObjectKind, LocalModCaptureSidecar>(currentModSidecars);
-        var fullCaptureRequiredKinds = ObjectKindSet.Empty;
-        var patchedModKinds = ObjectKindSet.Empty;
-        var retrySources = new List<CharacterFieldIntegration>();
-
-        foreach (var source in _captureSources)
-        {
-            var slot = source.CaptureSlot;
-            if (!slot.IsActive)
-            {
-                continue;
-            }
-
-            cancellationToken.ThrowIfCancellationRequested();
-            try
-            {
-                var capture = slot.CaptureActiveAsync(environment.CreateContext(snapshot, sidecars), cancellationToken);
-                var result = await capture.AsTask().WaitAsync(cancellationToken).ConfigureAwait(false);
-                cancellationToken.ThrowIfCancellationRequested();
-                snapshot = result.ApplyTo(snapshot, sidecars, _syncAlgebra);
-                fullCaptureRequiredKinds = fullCaptureRequiredKinds.Union(result.FullCaptureRequiredKinds);
-                foreach (var field in result.Patch.Fields)
-                {
-                    if (field.Type == PairChangeType.ModdedPaths)
-                    {
-                        patchedModKinds = patchedModKinds.Add(field.ObjectKind);
-                    }
-                }
-            }
-            catch (OptionalPluginUnavailableForCaptureException exception)
-            {
-                _logger.LogDebug(exception, "Preserving local {integration} state while its optional plugin is unavailable",
-                    source.DisplayName);
-            }
-            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
-            {
-                throw;
-            }
-            catch (LocalCaptureUnavailableException exception)
-            {
-                _logger.LogDebug("Deferring local {integration} capture: {reason}", source.DisplayName, exception.Message);
-                retrySources.Add(source);
-            }
-            catch (Exception exception)
-            {
-                _logger.LogWarning(exception,
-                    "Local capture failed for {integration}; retaining its last value and retrying", source.DisplayName);
-                retrySources.Add(source);
-            }
-        }
-
-        return new LocalIncrementalCaptureResult(snapshot, sidecars, fullCaptureRequiredKinds, patchedModKinds,
-            retrySources);
-    }
-
-    private void EnsureCriticalCaptureIntegrationsAvailable()
+    internal void EnsureCriticalCaptureIntegrationsAvailable()
     {
         if (!_ipcManager.Initialized)
         {
@@ -249,10 +62,7 @@ internal sealed class PlayerDataFactory
 
     public async Task<bool> EnsureCaptureReadyAsync(GameObjectHandler playerRelatedObject, CancellationToken token)
     {
-        if (!_ipcManager.Initialized)
-        {
-            throw new InvalidOperationException("Penumbra or Glamourer is not connected");
-        }
+        EnsureCriticalCaptureIntegrationsAvailable();
 
         var identity = await _dalamudUtil.RunOnFrameworkThread(() =>
         {

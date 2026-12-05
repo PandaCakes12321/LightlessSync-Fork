@@ -53,7 +53,7 @@ public sealed partial class CacheMonitor
                 lock (_scanLock)
                 {
                     if (!_reconciliationRequests.TryBegin(
-                            NormalizeWatcherPath(_ipcManager.Penumbra.ModDirectory),
+                            NormalizeWatcherPath(_penumbra.ModDirectory),
                             out request))
                     {
                         break;
@@ -144,7 +144,7 @@ public sealed partial class CacheMonitor
             _configService.Save();
             lock (_scanLock)
             {
-                _startupAuditPath = NormalizeWatcherPath(_ipcManager.Penumbra.ModDirectory);
+                _startupAuditPath = NormalizeWatcherPath(_penumbra.ModDirectory);
             }
         }
 
@@ -159,7 +159,7 @@ public sealed partial class CacheMonitor
 
     private ReconciliationRunResult ReconcilePenumbra(CancellationToken cancellationToken, bool isRetry)
     {
-        var root = _ipcManager.Penumbra.ModDirectory;
+        var root = _penumbra.ModDirectory;
         var version = _penumbraChanges.BeginReconciliation(isRetry);
         string[] diskScopes;
         try

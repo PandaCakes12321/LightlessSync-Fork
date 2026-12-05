@@ -1,4 +1,5 @@
 using LightlessSync.Services.Mediator;
+using System.Runtime.ExceptionServices;
 
 namespace LightlessSync.WebAPI.SignalR
 {
@@ -162,6 +163,7 @@ namespace LightlessSync.WebAPI.SignalR
 
         private void Drain()
         {
+            List<Exception>? failures = null;
             while (true)
             {
                 Action? callback;
@@ -170,11 +172,25 @@ namespace LightlessSync.WebAPI.SignalR
                     if (_state != ScopeState.Active || !_pending.TryDequeue(out callback))
                     {
                         _draining = false;
-                        return;
+                        break;
                     }
                 }
 
-                execute(this, callback);
+                try
+                {
+                    execute(this, callback);
+                }
+                catch (Exception exception)
+                {
+                    (failures ??= []).Add(exception);
+                }
+            }
+
+            if (failures is not null)
+            {
+                if (failures.Count == 1)
+                    ExceptionDispatchInfo.Capture(failures[0]).Throw();
+                throw new AggregateException("Inbound callbacks failed", failures);
             }
         }
     }

@@ -33,9 +33,7 @@ internal sealed class DiagnosticsSettingsTab : IDisposable
     private CancellationTokenSource? _diagValidationCts;
     private Task<List<FileCacheManager.ValidationFailure>>? _diagValidationTask;
     private bool _diagReadClearCache = false;
-    private Task<FileTransferServerList?>? _diagDownloadServersTask = null;
-    private Task<List<string>?>? _diagSpeedTestTask = null;
-    private CancellationTokenSource? _diagSpeedTestCts;
+    private readonly SpeedTestSettingsUi _speedTest;
     private Task<string?>? _diagnosticsReportTask = null;
     private string? _diagnosticsReportResult = null;
     private Task<string?>? _doctorTask = null;
@@ -52,6 +50,7 @@ internal sealed class DiagnosticsSettingsTab : IDisposable
     {
         _ctx = ctx;
         _workTracker = workTracker;
+        _speedTest = new(ctx, workTracker);
     }
 
     internal static string GetSearchSectionKeywords(string sectionKey)
@@ -102,7 +101,7 @@ internal sealed class DiagnosticsSettingsTab : IDisposable
             "Network Operations" =>
             [
                 SettingsSearchTarget.ForSection("Network Operations", "Speed Test to Servers", "speed test download servers network diagnostics"),
-                SettingsSearchTarget.ForSection("Network Operations", "Update Download Server List", "update download server list speed test"),
+                SettingsSearchTarget.ForSection("Network Operations", "Refresh download servers", "update refresh download server list speed test"),
                 SettingsSearchTarget.ForSection("Network Operations", "Start Speed Test", "start speed test network"),
                 SettingsSearchTarget.ForSection("Network Operations", "Cancel Speed Test", "cancel speed test network"),
             ],
@@ -116,14 +115,13 @@ internal sealed class DiagnosticsSettingsTab : IDisposable
 
     public void OnClose()
     {
-        _diagDownloadServersTask = null;
-        _diagSpeedTestCts?.Cancel();
+        _speedTest.Reset();
     }
 
     public void Dispose()
     {
         Interlocked.Exchange(ref _diagValidationCts, null)?.Dispose();
-        Interlocked.Exchange(ref _diagSpeedTestCts, null)?.Dispose();
+        _speedTest.Reset();
     }
 
     public void Draw(ref string lastTab, string? unifiedSection = null)
@@ -394,7 +392,7 @@ internal sealed class DiagnosticsSettingsTab : IDisposable
                 if (_diagValidationTask.IsCompletedSuccessfully)
                 {
                     UiSharedService.TextWrapped(_diagValidationTask.Result.Count > 0
-                        ? $"Validation complete: removed {_diagValidationTask.Result.Count} invalid files ({SettingsHelper.FormatValidationResults(_diagValidationTask.Result)})."
+                        ? $"Validation found {_diagValidationTask.Result.Count} issues ({SettingsHelper.FormatValidationResults(_diagValidationTask.Result)})."
                         : "Validation complete. No issues found.");
                 }
                 else if (_diagValidationTask.IsCanceled)
@@ -469,71 +467,14 @@ internal sealed class DiagnosticsSettingsTab : IDisposable
     private void DrawDiagnosticsSpeedTest(float contentStartX)
     {
         SetCardContentStart(contentStartX);
-        if (!_ctx.ApiController.IsConnected)
+        FileTransferCatalogSnapshot catalog = SettingsHelper.DrawDownloadServerCatalog(_ctx, ImGui.GetContentRegionAvail().X);
+        SetCardContentStart(contentStartX);
+        if (_speedTest.DrawControls(catalog) is { } results)
         {
-            UiSharedService.ColorTextWrapped("You must be connected to run speed tests.", UIColors.Get("LightlessYellow"));
-            return;
-        }
-
-        var canRefreshServers = (_diagDownloadServersTask == null || _diagDownloadServersTask.IsCompleted)
-                                && (_diagSpeedTestTask == null || _diagSpeedTestTask.IsCompleted);
-        using (ImRaii.Disabled(!canRefreshServers))
-        {
-            SetCardContentStart(contentStartX);
-            if (_ctx.UiShared.IconTextButton(FontAwesomeIcon.Sync, "Update Download Server List"))
-            {
-                _workTracker.TryRun(GetDownloadServerList, out _diagDownloadServersTask);
-            }
-        }
-
-        if (_diagDownloadServersTask is { IsCompleted: true } completedServerList
-            && (!completedServerList.IsCompletedSuccessfully || completedServerList.Result is null))
-        {
-            UiSharedService.ColorTextWrapped("Failed to get download servers. Check /xllog for details.", ImGuiColors.DalamudRed);
-        }
-
-        if (_diagDownloadServersTask is { IsCompletedSuccessfully: true } serverListTask
-            && serverListTask.Result is { } servers)
-        {
-            if (_diagSpeedTestTask == null || _diagSpeedTestTask.IsCompleted)
-            {
-                SetCardContentStart(contentStartX);
-                if (_ctx.UiShared.IconTextButton(FontAwesomeIcon.ArrowRight, "Start Speed Test##diag"))
-                {
-                    _diagSpeedTestCts = _diagSpeedTestCts.CancelRecreate();
-                    _workTracker.TryRun(token => RunSpeedTest(servers, token),
-                        _diagSpeedTestCts.Token, out _diagSpeedTestTask);
-                }
-            }
-            else if (!_diagSpeedTestTask.IsCompleted)
-            {
-                UiSharedService.ColorTextWrapped("Running speed test to file servers...", UIColors.Get("LightlessYellow"));
-                UiSharedService.ColorTextWrapped("Please be patient, this can take a while depending on load.", UIColors.Get("LightlessYellow"));
-                SetCardContentStart(contentStartX);
-                if (_ctx.UiShared.IconTextButton(FontAwesomeIcon.Ban, "Cancel Speed Test##diag"))
-                {
-                    _diagSpeedTestCts?.Cancel();
-                }
-            }
-
-            if (_diagSpeedTestTask is { IsCompletedSuccessfully: true })
-            {
-                if (_diagSpeedTestTask.Result != null && _diagSpeedTestTask.Result.Count != 0)
-                {
-                    foreach (var result in _diagSpeedTestTask.Result)
-                    {
-                        UiSharedService.TextWrapped(result);
-                    }
-                }
-                else
-                {
-                    UiSharedService.ColorTextWrapped("Speed test completed with no results.", UIColors.Get("LightlessYellow"));
-                }
-            }
-            else if (_diagSpeedTestTask is { IsCanceled: true })
-                UiSharedService.ColorTextWrapped("Speed test canceled.", ImGuiColors.DalamudYellow);
-            else if (_diagSpeedTestTask is { IsFaulted: true })
-                UiSharedService.ColorTextWrapped($"Speed test failed: {_diagSpeedTestTask.Exception!.GetBaseException().Message}", ImGuiColors.DalamudRed);
+            foreach (string result in results)
+                UiSharedService.TextWrapped(result);
+            if (results.Count == 0)
+                ImGui.TextUnformatted("Speed test completed with no results.");
         }
     }
 
@@ -659,100 +600,6 @@ internal sealed class DiagnosticsSettingsTab : IDisposable
             TaskStatus.Faulted => $"Error: {task.Exception!.GetBaseException().Message}",
             _ => null,
         };
-    }
-
-    private async Task<List<string>?> RunSpeedTest(FileTransferServerList serverList, CancellationToken token)
-    {
-        List<string> speedTestResults = [];
-        foreach (var server in serverList.Servers)
-        {
-            HttpResponseMessage? result = null;
-            Stopwatch? st = null;
-            try
-            {
-                result = await _ctx.FileTransferOrchestrator.SendRequestAsync(serverList.Connection, HttpMethod.Get,
-                        new Uri(new Uri(server), "speedtest/run"), token, HttpCompletionOption.ResponseHeadersRead)
-                    .ConfigureAwait(false);
-                result.EnsureSuccessStatusCode();
-                using CancellationTokenSource speedtestTimeCts = new();
-                speedtestTimeCts.CancelAfter(TimeSpan.FromSeconds(10));
-                using var linkedCts = CancellationTokenSource.CreateLinkedTokenSource(speedtestTimeCts.Token, token);
-                long readBytes = 0;
-                st = Stopwatch.StartNew();
-                try
-                {
-                    var stream = await result.Content.ReadAsStreamAsync(linkedCts.Token).ConfigureAwait(false);
-                    byte[] buffer = new byte[8192];
-                    while (!speedtestTimeCts.Token.IsCancellationRequested)
-                    {
-                        var currentBytes = await stream.ReadAsync(buffer, linkedCts.Token).ConfigureAwait(false);
-                        if (currentBytes == 0)
-                            break;
-                        readBytes += currentBytes;
-                    }
-                }
-                catch (OperationCanceledException) when (!token.IsCancellationRequested && speedtestTimeCts.IsCancellationRequested)
-                {
-                    // the sample duration elapsed
-                }
-
-                st.Stop();
-                _ctx.Logger.LogInformation("Downloaded {bytes} from {server} in {time}",
-                    UiSharedService.ByteToString(readBytes), server, st.Elapsed);
-                var bps = (long)((readBytes) / st.Elapsed.TotalSeconds);
-                speedTestResults.Add($"{server}: ~{UiSharedService.ByteToString(bps)}/s");
-            }
-            catch (HttpRequestException ex)
-            {
-                if (result != null)
-                {
-                    var res = await result!.Content.ReadAsStringAsync().ConfigureAwait(false);
-                    speedTestResults.Add($"{server}: {ex.Message} - {res}");
-                }
-            }
-            catch (OperationCanceledException) when (token.IsCancellationRequested)
-            {
-                throw;
-            }
-            catch (OperationCanceledException)
-            {
-                _ctx.Logger.LogWarning("Speedtest on {server} cancelled", server);
-                speedTestResults.Add($"{server}: Canceled");
-            }
-            catch (Exception ex)
-            {
-                _ctx.Logger.LogWarning(ex, "Some exception");
-            }
-            finally
-            {
-                st?.Stop();
-                result?.Dispose();
-            }
-        }
-
-        return speedTestResults;
-    }
-
-    private async Task<FileTransferServerList?> GetDownloadServerList(CancellationToken token)
-    {
-        try
-        {
-            FileTransferConnection connection = _ctx.FileTransferOrchestrator.GetConnection();
-            using var result = await _ctx.FileTransferOrchestrator.SendRequestAsync(connection, HttpMethod.Get,
-                    new Uri(connection.FilesServiceUri, "files/downloadServers"), token)
-                .ConfigureAwait(false);
-            result.EnsureSuccessStatusCode();
-            var servers = await JsonSerializer
-                .DeserializeAsync<List<string>>(await result.Content.ReadAsStreamAsync(token).ConfigureAwait(false),
-                    cancellationToken: token)
-                .ConfigureAwait(false);
-            return servers is null ? null : new FileTransferServerList(connection, servers);
-        }
-        catch (Exception)
-        {
-            _ctx.Logger.LogWarning("Failed to get download server list");
-            throw;
-        }
     }
 
     private async Task<string?> GenerateDiagnosticsReportAsync(string? doctorResultsPath = null)
@@ -1079,7 +926,7 @@ internal sealed class DiagnosticsSettingsTab : IDisposable
 
                 if (validationResult.Count > 0)
                 {
-                    sb.AppendLine($"Result: Removed {validationResult.Count} invalid files");
+                    sb.AppendLine($"Validation issues found: {validationResult.Count}");
                     sb.AppendLine($"Details: {SettingsHelper.FormatValidationResults(validationResult)}");
                 }
                 else
@@ -1129,14 +976,14 @@ internal sealed class DiagnosticsSettingsTab : IDisposable
                 if (_ctx.ApiController.IsConnected)
                 {
                     _doctorStatus.Report("[3/4] Fetching server list...");
-                    var servers = await GetDownloadServerList(cancellationToken).ConfigureAwait(false);
+                    var servers = await _ctx.FileTransferOrchestrator.GetDownloadServersAsync(cancellationToken).ConfigureAwait(false);
                     if (servers is { Servers.Count: > 0 })
                     {
                         _doctorStatus.Report($"[3/4] Running speed test on {servers.Servers.Count} servers...");
                         using var speedTestCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
                         speedTestCts.CancelAfter(TimeSpan.FromMinutes(5));
-                        var speedResults = await RunSpeedTest(servers, speedTestCts.Token).ConfigureAwait(false);
-                        if (speedResults != null && speedResults.Count > 0)
+                        var speedResults = await SettingsHelper.RunSpeedTestAsync(_ctx.FileTransferOrchestrator, servers, speedTestCts.Token).ConfigureAwait(false);
+                        if (speedResults.Count > 0)
                         {
                             foreach (var result in speedResults)
                             {

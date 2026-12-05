@@ -88,9 +88,6 @@ public partial class ApiController
         await _lightlessHub!.SendAsync(nameof(TryPairWithContentId), otherCid).ConfigureAwait(false);
     }
 
-    internal Task TryPairWithContentId(ApiConnectionSession session, string otherCid, CancellationToken cancellationToken)
-        => session.InvokeAsync(nameof(TryPairWithContentId), [otherCid], cancellationToken);
-
     public async Task UpdateChatPresence(ChatPresenceUpdateDto presence)
     {
         if (!IsConnected || _lightlessHub is null) return;

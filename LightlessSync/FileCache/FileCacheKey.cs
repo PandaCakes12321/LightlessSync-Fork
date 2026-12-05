@@ -1,9 +1,23 @@
+using LightlessSync.Utils;
 using System.Text;
 
 namespace LightlessSync.FileCache;
 
 internal static class FileCacheKey
 {
+    internal static IEqualityComparer<string> LookupPathComparer { get; } = OperatingSystem.IsWindows()
+        ? StringComparer.OrdinalIgnoreCase
+        : EqualityComparer<string>.Create(
+            static (left, right) => ComparerForPath(left).Equals(left, right),
+            static path => ComparerForPath(path).GetHashCode(path));
+
+    internal static bool IsPrefixed(string path)
+        => path.StartsWith(FileCacheManager.CachePrefix, StringComparison.OrdinalIgnoreCase)
+            || path.StartsWith(FileCacheManager.PenumbraPrefix, StringComparison.OrdinalIgnoreCase);
+
+    private static StringComparer ComparerForPath(string? path)
+        => path is not null && IsPrefixed(path) ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal;
+
     public static bool TryGetPenumbraScope(string? path, out string scope)
     {
         scope = string.Empty;
@@ -131,9 +145,47 @@ internal static class FileCacheKey
     }
 
     public static string NormalizePath(string? path)
+        => NormalizePath(path, '\\');
+
+    internal static bool TryBuildPrefixedPath(string path, string? baseDirectory, string prefix, out string prefixedPath, out int matchedLength)
+    {
+        prefixedPath = string.Empty;
+        if (!TryGetPathSuffix(path, baseDirectory, '\\', out var relative, out matchedLength))
+            return false;
+
+        prefixedPath = relative.IsEmpty ? prefix : string.Concat(prefix, "\\", relative.TrimStart('\\'));
+        return true;
+    }
+
+    internal static bool TryGetPathSuffix(string path, string? baseDirectory, char separator, out ReadOnlySpan<char> suffix, out int matchedLength)
+    {
+        suffix = default;
+        matchedLength = 0;
+        if (string.IsNullOrEmpty(path) || string.IsNullOrEmpty(baseDirectory))
+            return false;
+
+        string normalized = NormalizePath(path, separator);
+        ReadOnlySpan<char> root = NormalizePath(baseDirectory, separator).AsSpan().TrimEnd(separator);
+        if (!normalized.AsSpan().StartsWith(root, CachePathUtils.LocalPathComparison)
+            || (normalized.Length > root.Length && normalized[root.Length] != separator))
+            return false;
+
+        suffix = normalized.AsSpan(root.Length);
+        matchedLength = root.Length;
+        return true;
+    }
+
+    internal static bool TryGetFileNameHash(string path, out string hash)
+        => TryNormalizeHash(Path.GetFileNameWithoutExtension(path.AsSpan()), out hash);
+
+    public static string NormalizeResolvedPath(string? path)
+        => NormalizePath(path, Path.DirectorySeparatorChar);
+
+    private static string NormalizePath(string? path, char separator)
     {
         if (string.IsNullOrEmpty(path)
-            || (!path.Contains('/') && !path.Contains("\\\\", StringComparison.Ordinal)))
+            || (!path.Contains(separator == '\\' ? '/' : '\\')
+                && !path.Contains(separator == '\\' ? "\\\\" : "//", StringComparison.Ordinal)))
         {
             return path ?? string.Empty;
         }
@@ -146,16 +198,16 @@ internal static class FileCacheKey
         for (var index = 0; index < path.Length; index++)
         {
             var character = path[index];
-            var normalizedCharacter = character == '/' ? '\\' : character;
-            if (normalizedCharacter == '\\'
+            var isSeparator = IsSeparator(character);
+            if (isSeparator
                 && previousWasSeparator
                 && !(preserveLeadingPair && index == 1))
             {
                 continue;
             }
 
-            normalized.Append(normalizedCharacter);
-            previousWasSeparator = normalizedCharacter == '\\';
+            normalized.Append(isSeparator ? separator : character);
+            previousWasSeparator = isSeparator;
         }
 
         return normalized.ToString();

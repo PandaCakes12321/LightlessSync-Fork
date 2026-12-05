@@ -52,35 +52,30 @@ internal sealed class CharaDataFileHandler
     {
         modPaths = [];
         missingFiles = [];
+        Dictionary<string, string> hashesByPath = new(StringComparer.Ordinal);
         foreach (var file in charaDataDownloadDto.FileGamePaths)
-        {
-            var localCacheFile = _fileCacheManager.GetFileCacheByHash(file.HashOrFileSwap);
-            if (localCacheFile == null)
-            {
-                var existingFile = missingFiles.Find(f => string.Equals(f.Hash, file.HashOrFileSwap, StringComparison.Ordinal));
-                if (existingFile == null)
-                {
-                    missingFiles.Add(new FileReplacementData()
-                    {
-                        Hash = file.HashOrFileSwap,
-                        GamePaths = [file.GamePath]
-                    });
-                }
-                else
-                {
-                    existingFile.GamePaths = existingFile.GamePaths.Concat([file.GamePath]).ToArray();
-                }
-            }
-            else
-            {
-                modPaths[file.GamePath] = localCacheFile.ResolvedFilepath;
-            }
-        }
-
+            hashesByPath[file.GamePath] = file.HashOrFileSwap;
         foreach (var swap in charaDataDownloadDto.FileSwaps)
         {
+            hashesByPath.Remove(swap.GamePath);
             modPaths[swap.GamePath] = swap.HashOrFileSwap;
         }
+
+        foreach (var group in hashesByPath.GroupBy(static file => file.Value, static file => file.Key, StringComparer.OrdinalIgnoreCase))
+        {
+            var file = new FileReplacementData { Hash = group.Key, GamePaths = [.. group] };
+            if (!TryMapLocalFile(file, modPaths))
+                missingFiles.Add(file);
+        }
+    }
+
+    private bool TryMapLocalFile(FileReplacementData file, Dictionary<string, string> paths)
+    {
+        if (_fileDownloadManager.FindLocalDownload(file) is not { } localPath)
+            return false;
+        foreach (var gamePath in file.GamePaths)
+            paths[gamePath] = localPath;
+        return true;
     }
 
     public async Task<CharacterData> CreatePlayerData(CancellationToken token = default)
@@ -125,14 +120,10 @@ internal sealed class CharaDataFileHandler
         }
 
         token.ThrowIfCancellationRequested();
-        foreach (var file in missingFiles.SelectMany(m => m.GamePaths, (FileEntry, GamePath) => (FileEntry.Hash, GamePath)))
+        foreach (var file in missingFiles)
         {
-            var localFile = _fileCacheManager.GetFileCacheByHash(file.Hash)?.ResolvedFilepath;
-            if (localFile == null)
-            {
-                throw new FileNotFoundException("File not found locally.");
-            }
-            modPaths[file.GamePath] = localFile;
+            if (!TryMapLocalFile(file, modPaths))
+                throw new FileNotFoundException($"Downloaded character file {file.Hash} could not be resolved.");
         }
     }
 

@@ -445,7 +445,7 @@ public sealed partial class ServiceSettingsTab
                 layout.ContentStartX,
                 layout.ContentWidth,
                 UIColors.Get("LightlessYellow"),
-                "Changes to the currently connected service take effect after reconnecting.");
+                "Changes to connection settings reconnect the active service automatically.");
         }
 
         EndSettingsCard(title, accent, layout);
@@ -686,9 +686,9 @@ public sealed partial class ServiceSettingsTab
             var changed = false;
             if (uriEdited && !string.Equals(selectedServer.ServerUri, normalizedServiceUri, StringComparison.OrdinalIgnoreCase))
             {
+                _oauthPanel.Unlink(selectedServer);
                 selectedServer.ServerUri = normalizedServiceUri;
                 _serviceIdentityDraftUri = normalizedServiceUri;
-                selectedServer.OAuthToken = null;
                 _ctx.UiShared.ResetOAuthTasksState();
                 changed = true;
             }
@@ -784,53 +784,10 @@ public sealed partial class ServiceSettingsTab
     private void DrawServiceRouteCard(ServerStorage selectedServer)
     {
         const string title = "Gateways";
-        Vector4 accent = UIColors.Get("LightlessPurple");
-        SettingsCardLayout layout = BeginSettingsCard(title);
+        var accent = UIColors.Get("LightlessPurple");
+        var layout = BeginSettingsCard(title);
         SetCardContentStart(layout.ContentStartX);
-        float rowStartX = ImGui.GetCursorScreenPos().X;
-        bool enableGateways = selectedServer.EnableGateways;
-        if (UiSharedService.ToggleSwitch("##service-enable-gateways", ref enableGateways))
-        {
-            selectedServer.EnableGateways = enableGateways;
-            _ctx.ServerConfigurationManager.Save();
-        }
-        ImGui.SameLine(0f, 10f * ImGuiHelpers.GlobalScale);
-        ImGui.AlignTextToFramePadding();
-        ImGui.TextUnformatted("Connect through a gateway");
-        float toggleWidth = ImGui.GetItemRectMax().X - rowStartX;
-
-        var status = _ctx.GatewayRoutes.GetStatus(selectedServer);
-        var session = _ctx.ApiController.ConnectionSession;
-        ServiceRoute? active = _ctx.ApiController.IsConnected && session is not null && ReferenceEquals(session.Server, selectedServer)
-            ? session.Route : null;
-        string connectionText = active switch
-        {
-            null => "Not connected",
-            { IsDirect: true } => "Connected directly",
-            _ => $"Connected through {active.Name}",
-        };
-        float connectionWidth = ImGui.CalcTextSize(connectionText).X;
-        if (toggleWidth + connectionWidth + 24f * layout.Scale <= layout.ContentWidth)
-        {
-            ImGui.SameLine(layout.ContentStartX + layout.ContentWidth - connectionWidth);
-            ImGui.AlignTextToFramePadding();
-        }
-        else
-        {
-            AddSettingsCardSectionSpacing(layout.ContentStartX);
-        }
-
-        using (ImRaii.PushColor(ImGuiCol.Text, ImGui.GetStyle().Colors[(int)ImGuiCol.TextDisabled]))
-            UiSharedService.TextWrapped(connectionText, layout.ContentStartX + layout.ContentWidth);
-
-        if (enableGateways && status.Failure is not null)
-        {
-            DrawSettingsCardInfoCallout(layout.ContentStartX, layout.ContentWidth,
-                UIColors.Get("LightlessYellow"), status.Failure);
-        }
-        DrawSettingsCardInfoCallout(layout.ContentStartX, layout.ContentWidth,
-            "Try this if you're having trouble connecting. Gateways let you reach the same service through another server.",
-            "Lightless chooses the connection automatically. Leave this off to connect directly.");
+        RoutingSettingsUi.DrawGateway(_ctx, selectedServer, layout.ContentWidth);
         EndSettingsCard(title, accent, layout);
     }
 
@@ -855,18 +812,14 @@ public sealed partial class ServiceSettingsTab
             },
             provider =>
             {
-                var previousProvider = GetEffectiveAuthProvider(selectedServer);
                 var useOAuth = provider != AuthProvider.SecretKey;
                 if (selectedServer.AuthProvider == provider && selectedServer.UseOAuth2 == useOAuth)
                     return;
 
+                _oauthPanel.Unlink(selectedServer);
                 selectedServer.AuthProvider = provider;
                 selectedServer.UseOAuth2 = useOAuth;
-                if (provider != previousProvider)
-                {
-                    selectedServer.OAuthToken = null;
-                    _ctx.UiShared.ResetOAuthTasksState();
-                }
+                _ctx.UiShared.ResetOAuthTasksState();
 
                 _ctx.ServerConfigurationManager.Save();
             },
@@ -902,7 +855,7 @@ public sealed partial class ServiceSettingsTab
         {
             if (_ctx.UiShared.IconTextButton(FontAwesomeIcon.PowerOff, "Reset OAuth Session for this server"))
             {
-                _ctx.ServerConfigurationManager.InvalidateOAuthSession(selectedServer);
+                _oauthPanel.Unlink(selectedServer);
             }
         }
         UiSharedService.AttachToolTip(
@@ -935,6 +888,7 @@ public sealed partial class ServiceSettingsTab
         if (ActionButton.Draw("##service-delete-service", FontAwesomeIcon.Trash, "Delete Service", accent) &&
             UiSharedService.CtrlPressed())
         {
+            _oauthPanel.Unlink(selectedServer);
             _ctx.ServerConfigurationManager.DeleteServer(selectedServer);
             SetSelectedServerIndex(Math.Clamp(_selectedServerIndex, 0, Math.Max(0, _ctx.ServerConfigurationManager.GetServerNames().Length - 1)));
         }

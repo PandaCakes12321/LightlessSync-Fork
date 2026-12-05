@@ -242,7 +242,7 @@ internal sealed class StorageValidationUi : WindowMediatorSubscriberBase
                     var mismatch = failures.Count(f => f.FailureReason == FileCacheManager.ValidationFailure.Reason.HashMismatch);
                     var errors = failures.Count(f => f.FailureReason == FileCacheManager.ValidationFailure.Reason.Error);
 
-                    UiSharedService.TextWrapped($"Removed {failures.Count} invalid files:");
+                    UiSharedService.TextWrapped($"Found issues with {failures.Count} cache entries");
                     using (ImRaii.PushIndent(10f))
                     {
                         if (missing > 0) ImGui.TextUnformatted($"• Missing: {missing}");

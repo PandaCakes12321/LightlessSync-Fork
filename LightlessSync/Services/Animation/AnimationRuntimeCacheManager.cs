@@ -193,16 +193,18 @@ internal sealed class AnimationRuntimeCacheManager : IHostedService, IDisposable
     }
 
     public Task StartAsync(CancellationToken cancellationToken)
+        => Task.Run(LoadStartupSnapshot, cancellationToken);
+
+    private void LoadStartupSnapshot()
     {
         lock (_snapshotLock)
         {
             if (_disposed)
-                return Task.CompletedTask;
+                return;
 
             LoadSnapshotAndReplayMutations();
             _checkpointTimer.Change(CheckpointIntervalMs, CheckpointIntervalMs);
         }
-        return Task.CompletedTask;
     }
 
     public Task StopAsync(CancellationToken cancellationToken)

@@ -26,11 +26,10 @@ public sealed class Plugin(
     IAddonLifecycle addonLifecycle,
     IPlayerState playerState) : IAsyncDalamudPlugin
 {
-    private readonly PluginLifecycle _lifecycle = new(pluginInterface, framework, gameLifecycle,
-        (traceDirectory, shutdown) => PluginHostFactory.Build(traceDirectory,
-            new PluginHostDependencies(pluginInterface, commandManager, gameData, framework, objectTable, clientState,
-                condition, chatGui, gameGui, dtrBar, pluginLog, targetManager, notificationManager, textureProvider,
-                contextMenu, gameInteropProvider, gameConfig, sigScanner, addonLifecycle, playerState), shutdown));
+    private readonly PluginLifecycle _lifecycle = new(
+        new PluginHostDependencies(pluginInterface, commandManager, gameData, framework, objectTable, clientState,
+            condition, chatGui, gameGui, dtrBar, pluginLog, targetManager, notificationManager, textureProvider,
+            contextMenu, gameInteropProvider, gameConfig, sigScanner, addonLifecycle, playerState), gameLifecycle);
 
     public Task LoadAsync(CancellationToken cancellationToken)
     {

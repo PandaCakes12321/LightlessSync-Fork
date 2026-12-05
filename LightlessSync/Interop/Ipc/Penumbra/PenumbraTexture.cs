@@ -10,10 +10,11 @@ namespace LightlessSync.Interop.Ipc.Penumbra;
 
 public sealed class PenumbraTexture(
     ILogger logger,
+    IpcServiceBase owner,
     IDalamudPluginInterface pluginInterface,
     DalamudUtilService dalamudUtil,
     LightlessMediator mediator,
-    PenumbraRedraw redrawFeature) : PenumbraBase(logger, dalamudUtil, mediator)
+    PenumbraRedraw redrawFeature) : PenumbraBase(owner, dalamudUtil)
 {
     private readonly ConvertTextureFile _convertTextureFile = new(pluginInterface);
 
@@ -25,7 +26,7 @@ public sealed class PenumbraTexture(
             return;
         }
 
-        Mediator.Publish(new HaltScanMessage(nameof(ConvertTextureFilesAsync)));
+        mediator.Publish(new HaltScanMessage(nameof(ConvertTextureFilesAsync)));
 
         var totalJobs = jobs.Count;
         var completedJobs = 0;
@@ -46,7 +47,7 @@ public sealed class PenumbraTexture(
         }
         finally
         {
-            Mediator.Publish(new ResumeScanMessage(nameof(ConvertTextureFilesAsync)));
+            mediator.Publish(new ResumeScanMessage(nameof(ConvertTextureFilesAsync)));
         }
 
         if (requestRedraw && completedJobs > 0 && !token.IsCancellationRequested)
@@ -76,7 +77,7 @@ public sealed class PenumbraTexture(
             return;
         }
 
-        await ConvertSingleJobAsync(Logger, job, token).ConfigureAwait(false);
+        await ConvertSingleJobAsync(logger, job, token).ConfigureAwait(false);
     }
 
     private async Task ConvertSingleJobAsync(ILogger logger, TextureConversionJob job, CancellationToken token)

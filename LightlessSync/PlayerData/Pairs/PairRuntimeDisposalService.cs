@@ -31,7 +31,20 @@ public sealed class PairRuntimeDisposalService(ILogger<PairRuntimeDisposalServic
         }
     }
 
-    internal void CloseAppearanceRetention()
+    internal async Task PrepareForUnloadAsync(PluginShutdownMode mode)
+    {
+        try
+        {
+            if (mode == PluginShutdownMode.LocalOnly)
+                await _workTracker.CancelWorkAsync().ConfigureAwait(false);
+        }
+        finally
+        {
+            CloseAppearanceRetention();
+        }
+    }
+
+    private void CloseAppearanceRetention()
     {
         lock (_retentionLock)
         {

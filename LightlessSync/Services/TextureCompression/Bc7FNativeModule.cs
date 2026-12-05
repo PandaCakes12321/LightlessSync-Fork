@@ -123,6 +123,13 @@ internal static class Bc7FNativeModule
             failureReason = null;
             return true;
         }
+        catch (EntryPointNotFoundException ex)
+        {
+            NativeLibrary.Free(libraryHandle);
+            bindings = null;
+            failureReason = $"Unable to bind bc7f.dll exports. Checked: {candidatePath}. Failure: {ex.Message}";
+            return false;
+        }
         catch
         {
             NativeLibrary.Free(libraryHandle);

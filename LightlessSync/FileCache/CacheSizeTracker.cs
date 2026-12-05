@@ -633,7 +633,7 @@ public sealed class CacheSizeTracker : DisposableMediatorSubscriberBase, IHosted
         List<CacheInventoryCandidate> candidates = [];
         AddFolderCandidates(cacheFolder, candidates, token, isWine);
         AddFolderCandidates(Path.Combine(cacheFolder, TextureDerivedCacheService.Xubc7FolderName), candidates, token, isWine);
-        AddFolderCandidates(Path.Combine(cacheFolder, "downscaled"), candidates, token, isWine);
+        AddFolderCandidates(Path.Combine(cacheFolder, TextureDownscaleService.FolderName), candidates, token, isWine);
         AddFolderCandidates(Path.Combine(cacheFolder, ModelDecimationCache.FolderName), candidates, token, isWine);
         return candidates;
     }

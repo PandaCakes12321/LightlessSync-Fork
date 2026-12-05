@@ -21,47 +21,67 @@ public sealed class TokenProvider : IDisposable, IMediatorSubscriber
     private readonly HttpClient _httpClient;
     private readonly ILogger<TokenProvider> _logger;
     private readonly ServerConfigurationManager _serverManager;
-    private readonly ConcurrentDictionary<JwtIdentifier, string> _tokenCache = new();
-    private readonly ConcurrentDictionary<JwtIdentifier, byte> _transportRecoveryAttempts = new();
+    private readonly TimeProvider _clock;
+    private TokenState _tokenState = new();
     private readonly SemaphoreSlim _tokenUpdateLock = new(1, 1);
 
+    private sealed class TokenState
+    {
+        internal readonly ConcurrentDictionary<JwtIdentifier, string> Tokens = new();
+        internal readonly ConcurrentDictionary<JwtIdentifier, (AuthFailure Failure, long Started)> RetryDelays = new();
+        internal readonly ConcurrentDictionary<JwtIdentifier, byte> RecoveryAttempts = new();
+        internal JwtIdentifier? LastIdentifier;
+    }
+
     public TokenProvider(ILogger<TokenProvider> logger, ServerConfigurationManager serverManager, DalamudUtilService dalamudUtil, LightlessMediator lightlessMediator,
-        [FromKeyedServices(GatewayDirectory.HttpClientKey)] HttpClient httpClient)
+        [FromKeyedServices(GatewayDirectory.HttpClientKey)] HttpClient httpClient, TimeProvider clock)
     {
         _logger = logger;
         _serverManager = serverManager;
         _dalamudUtil = dalamudUtil;
         Mediator = lightlessMediator;
         _httpClient = httpClient;
-        Mediator.Subscribe<DalamudLogoutMessage>(this, (_) =>
-        {
-            _lastJwtIdentifier = null;
-            _tokenCache.Clear();
-            _transportRecoveryAttempts.Clear();
-        });
-        Mediator.Subscribe<DalamudLoginMessage>(this, (_) =>
-        {
-            _lastJwtIdentifier = null;
-            _tokenCache.Clear();
-            _transportRecoveryAttempts.Clear();
-        });
+        _clock = clock;
+        Mediator.Subscribe<DalamudLogoutMessage>(this, _ => ResetTokens());
+        Mediator.Subscribe<DalamudLoginMessage>(this, _ => ResetTokens());
     }
 
     public LightlessMediator Mediator { get; }
-
-    private JwtIdentifier? _lastJwtIdentifier;
 
     public void Dispose()
     {
         Mediator.UnsubscribeAll(this);
     }
 
+    private void ResetTokens()
+    {
+        Volatile.Write(ref _tokenState, new TokenState());
+    }
+
+    private void ValidateTokenState(TokenState state, CancellationToken cancellationToken)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        if (!ReferenceEquals(state, Volatile.Read(ref _tokenState)))
+            throw new InvalidOperationException("Authentication state changed during the token request");
+    }
+
     private async Task<string> GetNewToken(
+        TokenState state,
         JwtIdentifier identifier,
         string? renewalToken,
         CancellationToken ct,
         ServiceRoute route)
     {
+        ValidateTokenState(state, ct);
+        if (state.RetryDelays.TryGetValue(identifier, out var retry))
+        {
+            var remaining = retry.Failure.RetryAfter!.Value - _clock.GetElapsedTime(retry.Started);
+            if (remaining > TimeSpan.Zero)
+                throw new LightlessAuthFailureException(retry.Failure.Reason ?? "Authentication retry deferred",
+                    retry.Failure with { RetryAfter = remaining });
+            state.RetryDelays.TryRemove(identifier, out _);
+        }
+
         var isRenewal = !string.IsNullOrEmpty(renewalToken);
         Uri tokenUri;
         string response = string.Empty;
@@ -110,6 +130,7 @@ public sealed class TokenProvider : IDisposable, IMediatorSubscriber
 
             using var responseMessage = result;
             response = await responseMessage.Content.ReadAsStringAsync(ct).ConfigureAwait(false);
+            ValidateTokenState(state, ct);
             if (responseMessage.StatusCode == System.Net.HttpStatusCode.TooManyRequests)
                 throw new ServiceRateLimitException(ServiceRateLimitException.ReadRetryAfter(responseMessage.Headers.RetryAfter));
             responseMessage.EnsureSuccessStatusCode();
@@ -129,26 +150,30 @@ public sealed class TokenProvider : IDisposable, IMediatorSubscriber
                 _logger.LogDebug("GetNewToken: Valid until {date}", jwtToken.ValidTo);
             }
 
-            var dateTimeMinus10 = DateTime.UtcNow.Subtract(TimeSpan.FromMinutes(10));
-            var dateTimePlus10 = DateTime.UtcNow.Add(TimeSpan.FromMinutes(10));
+            var utcNow = _clock.GetUtcNow().UtcDateTime;
+            var dateTimeMinus10 = utcNow.Subtract(TimeSpan.FromMinutes(10));
+            var dateTimePlus10 = utcNow.Add(TimeSpan.FromMinutes(10));
             var tokenTime = jwtToken.ValidTo.Subtract(TimeSpan.FromHours(6));
             if (tokenTime <= dateTimeMinus10 || tokenTime >= dateTimePlus10)
             {
-                RemoveRenewalToken(identifier, renewalToken);
+                RemoveRenewalToken(state, identifier, renewalToken);
                 Mediator.Publish(NotificationAlerts.Required("Invalid system clock", "The clock of your computer is invalid. " +
                     "Lightless will not function properly if the time zone is not set correctly. " +
                     "Please set your computer's time zone correctly and keep your clock synchronized.",
                     NotificationType.Error));
-                throw new InvalidOperationException($"JwtToken is behind DateTime.UtcNow, DateTime.UtcNow is possibly wrong. DateTime.UtcNow is {DateTime.UtcNow}, JwtToken.ValidTo is {jwtToken.ValidTo}");
+                throw new InvalidOperationException($"JwtToken is behind DateTime.UtcNow, DateTime.UtcNow is possibly wrong. DateTime.UtcNow is {utcNow}, JwtToken.ValidTo is {jwtToken.ValidTo}");
             }
 
         }
         catch (HttpRequestException ex)
         {
+            ValidateTokenState(state, ct);
             var reason = string.IsNullOrWhiteSpace(response) ? ex.Message : response;
             var failure = AuthFailureClassifier.FromException(ex, reason);
+            if (failure.Kind == AuthFailureKind.Transient && failure.RetryAfter is not null)
+                state.RetryDelays[identifier] = (failure, _clock.GetTimestamp());
             if (failure.Kind is AuthFailureKind.Invalidate or AuthFailureKind.Reject)
-                RemoveRenewalToken(identifier, renewalToken);
+                RemoveRenewalToken(state, identifier, renewalToken);
 
             _logger.LogWarning(ex, "GetNewToken: Failure to get token");
             if (!isRenewal && failure.Kind is AuthFailureKind.Invalidate or AuthFailureKind.Reject)
@@ -159,31 +184,33 @@ public sealed class TokenProvider : IDisposable, IMediatorSubscriber
         return response;
     }
 
-    private void RemoveRenewalToken(JwtIdentifier identifier, string? renewalToken)
+    private static void RemoveRenewalToken(TokenState state, JwtIdentifier identifier, string? renewalToken)
     {
         if (!string.IsNullOrEmpty(renewalToken))
         {
-            _tokenCache.TryRemove(new KeyValuePair<JwtIdentifier, string>(identifier, renewalToken));
+            state.Tokens.TryRemove(new KeyValuePair<JwtIdentifier, string>(identifier, renewalToken));
         }
     }
 
     internal bool TryRecoverAccessToken(JwtIdentifier identifier, string rejectedToken)
     {
-        if (!_tokenCache.TryGetValue(identifier, out var cachedToken)
+        var state = Volatile.Read(ref _tokenState);
+        if (!state.Tokens.TryGetValue(identifier, out var cachedToken)
             || !string.Equals(cachedToken, rejectedToken, StringComparison.Ordinal)
-            || !_transportRecoveryAttempts.TryAdd(identifier, 0))
+            || !state.RecoveryAttempts.TryAdd(identifier, 0))
             return false;
 
-        return _tokenCache.TryRemove(new KeyValuePair<JwtIdentifier, string>(identifier, rejectedToken));
+        return state.Tokens.TryRemove(new KeyValuePair<JwtIdentifier, string>(identifier, rejectedToken));
     }
 
     internal void ConnectionSucceeded(JwtIdentifier identifier)
     {
-        _transportRecoveryAttempts.TryRemove(identifier, out _);
+        Volatile.Read(ref _tokenState).RecoveryAttempts.TryRemove(identifier, out _);
     }
 
     internal JwtIdentifier? GetIdentifier(ServerStorage server)
     {
+        var state = Volatile.Read(ref _tokenState);
         JwtIdentifier jwtIdentifier;
         try
         {
@@ -191,7 +218,7 @@ public sealed class TokenProvider : IDisposable, IMediatorSubscriber
 
             if (string.IsNullOrEmpty(playerIdentifier))
             {
-                var cachedIdentifier = _lastJwtIdentifier;
+                var cachedIdentifier = state.LastIdentifier;
                 var canUseCached = cachedIdentifier is not null && IsIdentifierCurrentForServer(cachedIdentifier, server);
                 _logger.LogTrace("GetIdentifier: PlayerIdentifier was null, using cached identifier: {hasIdentifier}", canUseCached);
                 return canUseCached ? cachedIdentifier : null;
@@ -217,11 +244,11 @@ public sealed class TokenProvider : IDisposable, IMediatorSubscriber
                                     secretKey,
                                     UseOAuth2: false);
             }
-            _lastJwtIdentifier = jwtIdentifier;
+            state.LastIdentifier = jwtIdentifier;
         }
         catch (Exception ex)
         {
-            _lastJwtIdentifier = null;
+            state.LastIdentifier = null;
             _logger.LogWarning(ex, "GetIdentifier: Could not get JwtIdentifier, aborting current token request");
             return null;
         }
@@ -244,20 +271,32 @@ public sealed class TokenProvider : IDisposable, IMediatorSubscriber
 
     internal async Task<string> GetOrUpdateToken(JwtIdentifier identifier, CancellationToken ct, ServiceRoute route)
     {
-        await _tokenUpdateLock.WaitAsync(ct).ConfigureAwait(false);
+        var state = Volatile.Read(ref _tokenState);
+        ValidateTokenState(state, ct);
+        route.ValidateService(identifier.ApiUrl);
+        if (TryGetReusableToken(state, identifier, duringRenewal: false, out var cachedToken))
+            return cachedToken;
+
+        if (!_tokenUpdateLock.Wait(0, ct))
+        {
+            if (TryGetReusableToken(state, identifier, duringRenewal: true, out cachedToken))
+                return cachedToken;
+            await _tokenUpdateLock.WaitAsync(ct).ConfigureAwait(false);
+        }
         try
         {
+            ValidateTokenState(state, ct);
             string? renewalToken = null;
-            if (_tokenCache.TryGetValue(identifier, out var token))
+            if (state.Tokens.TryGetValue(identifier, out var token))
             {
                 if (!ServerConfigurationMaintenance.TryReadOAuthToken(token, out var jwt))
                 {
                     _logger.LogWarning("GetOrUpdate: Cached token is unreadable, requesting a new token");
-                    _tokenCache.TryRemove(new KeyValuePair<JwtIdentifier, string>(identifier, token));
+                    state.Tokens.TryRemove(new KeyValuePair<JwtIdentifier, string>(identifier, token));
                 }
                 else
                 {
-                    var action = ConnectionRecoveryPolicy.GetCachedAccessTokenAction(jwt.ValidTo, DateTime.UtcNow);
+                    var action = ConnectionRecoveryPolicy.GetCachedAccessTokenAction(jwt.ValidTo, _clock.GetUtcNow().UtcDateTime);
                     if (action == CachedAccessTokenAction.UseCurrent)
                     {
                         return token;
@@ -266,13 +305,13 @@ public sealed class TokenProvider : IDisposable, IMediatorSubscriber
                     if (action == CachedAccessTokenAction.RequestNew)
                     {
                         _logger.LogDebug("GetOrUpdate: Cached token expired, requesting a new token");
-                        _tokenCache.TryRemove(new KeyValuePair<JwtIdentifier, string>(identifier, token));
+                        state.Tokens.TryRemove(new KeyValuePair<JwtIdentifier, string>(identifier, token));
                     }
                     else
                     {
                         _logger.LogDebug(
                             "GetOrUpdate: Cached token requires renewal, token valid to: {valid}, UtcTime is {utcTime}",
-                            jwt.ValidTo, DateTime.UtcNow);
+                            jwt.ValidTo, _clock.GetUtcNow().UtcDateTime);
                         renewalToken = token;
                     }
                 }
@@ -283,11 +322,17 @@ public sealed class TokenProvider : IDisposable, IMediatorSubscriber
             }
 
             _logger.LogTrace("GetOrUpdate: Getting new token");
+            string updatedToken;
             try
             {
-                var updatedToken = await GetNewToken(identifier, renewalToken, ct, route).ConfigureAwait(false);
-                _tokenCache[identifier] = updatedToken;
-                return updatedToken;
+                updatedToken = await GetNewToken(state, identifier, renewalToken, ct, route).ConfigureAwait(false);
+            }
+            catch (LightlessAuthFailureException ex) when (renewalToken is not null
+                && ex.Failure.Kind == AuthFailureKind.Transient && ex.Failure.RetryAfter is not null
+                && ex.Failure.Status != System.Net.HttpStatusCode.Conflict
+                && TryGetReusableToken(state, identifier, duringRenewal: true, out cachedToken))
+            {
+                return cachedToken;
             }
             catch (LightlessAuthFailureException ex) when (renewalToken is not null &&
                                                             ConnectionRecoveryPolicy
@@ -295,16 +340,35 @@ public sealed class TokenProvider : IDisposable, IMediatorSubscriber
             {
                 _logger.LogInformation(
                     "Access-token renewal was rejected; requesting a new token with the login credential");
-                _tokenCache.TryRemove(new KeyValuePair<JwtIdentifier, string>(identifier, renewalToken));
-                var updatedToken = await GetNewToken(identifier, renewalToken: null, ct, route).ConfigureAwait(false);
-                _tokenCache[identifier] = updatedToken;
-                return updatedToken;
+                state.Tokens.TryRemove(new KeyValuePair<JwtIdentifier, string>(identifier, renewalToken));
+                updatedToken = await GetNewToken(state, identifier, renewalToken: null, ct, route).ConfigureAwait(false);
             }
+
+            ValidateTokenState(state, ct);
+            state.Tokens[identifier] = updatedToken;
+            return updatedToken;
         }
         finally
         {
             _tokenUpdateLock.Release();
         }
+    }
+
+    private bool TryGetReusableToken(TokenState state, JwtIdentifier identifier, bool duringRenewal, out string token)
+    {
+        if (state.Tokens.TryGetValue(identifier, out token!)
+            && ReferenceEquals(state, Volatile.Read(ref _tokenState))
+            && ServerConfigurationMaintenance.TryReadOAuthToken(token, out var jwt))
+        {
+            var utcNow = _clock.GetUtcNow().UtcDateTime;
+            if (ConnectionRecoveryPolicy.GetCachedAccessTokenAction(jwt.ValidTo, utcNow) == CachedAccessTokenAction.UseCurrent)
+                return true;
+            if (!ConnectionRecoveryPolicy.CanKeepAccessToken(jwt.ValidTo, utcNow))
+                return false;
+            return duringRenewal || (state.RetryDelays.TryGetValue(identifier, out var retry)
+                && _clock.GetElapsedTime(retry.Started) < retry.Failure.RetryAfter!.Value);
+        }
+        return false;
     }
 
     public async Task<bool> TryUpdateOAuth2LoginTokenAsync(ServerStorage currentServer, bool forced = false,
@@ -336,7 +400,7 @@ public sealed class TokenProvider : IDisposable, IMediatorSubscriber
             return false;
         }
 
-        var utcNow = DateTime.UtcNow;
+        var utcNow = _clock.GetUtcNow().UtcDateTime;
         var action = ConnectionRecoveryPolicy.GetOAuthLoginTokenAction(jwt.ValidTo, utcNow, forced);
         if (action == OAuthLoginTokenAction.UseCurrent)
         {
@@ -349,13 +413,14 @@ public sealed class TokenProvider : IDisposable, IMediatorSubscriber
         }
 
         route ??= await _serverManager.GetRouteAsync(currentServer.ServerUri, cancellationToken).ConfigureAwait(false);
+        route.ValidateService(currentServer.ServerUri);
         var tokenUri = LightlessAuth.RenewOAuthTokenFullPath(route.BaseUri);
         using HttpRequestMessage request = new(HttpMethod.Post, tokenUri);
         request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", oauthToken);
 
         bool CanContinueWithCurrent(AuthFailure failure)
         {
-            return ConnectionRecoveryPolicy.CanUseExistingOAuthLoginToken(jwt.ValidTo, DateTime.UtcNow, forced, failure);
+            return ConnectionRecoveryPolicy.CanUseExistingOAuthLoginToken(jwt.ValidTo, _clock.GetUtcNow().UtcDateTime, forced, failure);
         }
 
         try
@@ -409,29 +474,17 @@ public sealed class TokenProvider : IDisposable, IMediatorSubscriber
             _serverManager.Save();
             return true;
         }
-        catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
+        catch (Exception ex) when (ex is HttpRequestException
+            || ex is OperationCanceledException && !cancellationToken.IsCancellationRequested)
         {
             if (!currentServer.IsCurrentOAuthToken(oauthToken))
             {
                 return HasReadableOAuthToken(currentServer);
             }
 
-            var failure = new AuthFailure(AuthFailureKind.Transient, null, "OAuth login token renewal timed out");
-            if (CanContinueWithCurrent(failure))
-            {
-                _logger.LogWarning("OAuth2 login token renewal timed out; continuing with the current valid token");
-                return true;
-            }
-            return false;
-        }
-        catch (HttpRequestException ex)
-        {
-            if (!currentServer.IsCurrentOAuthToken(oauthToken))
-            {
-                return HasReadableOAuthToken(currentServer);
-            }
-
-            var failure = AuthFailureClassifier.FromException(ex, context: AuthFailureContext.OAuthMaintenanceEndpoint);
+            var failure = ex is OperationCanceledException
+                ? new AuthFailure(AuthFailureKind.Transient, null, "OAuth login token renewal timed out")
+                : AuthFailureClassifier.FromException(ex, context: AuthFailureContext.OAuthMaintenanceEndpoint);
             if (CanContinueWithCurrent(failure))
             {
                 _logger.LogWarning(ex, "OAuth2 login token renewal failed; continuing with the current valid token");

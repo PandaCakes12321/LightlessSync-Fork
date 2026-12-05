@@ -2,16 +2,19 @@ using Dalamud.Hooking;
 using Dalamud.Plugin.Services;
 using FFXIVClientStructs.FFXIV.Client.Graphics.Scene;
 using InteropGenerator.Runtime;
+using LightlessSync.Interop.NativeCode;
+using LightlessSync.Utils;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
 
 namespace LightlessSync.Services
 {
     /// <summary> rejects missing file names for materials before the game resolves the path </summary>
-    internal sealed unsafe class MaterialPathGuardService(
+    internal sealed class MaterialPathGuardService(
         ILogger<MaterialPathGuardService> logger,
         IGameInteropProvider gameInteropProvider,
-        ISigScanner sigScanner) : IHostedService, IDisposable
+        ISigScanner sigScanner,
+        IFramework framework) : IHostedService, IDisposable
     {
         private const string ResolveMtrlPathSignature = "48 89 5C 24 ?? 48 89 6C 24 ?? 48 89 74 24 ?? 57 48 83 EC 50 48 8B AC 24 ?? ?? ?? ?? 49 8B F0";
         private const string LoadMaterialsSignature = "40 53 55 41 56 48 81 EC 70 01 00 00";
@@ -19,29 +22,22 @@ namespace LightlessSync.Services
         private const uint FaceSlot = 11;
         private const long WarningIntervalMilliseconds = 30_000;
 
-        private delegate nint LoadMaterialsDelegate(CharacterBase* drawObject, uint slotIndex);
+        private unsafe delegate nint LoadMaterialsDelegate(CharacterBase* drawObject, uint slotIndex);
 
         private Hook<CharacterBase.Delegates.ResolveMtrlPath>? _resolveMtrlPathHook;
         private Hook<LoadMaterialsDelegate>? _loadMaterialsHook;
-        private delegate* unmanaged<CharacterBase*, uint, nint> _unloadModelSlot;
+        private unsafe delegate* unmanaged<CharacterBase*, uint, nint> _unloadModelSlot;
         private long _nextWarningTick;
         private long _nextFaceWarningTick;
 
-        public Task StartAsync(CancellationToken cancellationToken)
+        public async Task StartAsync(CancellationToken cancellationToken)
         {
             cancellationToken.ThrowIfCancellationRequested();
 
             try
             {
-                nint resolveAddress = ResolveUniqueAddress(ResolveMtrlPathSignature, cancellationToken);
-                nint loadAddress = ResolveUniqueAddress(LoadMaterialsSignature, cancellationToken);
-                _unloadModelSlot = (delegate* unmanaged<CharacterBase*, uint, nint>)
-                    ResolveUniqueAddress(UnloadModelSlotSignature, cancellationToken);
-                _resolveMtrlPathHook = gameInteropProvider.HookFromAddress<CharacterBase.Delegates.ResolveMtrlPath>(
-                    resolveAddress, ResolveMtrlPathDetour);
-                _loadMaterialsHook = gameInteropProvider.HookFromAddress<LoadMaterialsDelegate>(loadAddress, LoadMaterialsDetour);
-                _loadMaterialsHook.Enable();
-                _resolveMtrlPathHook.Enable();
+                await FrameworkThreadUtility.PrepareAndRunAsync(framework, ResolveAddresses, Install, cancellationToken)
+                    .ConfigureAwait(false);
                 logger.LogInformation("Enabled material filename safety check");
             }
             catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
@@ -50,11 +46,31 @@ namespace LightlessSync.Services
             }
             catch (Exception ex)
             {
-                Dispose();
                 logger.LogWarning(ex, "Material filename safety check could not be enabled");
             }
+        }
 
-            return Task.CompletedTask;
+        private (nint Resolve, nint Load, nint Unload) ResolveAddresses(CancellationToken token)
+            => (sigScanner.ScanUniqueText(ResolveMtrlPathSignature, token),
+                sigScanner.ScanUniqueText(LoadMaterialsSignature, token),
+                sigScanner.ScanUniqueText(UnloadModelSlotSignature, token));
+
+        private unsafe void Install((nint Resolve, nint Load, nint Unload) addresses)
+        {
+            try
+            {
+                _unloadModelSlot = (delegate* unmanaged<CharacterBase*, uint, nint>)addresses.Unload;
+                _resolveMtrlPathHook = gameInteropProvider.HookFromAddress<CharacterBase.Delegates.ResolveMtrlPath>(
+                    addresses.Resolve, ResolveMtrlPathDetour);
+                _loadMaterialsHook = gameInteropProvider.HookFromAddress<LoadMaterialsDelegate>(addresses.Load, LoadMaterialsDetour);
+                _loadMaterialsHook.Enable();
+                _resolveMtrlPathHook.Enable();
+            }
+            catch
+            {
+                Dispose();
+                throw;
+            }
         }
 
         public Task StopAsync(CancellationToken cancellationToken)
@@ -72,15 +88,7 @@ namespace LightlessSync.Services
             _loadMaterialsHook?.Dispose();
         }
 
-        private nint ResolveUniqueAddress(string signature, CancellationToken cancellationToken)
-        {
-            nint[] matches = sigScanner.ScanAllText(signature, cancellationToken).ToArray();
-            if (matches.Length != 1)
-                throw new InvalidOperationException($"Material guard signature '{signature}' returned {matches.Length} matches; expected exactly one");
-            return matches[0];
-        }
-
-        private nint LoadMaterialsDetour(CharacterBase* drawObject, uint slotIndex)
+        private unsafe nint LoadMaterialsDetour(CharacterBase* drawObject, uint slotIndex)
         {
             nint result;
             bool unloadFace;
@@ -100,7 +108,7 @@ namespace LightlessSync.Services
             return nint.Zero;
         }
 
-        internal CStringPointer ResolveMtrlPathDetour(
+        internal unsafe CStringPointer ResolveMtrlPathDetour(
             CharacterBase* drawObject,
             byte* pathBuffer,
             nuint pathBufferSize,
@@ -127,7 +135,7 @@ namespace LightlessSync.Services
             return now >= next && Interlocked.CompareExchange(ref nextWarningTick, now + WarningIntervalMilliseconds, next) == next;
         }
 
-        internal sealed class FaceMaterialLoadScope : IDisposable
+        internal sealed unsafe class FaceMaterialLoadScope : IDisposable
         {
             [ThreadStatic] private static FaceMaterialLoadScope? _current;
             private readonly FaceMaterialLoadScope? _previous;

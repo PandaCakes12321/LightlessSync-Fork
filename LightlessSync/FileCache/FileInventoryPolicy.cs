@@ -3,6 +3,13 @@ using System.IO.Enumeration;
 
 namespace LightlessSync.FileCache;
 
+internal enum FileInventoryPathStatus
+{
+    Unscanned,
+    Excluded,
+    Included,
+}
+
 internal readonly struct FileInventoryPolicy
 {
     public static ImmutableArray<string> AllowedFileExtensions => FileReplacementFormatPolicy.AllowedExtensions;
@@ -28,15 +35,21 @@ internal readonly struct FileInventoryPolicy
         => new(cachePath, InventorySource.Cache);
 
     public bool IncludesPath(string path)
-    {
-        if (!FileInventoryPath.TryGetRelative(RootPath, path, out var relative))
-        {
-            return false;
-        }
+        => ClassifyPath(path) == FileInventoryPathStatus.Included;
 
-        return _source == InventorySource.Cache
-            ? IsCachePath(path)
-            : IsAllowedPenumbraPath(relative);
+    public FileInventoryPathStatus ClassifyPath(string path)
+    {
+        if (!FileInventoryPath.TryGetRelative(RootPath, path, out var relative)
+            || (!RecurseSubdirectories && relative.AsSpan().ContainsAny(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar)))
+            return FileInventoryPathStatus.Unscanned;
+
+        if (_source == InventorySource.Penumbra)
+            return IsAllowedPenumbraPath(relative) ? FileInventoryPathStatus.Included : FileInventoryPathStatus.Excluded;
+
+        if (IsCachePath(path))
+            return FileInventoryPathStatus.Included;
+
+        return FileReplacementFormatPolicy.IsSupportedPath(path) ? FileInventoryPathStatus.Unscanned : FileInventoryPathStatus.Excluded;
     }
 
     internal bool IncludesEntry(ref FileSystemEntry entry)
@@ -89,40 +102,17 @@ internal readonly struct FileInventoryPolicy
     }
 
     private static bool IsCacheEntry(ref FileSystemEntry entry)
-    {
-        ReadOnlySpan<char> fileName = entry.FileName;
-        ReadOnlySpan<char> extension = Path.GetExtension(fileName);
-        if (extension.Equals(".etag", StringComparison.OrdinalIgnoreCase))
-        {
-            return false;
-        }
-
-        ReadOnlySpan<char> baseName = Path.GetFileNameWithoutExtension(fileName);
-        return !(extension.Equals(".bin", StringComparison.OrdinalIgnoreCase)
-                && IsHashLength(baseName.Length)
-                && File.Exists(entry.ToFullPath() + ".etag"))
-            && (IsHashLength(fileName.Length) || IsHashLength(baseName.Length));
-    }
+        => IsCacheFileName(entry.FileName, out var checkSidecar) && (!checkSidecar || !File.Exists(entry.ToFullPath() + ".etag"));
 
     private static bool IsCachePath(string path)
+        => IsCacheFileName(Path.GetFileName(path.AsSpan()), out var checkSidecar) && (!checkSidecar || !File.Exists(path + ".etag"));
+
+    private static bool IsCacheFileName(ReadOnlySpan<char> fileName, out bool checkSidecar)
     {
-        if (string.IsNullOrEmpty(path))
-        {
-            return false;
-        }
-
-        var fileName = Path.GetFileName(path);
         var extension = Path.GetExtension(fileName);
-        if (extension.Equals(".etag", StringComparison.OrdinalIgnoreCase))
-        {
-            return false;
-        }
-
-        var baseName = Path.GetFileNameWithoutExtension(fileName);
-        return !(extension.Equals(".bin", StringComparison.OrdinalIgnoreCase)
-                && IsHashLength(baseName.Length)
-                && File.Exists(path + ".etag"))
-            && (IsHashLength(fileName.Length) || IsHashLength(baseName.Length));
+        var hashStem = IsHashLength(Path.GetFileNameWithoutExtension(fileName).Length);
+        checkSidecar = hashStem && extension.Equals(".bin", StringComparison.OrdinalIgnoreCase);
+        return (hashStem || IsHashLength(fileName.Length)) && !extension.Equals(".etag", StringComparison.OrdinalIgnoreCase);
     }
 
     private static bool IsExcludedPenumbraDirectory(ReadOnlySpan<char> name)

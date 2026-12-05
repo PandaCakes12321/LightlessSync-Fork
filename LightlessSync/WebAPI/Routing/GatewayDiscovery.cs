@@ -6,7 +6,17 @@ using System.Text.Json;
 namespace LightlessSync.WebAPI.Routing
 {
     internal sealed record GatewayService(Uri ServiceUri, Uri[] Directories,
-        IReadOnlyDictionary<string, string> PublicKeys);
+        IReadOnlyDictionary<string, string> PublicKeys)
+    {
+        internal GatewayService(Uri serviceUri, GatewayEndpoint[] gateways)
+            : this(serviceUri, [], new Dictionary<string, string>())
+        {
+            GatewayDirectory.ValidateEndpoints(serviceUri, gateways);
+            Gateways = gateways;
+        }
+
+        internal GatewayEndpoint[] Gateways { get; } = [];
+    }
 
     internal sealed class GatewayDiscovery
     {
@@ -19,7 +29,8 @@ namespace LightlessSync.WebAPI.Routing
 
         internal GatewayDiscovery(GatewayService service, HttpClient http, TimeProvider? time = null)
         {
-            if (!GatewayUri.TryNormalize(service.ServiceUri, out _) || service.Directories.Length is < 1 or > 4
+            if (!GatewayUri.TryNormalize(service.ServiceUri, out _) || service.Directories.Length > 4
+                || (service.Directories.Length == 0 && service.Gateways.Length == 0)
                 || service.Directories.Any(uri => !uri.IsAbsoluteUri
                 || uri.UserInfo.Length != 0 || uri.Fragment.Length != 0
                 || (!string.Equals(uri.Scheme, Uri.UriSchemeHttps, StringComparison.Ordinal)
@@ -32,7 +43,7 @@ namespace LightlessSync.WebAPI.Routing
 
         internal async Task RefreshAsync(CancellationToken cancellationToken)
         {
-            if (_time.GetUtcNow() - _checkedAt < TimeSpan.FromMinutes(5))
+            if (_service.Gateways.Length != 0 || _time.GetUtcNow() - _checkedAt < TimeSpan.FromMinutes(5))
                 return;
             using CancellationTokenSource deadline = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
             deadline.CancelAfter(TimeSpan.FromSeconds(4));
@@ -52,9 +63,14 @@ namespace LightlessSync.WebAPI.Routing
 
         internal GatewayEndpoint[] GetApproved()
         {
-            return _manifest is { } manifest && manifest.IsCurrent(_time.GetUtcNow())
-                ? manifest.Gateways.Where(endpoint => endpoint.Enabled && endpoint.Capabilities == GatewayCapabilities.All).ToArray()
-                : [];
+            GatewayEndpoint[] gateways = _service.Gateways;
+            if (gateways.Length == 0)
+            {
+                if (_manifest is not { } manifest || !manifest.IsCurrent(_time.GetUtcNow()))
+                    return [];
+                gateways = manifest.Gateways;
+            }
+            return gateways.Where(endpoint => endpoint.Enabled && endpoint.Capabilities == GatewayCapabilities.All).ToArray();
         }
 
         private GatewayManifest? Verify(string? document)

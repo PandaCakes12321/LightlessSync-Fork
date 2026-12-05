@@ -36,6 +36,10 @@ namespace LightlessSync.Utils
         internal static string GetShard(string identifier)
             => HasHexShardPrefix(identifier) ? identifier[..2].ToUpperInvariant() : MiscShardName;
 
+        internal static bool HasSeparateRawOutput(ReadOnlySpan<char> extension)
+            => extension.Equals("bin", StringComparison.OrdinalIgnoreCase) || extension.Equals("tex", StringComparison.OrdinalIgnoreCase)
+                || extension.Equals("atex", StringComparison.OrdinalIgnoreCase) || extension.Equals("mdl", StringComparison.OrdinalIgnoreCase);
+
         internal static bool IsArtifactFile(string path)
         {
             string name = Path.GetFileName(path);
@@ -46,10 +50,19 @@ namespace LightlessSync.Utils
             if (!recognized && separator > 0 && FileCacheKey.TryNormalizeHash(filename[..separator], out _))
             {
                 ReadOnlySpan<char> suffix = filename[separator..];
-                recognized = suffix.Equals(".ascf.bin", StringComparison.OrdinalIgnoreCase)
-                    || suffix.Equals(".lz4.bin", StringComparison.OrdinalIgnoreCase)
-                    || suffix.Equals(".ascf.bin.etag", StringComparison.OrdinalIgnoreCase)
-                    || suffix.Equals(".lz4.bin.etag", StringComparison.OrdinalIgnoreCase)
+                ReadOnlySpan<char> wireSuffix = suffix;
+                int scopeEnd = suffix[1..].IndexOf('.') + 1;
+                if (suffix[0] == '.' && scopeEnd > 1)
+                {
+                    var scope = suffix[1..scopeEnd];
+                    if (HasSeparateRawOutput(scope) || (scope.StartsWith("xubc7-", StringComparison.OrdinalIgnoreCase)
+                        && uint.TryParse(scope[6..], System.Globalization.NumberStyles.None, null, out _)))
+                        wireSuffix = suffix[scopeEnd..];
+                }
+                recognized = wireSuffix.Equals(".ascf.bin", StringComparison.OrdinalIgnoreCase)
+                    || wireSuffix.Equals(".lz4.bin", StringComparison.OrdinalIgnoreCase)
+                    || wireSuffix.Equals(".ascf.bin.etag", StringComparison.OrdinalIgnoreCase)
+                    || wireSuffix.Equals(".lz4.bin.etag", StringComparison.OrdinalIgnoreCase)
                     || (suffix.StartsWith("-ingest-", StringComparison.OrdinalIgnoreCase)
                         && suffix.EndsWith(".tmp", StringComparison.OrdinalIgnoreCase) && IsArtifactId(suffix[8..^4]))
                     || (suffix.Length > 33 && suffix[0] == '.' && IsArtifactId(suffix.Slice(1, 32))

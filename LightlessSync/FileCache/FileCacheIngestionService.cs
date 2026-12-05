@@ -135,7 +135,7 @@ internal sealed class FileCacheIngestionService(
                 }
 
                 var finalSource = ReadStableSourceSnapshot(sourcePath, hash, cancellationToken);
-                if (!IsSameSourceGeneration(initialSource, finalSource))
+                if (initialSource != finalSource)
                 {
                     throw CreateFailure(
                         FileCacheIngestionFailureReason.SourceChanged,
@@ -206,7 +206,6 @@ internal sealed class FileCacheIngestionService(
         if (!FileCacheHashService.TryValidateStableRawFileHash(
                 stagingPath,
                 expectedHash,
-                out _,
                 out var matches,
                 cancellationToken))
         {
@@ -231,23 +230,12 @@ internal sealed class FileCacheIngestionService(
         string sourcePath,
         string expectedHash,
         CancellationToken cancellationToken)
-        => ReadStableSourceSnapshot(
-            sourcePath,
-            Crypto.DetectAlgo(expectedHash),
-            expectedHash,
-            cancellationToken);
-
-    private static FileCacheHashService.RawFileHashSnapshot ReadStableSourceSnapshot(
-        string sourcePath,
-        Crypto.HashAlgo algorithm,
-        string expectedHash,
-        CancellationToken cancellationToken)
     {
         try
         {
             if (FileCacheHashService.TryComputeStableRawFileHash(
                     sourcePath,
-                    algorithm,
+                    Crypto.DetectAlgo(expectedHash),
                     out var snapshot,
                     cancellationToken))
             {
@@ -295,21 +283,6 @@ internal sealed class FileCacheIngestionService(
             FileOptions.Asynchronous | FileOptions.SequentialScan);
         await source.CopyToAsync(destination, CopyBufferSize, cancellationToken).ConfigureAwait(false);
         await destination.FlushAsync(cancellationToken).ConfigureAwait(false);
-    }
-
-    private static bool IsSameSourceGeneration(
-        FileCacheHashService.RawFileHashSnapshot initial,
-        FileCacheHashService.RawFileHashSnapshot final)
-    {
-        if (!string.Equals(initial.Hash, final.Hash, StringComparison.Ordinal)
-            || initial.LastModifiedTicks != final.LastModifiedTicks
-            || initial.Length != final.Length)
-        {
-            return false;
-        }
-
-        return initial.Generation is null && final.Generation is null
-            || initial.Generation == final.Generation;
     }
 
     private static string NormalizeExtension(string? extension, string sourcePath)

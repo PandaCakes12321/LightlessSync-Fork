@@ -1,5 +1,6 @@
 using Lumina.Data.Parsing;
 using Penumbra.GameData.Files.Models;
+using System.Buffers;
 using System.Buffers.Binary;
 using System.Collections.Immutable;
 using System.Text;
@@ -31,9 +32,17 @@ namespace LightlessSync.FileFormats
 
             // skip vertex declarations and never read the vertex or index buffers
             stream.Position = header.Length + declarationBytes;
-            byte[] metadata = new byte[(int)runtimeSize];
-            stream.ReadExactly(metadata);
-            return TryReadRuntime(metadata, out result);
+            byte[] buffer = ArrayPool<byte>.Shared.Rent((int)runtimeSize);
+            try
+            {
+                Span<byte> metadata = buffer.AsSpan(0, (int)runtimeSize);
+                stream.ReadExactly(metadata);
+                return TryReadRuntime(metadata, out result);
+            }
+            finally
+            {
+                ArrayPool<byte>.Shared.Return(buffer);
+            }
         }
 
         internal static bool TryReadRuntime(ReadOnlySpan<byte> data, out ModelTriangleData? result)

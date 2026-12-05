@@ -5,6 +5,7 @@ using LightlessSync.Services.Diagnostics.Profiling;
 using LightlessSync.Services.Mediator;
 using LightlessSync.Utils;
 using Microsoft.Extensions.Logging;
+using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using static FFXIVClientStructs.FFXIV.Client.Game.Character.DrawDataContainer;
 using FFXIVGameObject = FFXIVClientStructs.FFXIV.Client.Game.Object.GameObject;
@@ -34,6 +35,7 @@ public sealed class GameObjectHandler : DisposableMediatorSubscriberBase, IHighP
     private const int ActiveFrameworkCheckIntervalMs = 100;
     private const int ActiveFrameworkCheckDurationMs = 3000;
     private const int IdleFrameworkCheckIntervalMs = 1000;
+    private const int EquipmentSlotCount = 10;
     private const int WeaponStateOffset = 0xA20;
     private const int WeaponStateSize = 6;
 
@@ -42,13 +44,15 @@ public sealed class GameObjectHandler : DisposableMediatorSubscriberBase, IHighP
     private readonly Func<IntPtr> _getAddress;
     private readonly bool _isPlayerRelated;
     private readonly PerformanceCollectorService _performanceCollector;
-    private readonly Lock _frameworkUpdateGate = new();
+    private readonly Lock _localStateLock = new();
+    private HashSet<Guid>? _redrawOperations;
     private bool _frameworkUpdateSubscribed;
     private byte _classJob = 0;
     private int _generation;
     private uint _lastEntityId = uint.MaxValue;
     private Task? _delayedZoningTask;
-    private bool _haltProcessing = false;
+    private volatile bool _haltProcessing;
+    private bool _inCutscene;
     private long _activeFrameworkCheckUntilTick;
     private long _nextFrameworkCheckTick;
     private CancellationTokenSource _zoningCts = new();
@@ -73,27 +77,19 @@ public sealed class GameObjectHandler : DisposableMediatorSubscriberBase, IHighP
             EnableFrameworkUpdates();
             Mediator.Subscribe<ZoneSwitchEndMessage>(this, _ => ZoneSwitchEnd());
             Mediator.Subscribe<ZoneSwitchStartMessage>(this, _ => ZoneSwitchStart());
-            Mediator.Subscribe<CutsceneStartMessage>(this, _ => _haltProcessing = true);
+            Mediator.Subscribe<CutsceneStartMessage>(this, _ => SetCutscene(true));
             Mediator.Subscribe<CutsceneEndMessage>(this, _ =>
             {
-                _haltProcessing = false;
+                SetCutscene(false);
                 RequestImmediateFrameworkCheck();
                 ZoneSwitchEnd();
             });
-            Mediator.Subscribe<PenumbraStartRedrawMessage>(this, msg =>
+            Mediator.Subscribe<PenumbraStartRedrawMessage>(this, BeginRedraw);
+            Mediator.Subscribe<PenumbraEndRedrawMessage>(this, EndRedraw);
+            Mediator.Subscribe<PenumbraRedrawMessage>(this, msg =>
             {
-                if (msg.Address == Address)
-                {
-                    _haltProcessing = true;
-                }
-            });
-            Mediator.Subscribe<PenumbraEndRedrawMessage>(this, msg =>
-            {
-                if (msg.Address == Address)
-                {
-                    _haltProcessing = false;
-                    RequestImmediateFrameworkCheck();
-                }
+                if (msg.Address != nint.Zero && msg.Address == Address && msg.ObjTblIdx == ObjectIndex)
+                    Mediator.Publish(new CreateCacheForObjectMessage(this));
             });
             Mediator.Subscribe<OwnedObjectSlotChangedMessage>(this, msg =>
             {
@@ -143,7 +139,7 @@ public sealed class GameObjectHandler : DisposableMediatorSubscriberBase, IHighP
     public byte TribeId { get; private set; }
     private byte[] CustomizeData { get; set; } = new byte[26];
     private IntPtr DrawObjectAddress { get; set; }
-    private byte[] EquipSlotData { get; set; } = new byte[40];
+    private byte[] EquipSlotData { get; set; } = new byte[EquipmentSlotCount * Unsafe.SizeOf<EquipmentModelId>()];
     private ushort[] MainHandData { get; set; } = new ushort[3];
     private ushort[] OffHandData { get; set; } = new ushort[3];
 
@@ -197,7 +193,46 @@ public sealed class GameObjectHandler : DisposableMediatorSubscriberBase, IHighP
         EntityId = uint.MaxValue;
         GameObjectId = ulong.MaxValue;
         ObjectIndex = 0;
-        _haltProcessing = false;
+        lock (_localStateLock)
+        {
+            _redrawOperations?.Clear();
+            _inCutscene = false;
+            _haltProcessing = false;
+        }
+    }
+
+    private void SetCutscene(bool active)
+    {
+        lock (_localStateLock)
+        {
+            _inCutscene = active;
+            _haltProcessing = active || _redrawOperations is { Count: > 0 };
+        }
+    }
+
+    private void BeginRedraw(PenumbraStartRedrawMessage message)
+    {
+        lock (_localStateLock)
+        {
+            if (message.Address == nint.Zero || message.Address != Address)
+                return;
+
+            (_redrawOperations ??= []).Add(message.OperationId);
+            _haltProcessing = true;
+        }
+    }
+
+    private void EndRedraw(PenumbraEndRedrawMessage message)
+    {
+        lock (_localStateLock)
+        {
+            if (_redrawOperations is not { } operations || !operations.Remove(message.OperationId))
+                return;
+
+            _haltProcessing = _inCutscene || operations.Count != 0;
+        }
+
+        RequestImmediateFrameworkCheck();
     }
 
     public void Refresh()
@@ -338,7 +373,7 @@ public sealed class GameObjectHandler : DisposableMediatorSubscriberBase, IHighP
 
             var equipSpan = MemoryMarshal.AsBytes(
                 MemoryMarshal.CreateReadOnlySpan(
-                    ref chara->DrawData.EquipmentModelIds[0], 10));
+                    ref chara->DrawData.EquipmentModelIds[0], EquipmentSlotCount));
 
             equipDiff = CompareAndUpdateEquipByteData(equipSpan);
 
@@ -608,7 +643,7 @@ public sealed class GameObjectHandler : DisposableMediatorSubscriberBase, IHighP
 
     private void EnableFrameworkUpdates()
     {
-        lock (_frameworkUpdateGate)
+        lock (_localStateLock)
         {
             if (_frameworkUpdateSubscribed)
             {

@@ -136,8 +136,6 @@ internal sealed class PairInboundFilterPolicy(
                (filters.HasFlag(FileFilter.Animations) &&
                 (path.EndsWith(".tmb", StringComparison.OrdinalIgnoreCase) ||
                  path.EndsWith(".pap", StringComparison.OrdinalIgnoreCase))) ||
-               (filters.HasFlag(FileFilter.Vfx) &&
-                (path.EndsWith(".atex", StringComparison.OrdinalIgnoreCase) ||
-                 path.EndsWith(".avfx", StringComparison.OrdinalIgnoreCase)));
+               (filters.HasFlag(FileFilter.Vfx) && AssetPathClassifier.IsVfxPath(path));
     }
 }

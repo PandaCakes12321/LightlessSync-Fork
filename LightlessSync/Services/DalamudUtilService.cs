@@ -1117,18 +1117,9 @@ public class DalamudUtilService : IHostedService, IMediatorSubscriber
         _framework.Update -= FrameworkOnUpdate;
         _clientState.Login -= OnClientLogin;
         _clientState.Logout -= OnClientLogout;
-        if (_FocusPairIdent.HasValue)
-        {
-            if (_framework.IsInFrameworkUpdateThread)
-            {
-                ReleaseFocusUnsafe();
-            }
-            else
-            {
-                _ = RunOnFrameworkThread(ReleaseFocusUnsafe);
-            }
-        }
-        return Task.CompletedTask;
+        return _FocusPairIdent.HasValue
+            ? FrameworkThreadUtility.TryRunAsync(_framework, ReleaseFocusUnsafe, CancellationToken.None)
+            : Task.CompletedTask;
     }
 
     private unsafe void OnClientLogin()
@@ -1201,6 +1192,15 @@ public class DalamudUtilService : IHostedService, IMediatorSubscriber
         }
 
         return default;
+    }
+
+    internal string? GetTrackedPlayerDisplayName(string ident)
+    {
+        if (!_actorObjectService.TryGetTrackedActorByHash(ident, out var actor) || string.IsNullOrWhiteSpace(actor.Name))
+            return null;
+
+        return actor.HomeWorldId != 0 && WorldData.Value.TryGetValue(actor.HomeWorldId, out var world) && !string.IsNullOrEmpty(world)
+            ? $"{actor.Name} @ {world}" : actor.Name;
     }
 
     public string? GetWorldNameFromPlayerAddress(nint address)

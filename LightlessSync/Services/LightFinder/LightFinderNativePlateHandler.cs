@@ -89,7 +89,7 @@ public unsafe class LightFinderNativePlateHandler : DisposableMediatorSubscriber
     {
         _nameplateUpdateHookService.NameplateUpdated -= OnNameplateUpdated;
         UnsubscribeAll();
-        return FrameworkThreadUtility.TryRunAsync(_framework, TryDestroyNameplateNodes);
+        return FrameworkThreadUtility.TryRunAsync(_framework, TryDestroyNameplateNodes, CancellationToken.None);
     }
 
     /// <summary>

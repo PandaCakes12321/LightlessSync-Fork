@@ -18,7 +18,31 @@ internal sealed record FileGenerationIdentity(
 internal readonly record struct FileGenerationSnapshot(
     FileGenerationIdentity? Identity,
     long LastModifiedTicks,
-    long Length);
+    long Length)
+{
+    public static FileGenerationSnapshot Read(SafeFileHandle handle)
+        => FileGenerationIdentityReader.TryRead(handle, out var snapshot) ? snapshot : ReadMetadata(handle);
+
+    public static FileGenerationSnapshot ReadMetadata(SafeFileHandle handle)
+        => new(null, File.GetLastWriteTimeUtc(handle).Ticks, RandomAccess.GetLength(handle));
+
+    public static FileGenerationSnapshot ReadMetadata(FileInfo file)
+    {
+        if ((file.Attributes & FileAttributes.ReparsePoint) == 0)
+            return new(null, file.LastWriteTimeUtc.Ticks, file.Length);
+
+        using var target = File.OpenHandle(file.FullName, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+        return ReadMetadata(target);
+    }
+
+    public bool IsCurrent(string path)
+    {
+        var found = Identity is null
+            ? FileCacheHashService.TryReadFileMetadata(new FileInfo(path), out var current)
+            : FileGenerationIdentityReader.TryRead(path, out current, Identity);
+        return found && this == current;
+    }
+}
 
 internal static partial class FileGenerationIdentityReader
 {
@@ -57,8 +81,14 @@ internal static partial class FileGenerationIdentityReader
         public ulong FileIdHigh;
     }
 
-    public static bool TryRead(string filePath, out FileGenerationSnapshot snapshot)
+    public static bool TryRead(string filePath, out FileGenerationSnapshot snapshot, FileGenerationIdentity? previousIdentity = null)
     {
+        if (!OperatingSystem.IsWindows())
+        {
+            snapshot = default;
+            return false;
+        }
+
         try
         {
             using var handle = File.OpenHandle(
@@ -67,7 +97,7 @@ internal static partial class FileGenerationIdentityReader
                 FileAccess.Read,
                 FileShare.ReadWrite | FileShare.Delete,
                 FileOptions.SequentialScan);
-            return TryRead(handle, out snapshot);
+            return TryRead(handle, out snapshot, previousIdentity);
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or NotSupportedException)
         {
@@ -81,7 +111,7 @@ internal static partial class FileGenerationIdentityReader
         snapshot = default;
         try
         {
-            if (handle.IsInvalid
+            if (!OperatingSystem.IsWindows() || handle.IsInvalid
                 || !GetFileBasicInfo(handle, FileInfoByHandleClass.Basic, out var basic, (uint)Marshal.SizeOf<FileBasicInfo>())
                 || !GetFileStandardInfo(handle, FileInfoByHandleClass.Standard, out var standard, (uint)Marshal.SizeOf<FileStandardInfo>())
                 || !GetFileIdInfo(handle, FileInfoByHandleClass.Id, out var id, (uint)Marshal.SizeOf<FileIdInfo>()))

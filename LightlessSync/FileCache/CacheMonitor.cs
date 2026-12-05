@@ -1,6 +1,6 @@
 using LightlessSync.Interop.Ipc;
-using LightlessSync.Platform;
 using LightlessSync.LightlessConfiguration;
+using LightlessSync.Platform;
 using LightlessSync.Services;
 using LightlessSync.Services.Mediator;
 using Microsoft.Extensions.Hosting;
@@ -31,7 +31,7 @@ public sealed partial class CacheMonitor : DisposableMediatorSubscriberBase, IHo
     private readonly LightlessConfigService _configService;
     private readonly DalamudUtilService _dalamudUtil;
     private readonly FileCacheManager _fileCacheManager;
-    private readonly IpcManager _ipcManager;
+    private readonly IpcCallerPenumbra _penumbra;
     private readonly TimeProvider _timeProvider;
 
     private readonly WatcherChangeQueue _lightlessChanges = new();
@@ -62,7 +62,7 @@ public sealed partial class CacheMonitor : DisposableMediatorSubscriberBase, IHo
 
     public CacheMonitor(
         ILogger<CacheMonitor> logger,
-        IpcManager ipcManager,
+        IpcCallerPenumbra penumbra,
         LightlessConfigService configService,
         FileCacheManager fileCacheManager,
         CacheSizeTracker cacheSizeTracker,
@@ -73,7 +73,7 @@ public sealed partial class CacheMonitor : DisposableMediatorSubscriberBase, IHo
         TimeProvider? timeProvider = null)
         : base(logger, mediator)
     {
-        _ipcManager = ipcManager;
+        _penumbra = penumbra;
         _configService = configService;
         _fileCacheManager = fileCacheManager;
         _cacheSizeTracker = cacheSizeTracker;
@@ -174,6 +174,7 @@ public sealed partial class CacheMonitor : DisposableMediatorSubscriberBase, IHo
 
                 StopMonitoring();
                 _configService.Current.CacheFolder = folder;
+                _configService.CacheDirectory.Record(folder, true);
                 _configService.Current.InitialScanComplete = false;
                 _configService.Save();
                 error = null;
@@ -260,7 +261,8 @@ public sealed partial class CacheMonitor : DisposableMediatorSubscriberBase, IHo
         StartWatchersIfReady();
         lock (_scanLock)
         {
-            if (!_configService.Current.InitialScanComplete)
+            if (!_configService.Current.InitialScanComplete
+                && !string.IsNullOrWhiteSpace(_configService.Current.CacheFolder))
             {
                 _reconciliationRequests.Add(
                     ReconciliationTarget.All,
@@ -293,8 +295,8 @@ public sealed partial class CacheMonitor : DisposableMediatorSubscriberBase, IHo
             }
 
             StartLightlessWatcher(_configService.Current.CacheFolder);
-            var resolvedPenumbraPath = penumbraPath ?? _ipcManager.Penumbra.ModDirectory;
-            if (_ipcManager.Penumbra.APIAvailable && !string.IsNullOrEmpty(resolvedPenumbraPath))
+            var resolvedPenumbraPath = penumbraPath ?? _penumbra.ModDirectory;
+            if (_penumbra.APIAvailable && !string.IsNullOrEmpty(resolvedPenumbraPath))
             {
                 StartPenumbraWatcher(resolvedPenumbraPath);
                 RequestStartupAudit();

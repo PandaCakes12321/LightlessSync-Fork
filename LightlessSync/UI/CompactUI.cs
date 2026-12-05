@@ -109,6 +109,7 @@ public partial class CompactUi : WindowMediatorSubscriberBase
     private readonly LightFinderPanel _lightFinderPanel;
     private readonly LightFinderPopoutUi _lightFinderPopoutUi;
     private readonly OAuth2StatusPanel _oauthPanel;
+    private readonly OAuth2StateService _oauthState;
     private readonly IntonerLayoutUiService _intonerLayouts;
 
     #endregion
@@ -243,6 +244,7 @@ public partial class CompactUi : WindowMediatorSubscriberBase
         _lightFinderPlayerRowRenderer = lightFinderPlayerRowRenderer;
         _lightFinderSyncshellRowRenderer = lightFinderSyncshellRowRenderer;
         _oauthPanel = oauthPanel;
+        _oauthState = oauthState;
         _tabMenu = new TopTabMenu(
             Mediator,
             _apiController,
@@ -1725,6 +1727,14 @@ public partial class CompactUi : WindowMediatorSubscriberBase
             drewBanner = true;
         }
 
+        var server = _serverManager.CurrentServer;
+        if (_oauthState.GetPendingSignInConfirmation(server) is { } confirmation)
+        {
+            if (drewBanner) ImGuiHelpers.ScaledDummy(CompactWarningBannerSpacing);
+            OAuth2StatusPanel.DrawSignInConfirmation(_oauthState, server, confirmation);
+            drewBanner = true;
+        }
+
         return drewBanner;
     }
 
@@ -1786,6 +1796,14 @@ public partial class CompactUi : WindowMediatorSubscriberBase
             state.GetUidColor());
 
         var server = _serverManager.CurrentServer;
+        if (server.UseOAuth2 && (_oauthState.GetPendingSignInConfirmation(server) is not null
+            || _oauthState.ComputeState(server) == OAuth2UiState.SigningIn))
+        {
+            return baseContent with
+            {
+                CustomActionRenderer = () => _oauthPanel.Draw(server, verbose: false, centered: true),
+            };
+        }
         switch (state)
         {
             case ServerState.OAuthNotSignedIn:
@@ -1873,19 +1891,7 @@ public partial class CompactUi : WindowMediatorSubscriberBase
 
     private void ToggleCompactBannerConnection()
     {
-        bool isConnectingOrConnected = _apiController.ServerState is ServerState.Connected or ServerState.Connecting or ServerState.Reconnecting;
-        if (isConnectingOrConnected && !_serverManager.CurrentServer.FullPause)
-        {
-            _serverManager.CurrentServer.FullPause = true;
-            _serverManager.Save();
-        }
-        else if (!isConnectingOrConnected && _serverManager.CurrentServer.FullPause)
-        {
-            _serverManager.CurrentServer.FullPause = false;
-            _serverManager.Save();
-        }
-
-        _ = _apiController.CreateConnectionsAsync();
+        _ = _apiController.SetConnectionPausedAsync(_apiController.ServerState is ServerState.Connected or ServerState.Connecting or ServerState.Reconnecting);
     }
 
     private void DrawConnectButton(float screenY, float textHeight)

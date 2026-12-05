@@ -1,3 +1,5 @@
+using LightlessSync.Services.Diagnostics;
+using System.Diagnostics;
 using System.Threading.Channels;
 
 namespace LightlessSync.PlayerData.Pairs;
@@ -9,7 +11,7 @@ internal sealed class PairAssetResolutionScheduler : IAsyncDisposable
     private const int HashLockCount = 64;
     private const int WorkQuantum = 8;
 
-    private readonly Channel<IWorkBatch> _queue;
+    private readonly Channel<WorkSlice> _queue;
     private readonly Lock[] _hashLocks = Enumerable.Range(0, HashLockCount).Select(static _ => new Lock()).ToArray();
     private readonly Task[] _workers;
 
@@ -21,7 +23,7 @@ internal sealed class PairAssetResolutionScheduler : IAsyncDisposable
     internal PairAssetResolutionScheduler(int workerCount)
     {
         ArgumentOutOfRangeException.ThrowIfLessThan(workerCount, 1);
-        _queue = Channel.CreateUnbounded<IWorkBatch>(new UnboundedChannelOptions
+        _queue = Channel.CreateUnbounded<WorkSlice>(new UnboundedChannelOptions
         {
             AllowSynchronousContinuations = false,
             SingleReader = false,
@@ -50,7 +52,7 @@ internal sealed class PairAssetResolutionScheduler : IAsyncDisposable
         var batch = new WorkBatch<T>(items, getKey, action, token, laneCount);
         for (var lane = 0; lane < laneCount; lane++)
         {
-            if (_queue.Writer.TryWrite(batch))
+            if (_queue.Writer.TryWrite(new WorkSlice(batch, lane)))
             {
                 continue;
             }
@@ -71,14 +73,17 @@ internal sealed class PairAssetResolutionScheduler : IAsyncDisposable
 
     private async Task ProcessQueueAsync()
     {
-        await foreach (var work in _queue.Reader.ReadAllAsync().ConfigureAwait(false))
+        await foreach (var slice in _queue.Reader.ReadAllAsync().ConfigureAwait(false))
         {
-            if (!work.Process(_hashLocks))
+            var work = slice.Batch;
+            var next = work.Process(slice.FirstIndex, _hashLocks);
+            if (next < 0)
             {
+                work.CompleteLanes(1);
                 continue;
             }
 
-            if (!_queue.Writer.TryWrite(work))
+            if (!_queue.Writer.TryWrite(new WorkSlice(work, next)))
             {
                 work.Fail(new ObjectDisposedException(nameof(PairAssetResolutionScheduler)));
                 work.CompleteLanes(1);
@@ -86,14 +91,13 @@ internal sealed class PairAssetResolutionScheduler : IAsyncDisposable
         }
     }
 
+    private readonly record struct WorkSlice(IWorkBatch Batch, int FirstIndex);
+
     /// <summary> non-generic work batch consumed by the shared worker queue </summary>
     private interface IWorkBatch
     {
-        /// <summary> completes after every scheduled batch lane exits </summary>
-        Task Completion { get; }
-
-        /// <summary> processes one bounded slice and returns whether its lane has more work </summary>
-        bool Process(Lock[] hashLocks);
+        /// <summary> Processes one slice and returns its next reserved index, or -1 when finished. </summary>
+        int Process(int firstIndex, Lock[] hashLocks);
 
         /// <summary> records the first batch failure </summary>
         void Fail(Exception exception);
@@ -110,46 +114,69 @@ internal sealed class PairAssetResolutionScheduler : IAsyncDisposable
         int laneCount) : IWorkBatch
     {
         private readonly TaskCompletionSource _completion = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        private readonly BatchTiming? _timing = OperationTimingProfile.Current is { } profile ? new(profile) : null;
         private Exception? _failure;
-        private int _nextIndex = -1;
+        private int _lastReservedIndex = laneCount - 1;
         private int _remainingLanes = laneCount;
 
         public Task Completion => _completion.Task;
 
-        public bool Process(Lock[] hashLocks)
+        public int Process(int firstIndex, Lock[] hashLocks)
+        {
+            if (_timing is null)
+                return ProcessSlice(firstIndex, hashLocks);
+
+            _timing.Transition(1, 0);
+            try
+            {
+                using var scope = _timing.Activate();
+                return ProcessSlice(firstIndex, hashLocks);
+            }
+            finally
+            {
+                _timing.Transition(-1, 0);
+            }
+        }
+
+        private int ProcessSlice(int index, Lock[] hashLocks)
         {
             for (var count = 0; count < WorkQuantum; count++)
             {
                 if (Volatile.Read(ref _failure) is not null)
                 {
-                    CompleteLanes(1);
-                    return false;
-                }
-
-                var index = Interlocked.Increment(ref _nextIndex);
-                if (index >= items.Count)
-                {
-                    CompleteLanes(1);
-                    return false;
+                    return -1;
                 }
 
                 try
                 {
                     token.ThrowIfCancellationRequested();
-                    var hash = StringComparer.OrdinalIgnoreCase.GetHashCode(getKey(items[index]) ?? string.Empty);
+                    var item = items[index];
+                    var hash = StringComparer.OrdinalIgnoreCase.GetHashCode(getKey(item) ?? string.Empty);
                     lock (hashLocks[(int)((uint)hash % HashLockCount)])
                     {
                         token.ThrowIfCancellationRequested();
-                        action(items[index]);
+                        if (_timing is null)
+                        {
+                            action(item);
+                        }
+                        else
+                        {
+                            _timing.RunLookup(action, item);
+                        }
                     }
                 }
                 catch (Exception ex)
                 {
                     Fail(ex);
+                    return -1;
                 }
+
+                index = Interlocked.Increment(ref _lastReservedIndex);
+                if (index >= items.Count)
+                    return -1;
             }
 
-            return true;
+            return index;
         }
 
         public void Fail(Exception exception)
@@ -163,6 +190,7 @@ internal sealed class PairAssetResolutionScheduler : IAsyncDisposable
             }
 
             var failure = Volatile.Read(ref _failure);
+            _timing?.Finish();
             if (failure is OperationCanceledException && token.IsCancellationRequested)
             {
                 _completion.TrySetCanceled(token);
@@ -175,6 +203,55 @@ internal sealed class PairAssetResolutionScheduler : IAsyncDisposable
             {
                 _completion.TrySetResult();
             }
+        }
+    }
+
+    private sealed class BatchTiming(OperationTimingProfile profile)
+    {
+        private readonly Lock _lock = new();
+        private long _last = Stopwatch.GetTimestamp();
+        private long _queueTicks, _dispatchTicks, _lookupTicks;
+        private int _workers, _lookups;
+
+        public IDisposable Activate() => OperationTimingProfile.Activate(profile);
+
+        public void RunLookup<T>(Action<T> action, T item)
+        {
+            Transition(0, 1);
+            try
+            {
+                action(item);
+            }
+            finally
+            {
+                Transition(0, -1);
+            }
+        }
+
+        public void Transition(int workers, int lookups)
+        {
+            lock (_lock)
+            {
+                var now = Stopwatch.GetTimestamp();
+                var elapsed = now - _last;
+                if (_lookups > 0)
+                    _lookupTicks += elapsed;
+                else if (_workers > 0)
+                    _dispatchTicks += elapsed;
+                else
+                    _queueTicks += elapsed;
+                _last = now;
+                _workers += workers;
+                _lookups += lookups;
+            }
+        }
+
+        public void Finish()
+        {
+            Transition(0, 0);
+            profile.RecordTicks("resolve.queue", _queueTicks);
+            profile.RecordTicks("resolve.dispatch", _dispatchTicks);
+            profile.RecordTicks("resolve.lookup", _lookupTicks);
         }
     }
 }

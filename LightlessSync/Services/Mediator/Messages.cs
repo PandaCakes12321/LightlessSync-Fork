@@ -27,6 +27,7 @@ namespace LightlessSync.Services.Mediator;
 #pragma warning disable S2094
 public record SwitchToIntroUiMessage : MessageBase;
 public record SwitchToMainUiMessage : MessageBase;
+public record OpenMainUiMessage : MessageBase;
 public record OpenSettingsUiMessage : MessageBase;
 public record OpenLightfinderSettingsMessage : MessageBase;
 public record LightfinderBroadcastCacheChangedMessage : MessageBase;
@@ -169,8 +170,8 @@ public record LightlessNotificationDismissMessage(string NotificationId) : Messa
 internal record NotificationAlertResolvedMessage(string AlertKey) : MessageBase;
 public record ClearAllNotificationsMessage : MessageBase;
 public record CharacterDataAnalyzedMessage : MessageBase;
-public record PenumbraStartRedrawMessage(IntPtr Address) : MessageBase;
-public record PenumbraEndRedrawMessage(IntPtr Address) : MessageBase;
+public record PenumbraStartRedrawMessage(Guid OperationId, IntPtr Address) : MessageBase;
+public record PenumbraEndRedrawMessage(Guid OperationId) : MessageBase;
 
 public record HubReconnectingMessage(long Generation, Exception? Exception) : SameThreadMessage;
 

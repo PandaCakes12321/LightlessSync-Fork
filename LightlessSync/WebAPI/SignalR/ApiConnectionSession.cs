@@ -27,7 +27,6 @@ internal sealed class ApiConnectionSession
 
     internal ApiConnectionSession(
         HubConnection hub,
-        string serviceUri,
         ConnectionDto connection,
         ServerStorage server,
         JwtIdentifier identifier,
@@ -35,14 +34,13 @@ internal sealed class ApiConnectionSession
     {
         _hub = hub;
         _lifetime = _lifetimeCts.Token;
-        ServiceUri = serviceUri;
         Connection = connection;
         Server = server;
         Identifier = identifier;
         Route = route;
     }
 
-    internal string ServiceUri { get; }
+    internal string ServiceUri => Route.ServiceUri;
     internal ConnectionDto Connection { get; }
     internal ServerStorage Server { get; }
     internal JwtIdentifier Identifier { get; }
@@ -51,26 +49,39 @@ internal sealed class ApiConnectionSession
 
     internal async Task SendAsync(string methodName, object?[] args, CancellationToken cancellationToken)
     {
+        ThrowIfCancellationRequested(cancellationToken);
         using var invocationCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, Lifetime);
         await _hub.SendCoreAsync(methodName, args, invocationCts.Token)
             .WaitAndObserveAsync(invocationCts.Token)
             .ConfigureAwait(false);
+        ThrowIfCancellationRequested(cancellationToken);
     }
 
     internal async Task InvokeAsync(string methodName, object?[] args, CancellationToken cancellationToken)
     {
+        ThrowIfCancellationRequested(cancellationToken);
         using var invocationCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, Lifetime);
         await _hub.InvokeCoreAsync(methodName, args, invocationCts.Token)
             .WaitAndObserveAsync(invocationCts.Token)
             .ConfigureAwait(false);
+        ThrowIfCancellationRequested(cancellationToken);
     }
 
     internal async Task<TResult> InvokeAsync<TResult>(string methodName, object?[] args, CancellationToken cancellationToken)
     {
+        ThrowIfCancellationRequested(cancellationToken);
         using var invocationCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, Lifetime);
-        return await _hub.InvokeCoreAsync<TResult>(methodName, args, invocationCts.Token)
+        var result = await _hub.InvokeCoreAsync<TResult>(methodName, args, invocationCts.Token)
             .WaitAndObserveAsync(invocationCts.Token)
             .ConfigureAwait(false);
+        ThrowIfCancellationRequested(cancellationToken);
+        return result;
+    }
+
+    private void ThrowIfCancellationRequested(CancellationToken cancellationToken)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        Lifetime.ThrowIfCancellationRequested();
     }
 
     /// <summary> ends the session immediately and completes after its cancellation callbacks finish </summary>

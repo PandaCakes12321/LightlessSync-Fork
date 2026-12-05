@@ -1,14 +1,14 @@
+using Dalamud.Interface.Textures;
 using Dalamud.Interface.Textures.TextureWraps;
 using Dalamud.Plugin.Services;
 using LightlessSync.LightlessConfiguration;
 using LightlessSync.Utils;
 using Microsoft.Extensions.Logging;
 using SixLabors.ImageSharp;
-using SixLabors.ImageSharp.Formats.Gif;
 using SixLabors.ImageSharp.Formats.Webp;
 using SixLabors.ImageSharp.Metadata;
 using SixLabors.ImageSharp.PixelFormats;
-using SixLabors.ImageSharp.Processing;
+using System.Buffers;
 using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.Text.Json;
@@ -32,6 +32,7 @@ public sealed class ChatEmoteService : IDisposable
     private readonly Lock _loadLock = new();
     private readonly Lock _downloadLock = new();
     private readonly HashSet<Task> _downloadTasks = [];
+    private IReadOnlyList<string>? _emoteNames;
     private Task? _loadTask;
     private int _disposeState;
 
@@ -45,6 +46,9 @@ public sealed class ChatEmoteService : IDisposable
 
     public void EnsureGlobalEmotesLoaded()
     {
+        if (Volatile.Read(ref _emoteNames) is not null)
+            return;
+
         lock (_loadLock)
         {
             if (_disposeState != 0)
@@ -70,9 +74,7 @@ public sealed class ChatEmoteService : IDisposable
     public IReadOnlyList<string> GetEmoteNames()
     {
         EnsureGlobalEmotesLoaded();
-        var names = _emotes.SnapshotKeys();
-        names.Sort(StringComparer.OrdinalIgnoreCase);
-        return names;
+        return Volatile.Read(ref _emoteNames) ?? Array.Empty<string>();
     }
 
     public bool TryGetEmote(string code, out IDalamudTextureWrap? texture)
@@ -125,6 +127,7 @@ public sealed class ChatEmoteService : IDisposable
 
     private async Task LoadGlobalEmotesAsync(CancellationToken cancellationToken)
     {
+        bool loaded = false;
         try
         {
             using var stream = await _httpClient.GetStreamAsync(GlobalEmoteSetUrl, cancellationToken).ConfigureAwait(false);
@@ -159,6 +162,7 @@ public sealed class ChatEmoteService : IDisposable
 
                 _emotes.TryAdd(name, new EmoteEntry(name, source.Value));
             }
+            loaded = true;
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
         {
@@ -166,6 +170,15 @@ public sealed class ChatEmoteService : IDisposable
         catch (Exception ex)
         {
             _logger.LogWarning(ex, "Failed to load 7TV emote set");
+        }
+        finally
+        {
+            var names = _emotes.SnapshotKeys();
+            if (loaded || names.Count > 0)
+            {
+                names.Sort(StringComparer.OrdinalIgnoreCase);
+                Volatile.Write(ref _emoteNames, names.AsReadOnly());
+            }
         }
     }
 
@@ -447,7 +460,8 @@ public sealed class ChatEmoteService : IDisposable
         {
             var data = await _httpClient.GetByteArrayAsync(entry.AnimatedUrl, cancellationToken).ConfigureAwait(false);
             var isWebp = entry.AnimatedUrl.EndsWith(".webp", StringComparison.OrdinalIgnoreCase);
-            if (!TryDecodeAnimation(data, isWebp, out var animation))
+            var animation = await DecodeAnimationAsync(data, isWebp, cancellationToken).ConfigureAwait(false);
+            if (animation is null)
             {
                 return false;
             }
@@ -544,120 +558,54 @@ public sealed class ChatEmoteService : IDisposable
         }
     }
 
-    private bool TryDecodeAnimation(byte[] data, bool isWebp, out EmoteAnimation animation)
+    private async Task<EmoteAnimation?> DecodeAnimationAsync(byte[] data, bool isWebp, CancellationToken cancellationToken)
     {
-        animation = null!;
-        List<EmoteFrame>? frames = null;
+        cancellationToken.ThrowIfCancellationRequested();
+        using var stream = new MemoryStream(data);
+        using Image<Rgba32> image = isWebp
+            ? await WebpDecoder.Instance.DecodeAsync<Rgba32>(
+                new WebpDecoderOptions { BackgroundColorHandling = BackgroundColorHandling.Ignore }, stream, cancellationToken).ConfigureAwait(false)
+            : await Image.LoadAsync<Rgba32>(stream, cancellationToken).ConfigureAwait(false);
 
+        if (image.Frames.Count <= 1)
+            return null;
+
+        List<EmoteFrame> frames = new(image.Frames.Count);
+        var specification = RawImageSpecification.Rgba32(image.Width, image.Height);
+        int byteCount = checked(specification.Pitch * specification.Height);
+        byte[] pixels = ArrayPool<byte>.Shared.Rent(byteCount);
         try
         {
-            Image<Rgba32> image;
-            if (isWebp)
+            foreach (ImageFrame<Rgba32> frame in image.Frames)
             {
-                using var stream = new MemoryStream(data);
-                image = WebpDecoder.Instance.Decode<Rgba32>(
-                    new WebpDecoderOptions { BackgroundColorHandling = BackgroundColorHandling.Ignore },
-                    stream);
-            }
-            else
-            {
-                image = Image.Load<Rgba32>(data);
+                cancellationToken.ThrowIfCancellationRequested();
+                frame.CopyPixelDataTo(pixels.AsSpan(0, byteCount));
+                var texture = await _textureProvider.CreateFromRawAsync(specification, pixels.AsMemory(0, byteCount),
+                    cancellationToken: cancellationToken).ConfigureAwait(false);
+                frames.Add(new EmoteFrame(texture, GetFrameDelayMs(frame.Metadata, isWebp)));
             }
 
-            using (image)
-            {
-                if (image.Frames.Count <= 1)
-                {
-                    return false;
-                }
-
-                using var composite = new Image<Rgba32>(image.Width, image.Height, Color.Transparent);
-                Image<Rgba32>? restoreCanvas = null;
-                GifDisposalMethod? pendingGifDisposal = null;
-                WebpDisposalMethod? pendingWebpDisposal = null;
-
-                frames = new List<EmoteFrame>(image.Frames.Count);
-                for (var i = 0; i < image.Frames.Count; i++)
-                {
-                    var frameMetadata = image.Frames[i].Metadata;
-                    var delayMs = GetFrameDelayMs(frameMetadata);
-
-                    ApplyDisposal(composite, ref restoreCanvas, pendingGifDisposal, pendingWebpDisposal);
-
-                    GifDisposalMethod? currentGifDisposal = null;
-                    WebpDisposalMethod? currentWebpDisposal = null;
-                    var blendMethod = WebpBlendMethod.Over;
-
-                    if (isWebp)
-                    {
-                        if (frameMetadata.TryGetWebpFrameMetadata(out var webpMetadata))
-                        {
-                            currentWebpDisposal = webpMetadata.DisposalMethod;
-                            blendMethod = webpMetadata.BlendMethod;
-                        }
-                    }
-                    else if (frameMetadata.TryGetGifMetadata(out var gifMetadata))
-                    {
-                        currentGifDisposal = gifMetadata.DisposalMethod;
-                    }
-
-                    if (currentGifDisposal == GifDisposalMethod.RestoreToPrevious)
-                    {
-                        restoreCanvas?.Dispose();
-                        restoreCanvas = composite.Clone();
-                    }
-
-                    using var frameImage = image.Frames.CloneFrame(i);
-                    var alphaMode = blendMethod == WebpBlendMethod.Source
-                        ? PixelAlphaCompositionMode.Src
-                        : PixelAlphaCompositionMode.SrcOver;
-                    composite.Mutate(ctx => ctx.DrawImage(frameImage, PixelColorBlendingMode.Normal, alphaMode, 1f));
-
-                    using var renderedFrame = composite.Clone();
-                    using var ms = new MemoryStream();
-                    renderedFrame.SaveAsPng(ms);
-
-                    var texture = _textureProvider.CreateFromImageAsync(ms.ToArray()).Result;
-                    frames.Add(new EmoteFrame(texture, delayMs));
-
-                    pendingGifDisposal = currentGifDisposal;
-                    pendingWebpDisposal = currentWebpDisposal;
-                }
-
-                restoreCanvas?.Dispose();
-
-                animation = new EmoteAnimation(frames);
-                return true;
-            }
+            cancellationToken.ThrowIfCancellationRequested();
+            return new EmoteAnimation(frames);
         }
         catch
         {
-            if (frames is not null)
-            {
-                foreach (var frame in frames)
-                {
-                    frame.Texture.Dispose();
-                }
-            }
-
-            return false;
+            foreach (var frame in frames)
+                frame.Texture.Dispose();
+            throw;
+        }
+        finally
+        {
+            ArrayPool<byte>.Shared.Return(pixels);
         }
     }
 
-    private static int GetFrameDelayMs(ImageFrameMetadata metadata)
+    private static int GetFrameDelayMs(ImageFrameMetadata metadata, bool isWebp)
     {
-        if (metadata.TryGetGifMetadata(out var gifMetadata))
-        {
-            var delayMs = (long)gifMetadata.FrameDelay * 10L;
-            return NormalizeFrameDelayMs(delayMs);
-        }
-
-        if (metadata.TryGetWebpFrameMetadata(out var webpMetadata))
-        {
-            return NormalizeFrameDelayMs(webpMetadata.FrameDelay);
-        }
-
-        return DefaultFrameDelayMs;
+        long delayMs = isWebp
+            ? metadata.GetWebpMetadata().FrameDelay
+            : (long)metadata.GetGifMetadata().FrameDelay * 10L;
+        return NormalizeFrameDelayMs(delayMs);
     }
 
     private static int NormalizeFrameDelayMs(long delayMs)
@@ -669,37 +617,6 @@ public sealed class ChatEmoteService : IDisposable
 
         var clamped = delayMs > int.MaxValue ? int.MaxValue : (int)delayMs;
         return Math.Max(clamped, MinFrameDelayMs);
-    }
-
-    private static void ApplyDisposal(
-        Image<Rgba32> composite,
-        ref Image<Rgba32>? restoreCanvas,
-        GifDisposalMethod? gifDisposal,
-        WebpDisposalMethod? webpDisposal)
-    {
-        if (gifDisposal is not null)
-        {
-            switch (gifDisposal)
-            {
-                case GifDisposalMethod.RestoreToBackground:
-                    composite.Mutate(ctx => ctx.BackgroundColor(Color.Transparent));
-                    break;
-                case GifDisposalMethod.RestoreToPrevious:
-                    if (restoreCanvas is not null)
-                    {
-                        composite.Mutate(ctx => ctx.BackgroundColor(Color.Transparent));
-                        var restoreSnapshot = restoreCanvas;
-                        composite.Mutate(ctx => ctx.DrawImage(restoreSnapshot, PixelColorBlendingMode.Normal, PixelAlphaCompositionMode.Src, 1f));
-                        restoreCanvas.Dispose();
-                        restoreCanvas = null;
-                    }
-                    break;
-            }
-        }
-        else if (webpDisposal == WebpDisposalMethod.RestoreToBackground)
-        {
-            composite.Mutate(ctx => ctx.BackgroundColor(Color.Transparent));
-        }
     }
 
     private sealed class EmoteAnimation : IDisposable

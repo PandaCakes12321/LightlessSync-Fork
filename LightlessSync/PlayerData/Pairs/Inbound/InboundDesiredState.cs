@@ -1,6 +1,8 @@
 using LightlessSync.API.Data.Enum;
 using LightlessSync.PlayerData.Integrations;
 using LightlessSync.Utils;
+using System.Collections.Immutable;
+
 namespace LightlessSync.PlayerData.Pairs
 {
     /// <summary>
@@ -67,25 +69,19 @@ namespace LightlessSync.PlayerData.Pairs
                 return new InboundDesiredTransition(state, InboundDesiredMutationDisposition.NoChange);
             }
 
-            var touchedFields = patch.EnumerateFields().ToArray();
-            var beforeBaseline = !state.HasBaseline;
-            var pending = beforeBaseline ? state.PendingBeforeBaseline.Overlay(patch) : state.PendingBeforeBaseline;
-            if (beforeBaseline && !touchedFields.All(field => syncAlgebra.CanApplyBeforeBaseline(field.Type)))
+            if (!state.HasBaseline)
             {
-                return new InboundDesiredTransition(state with { PendingBeforeBaseline = pending },
-                    InboundDesiredMutationDisposition.BufferedUntilBaseline);
+                state = state with { PendingBeforeBaseline = state.PendingBeforeBaseline.Overlay(patch) };
+                if (!patch.Fields.All(field => syncAlgebra.CanApplyBeforeBaseline(field.Type)))
+                {
+                    return new InboundDesiredTransition(state, InboundDesiredMutationDisposition.BufferedUntilBaseline);
+                }
             }
 
-            var authority = state.Authority.Overlay(patch);
-            return state.Authority.SemanticallyEquals(authority)
-                ? new InboundDesiredTransition(state with { PendingBeforeBaseline = pending },
-                    InboundDesiredMutationDisposition.NoChange)
-                : new InboundDesiredTransition(
-                    state with
-                    {
-                        Authority = authority,
-                        PendingBeforeBaseline = pending,
-                    }, InboundDesiredMutationDisposition.Changed);
+            return state.Authority.ContainsValuesOf(patch)
+                ? new InboundDesiredTransition(state, InboundDesiredMutationDisposition.NoChange)
+                : new InboundDesiredTransition(state with { Authority = state.Authority.Overlay(patch) },
+                    InboundDesiredMutationDisposition.Changed);
         }
 
         public InboundDesiredState Clear()
@@ -100,35 +96,37 @@ namespace LightlessSync.PlayerData.Pairs
         {
             previous.TryGetFiles(PairChangeType.ModdedPaths, ObjectKind.Pet, out var previousFiles);
             current.TryGetFiles(PairChangeType.ModdedPaths, ObjectKind.Pet, out var currentFiles);
-
-            Dictionary<string, NormalizedFileReplacement> retained = new(StringComparer.OrdinalIgnoreCase);
-            if (!authoritative)
+            if (currentFiles.IsEmpty && (authoritative || previousFiles.IsEmpty))
             {
-                AddPhysicalFiles(retained, previousFiles, skipSnapshotPaths: true);
+                return current;
             }
 
-            AddPhysicalFiles(retained, currentFiles, skipSnapshotPaths: false);
+            Dictionary<string, string> retained = new(StringComparer.OrdinalIgnoreCase);
+            if (!authoritative)
+                ApplyPaths(previousFiles, persistentOnly: true);
+            ApplyPaths(currentFiles, persistentOnly: false);
+
+            var physical = retained.GroupBy(static entry => entry.Value, StringComparer.Ordinal)
+                .Select(static group => new NormalizedFileReplacement(group.Key, string.Empty,
+                    [.. group.Select(static entry => entry.Key)]));
             var merged = NormalizedFileReplacement.Merge(
                 currentFiles.Where(static replacement => replacement.FileSwapPath.Length != 0)
-                    .Concat(retained.Values));
+                    .Concat(physical));
             return current.Overlay(new CharacterSyncPatch([
                 new KeyValuePair<CharacterFieldKey, CharacterFieldValue>(PetModdedPaths,
                     CharacterFieldValue.From(merged)),
             ]));
-        }
 
-        private static void AddPhysicalFiles(
-            Dictionary<string, NormalizedFileReplacement> target,
-            IEnumerable<NormalizedFileReplacement> replacements,
-            bool skipSnapshotPaths)
-        {
-            foreach (var replacement in replacements.Where(static replacement => replacement.FileSwapPath.Length == 0))
+            void ApplyPaths(ImmutableArray<NormalizedFileReplacement> files, bool persistentOnly)
             {
-                foreach (var gamePath in replacement.GamePaths)
+                foreach (var replacement in files)
                 {
-                    if (!skipSnapshotPaths || !AssetPathClassifier.IsSklbPath(gamePath))
+                    foreach (var path in replacement.GamePaths)
                     {
-                        target[gamePath] = new NormalizedFileReplacement(replacement.Hash, string.Empty, [gamePath]);
+                        if (replacement.FileSwapPath.Length != 0)
+                            retained.Remove(path);
+                        else if (!persistentOnly || !AssetPathClassifier.IsSklbPath(path))
+                            retained[path] = replacement.Hash;
                     }
                 }
             }

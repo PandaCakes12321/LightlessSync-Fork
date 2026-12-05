@@ -83,7 +83,7 @@ internal sealed class OperationTimingProfile
         return counterSummary.Length == 0 ? timingSummary : $"{timingSummary} {counterSummary}";
     }
 
-    private void RecordTicks(string bucket, long elapsedTicks)
+    internal void RecordTicks(string bucket, long elapsedTicks)
     {
         var counter = _buckets.GetOrAdd(bucket, static _ => new TimingBucket());
         counter.Add(elapsedTicks);

@@ -226,7 +226,7 @@ public sealed partial class TextureDownscaleService
             && !IsManagedDownscaledPath(sourceTexturePath))
         {
             var downscaledOutputPath = Path.Combine(GetDownscaledDirectory(), $"{hash}.tex");
-            if (!string.Equals(sourceTexturePath, downscaledOutputPath, StringComparison.OrdinalIgnoreCase))
+            if (!CachePathUtils.LocalPathComparer.Equals(sourceTexturePath, downscaledOutputPath))
             {
                 if (!_fileCacheManager.CanMutateCacheFilePath(downscaledOutputPath))
                 {
@@ -322,7 +322,7 @@ public sealed partial class TextureDownscaleService
                 .ConfigureAwait(false);
 
             if (compressed
-                && (!string.Equals(sourceTexturePath, outputTexturePath, StringComparison.OrdinalIgnoreCase)
+                && (!CachePathUtils.LocalPathComparer.Equals(sourceTexturePath, outputTexturePath)
                     || IsManagedDownscaledPath(outputTexturePath)))
             {
                 RegisterDownscaledTexture(hash, sourceTexturePath, outputTexturePath, preserveOriginal: true);

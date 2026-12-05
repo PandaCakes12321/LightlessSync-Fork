@@ -1,5 +1,6 @@
 using Dalamud.Game.ClientState.Objects.Types;
 using Dalamud.Plugin;
+using LightlessSync.Interop.Ipc.Framework;
 using LightlessSync.PlayerData.Handlers;
 using LightlessSync.Services;
 using LightlessSync.Services.Diagnostics.Profiling;
@@ -12,11 +13,11 @@ using Penumbra.Api.IpcSubscribers;
 namespace LightlessSync.Interop.Ipc.Penumbra;
 
 public sealed class PenumbraRedraw(
-    ILogger logger,
+    IpcServiceBase owner,
     IDalamudPluginInterface pluginInterface,
     DalamudUtilService dalamudUtil,
     LightlessMediator mediator,
-    RedrawManager redrawManager) : PenumbraBase(logger, dalamudUtil, mediator)
+    RedrawManager redrawManager) : PenumbraBase(owner, dalamudUtil)
 {
     private readonly RedrawObject _penumbraRedraw = new(pluginInterface);
 
@@ -117,9 +118,8 @@ public sealed class PenumbraRedraw(
             .ConfigureAwait(false);
     }
 
-    public override void Dispose()
+    protected override void DisposeCore()
     {
-        base.Dispose();
         _penumbraObjectIsRedrawn.Dispose();
     }
 }

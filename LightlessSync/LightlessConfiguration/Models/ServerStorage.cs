@@ -16,13 +16,28 @@ public enum AuthProvider
 public class ServerStorage
 {
     private string? _oauthToken;
+    private string? _preferredDownloadRegion;
+    private string? _preferredGatewayId;
+
+    public string? PreferredDownloadRegionId
+    {
+        get => Volatile.Read(ref _preferredDownloadRegion);
+        set => Volatile.Write(ref _preferredDownloadRegion, string.IsNullOrWhiteSpace(value) ? null : value);
+    }
 
     public SnapshotList<Authentication> Authentications { get; set; } = [];
     public bool FullPause { get; set; } = false;
     public ConcurrentDictionary<int, SecretKey> SecretKeys { get; set; } = [];
     public string ServerName { get; set; } = string.Empty;
     public string ServerUri { get; set; } = string.Empty;
-    public bool EnableGateways { get; set; } = false;
+    public bool EnableGateways { get; set; } = true;
+
+    public string? PreferredGatewayId
+    {
+        get => Volatile.Read(ref _preferredGatewayId);
+        set => Volatile.Write(ref _preferredGatewayId, string.IsNullOrWhiteSpace(value) ? null : value);
+    }
+
     public bool UseOAuth2 { get; set; } = false;
     public AuthProvider AuthProvider { get; set; } = AuthProvider.SecretKey;
 

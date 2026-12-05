@@ -16,7 +16,7 @@ public sealed partial class LocalPairModStateCache
 
         public TransientResourceManager.ResourceObservationSource? Source { get; } = source;
         public TransientResourceManager.ResourceObservationStamp? CaptureStamp { get; } = captureStamp;
-        public Dictionary<string, CachedReplacement> Replacements { get; } = new(StringComparer.OrdinalIgnoreCase);
+        public Dictionary<string, CachedReplacement> Replacements { get; } = new(StringComparer.Ordinal);
         public Dictionary<string, CachedReplacement> GamePaths { get; } = new(StringComparer.OrdinalIgnoreCase);
         public Dictionary<string, long> Observations { get; } = new(StringComparer.OrdinalIgnoreCase);
         public long LatestObservationSequence { get; private set; }
@@ -98,7 +98,7 @@ public sealed partial class LocalPairModStateCache
         if (previous is not null)
         {
             if (previous.IsFileSwap == isFileSwap
-                && string.Equals(previous.ResolvedPath, resolvedPath, StringComparison.OrdinalIgnoreCase))
+                && string.Equals(previous.ResolvedPath, resolvedPath, StringComparison.Ordinal))
             {
                 var mappingChanged = !isFileSwap && !string.Equals(previous.Hash, hash, StringComparison.OrdinalIgnoreCase);
                 if (mappingChanged)

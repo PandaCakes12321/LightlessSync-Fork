@@ -5,6 +5,7 @@ using LightlessSync.LightlessConfiguration;
 using LightlessSync.LightlessConfiguration.Configurations;
 using LightlessSync.Services.Diagnostics;
 using LightlessSync.Services.Mediator;
+using LightlessSync.Utils;
 using LightlessSync.WebAPI.Files.Models;
 using LightlessSync.WebAPI.SignalR;
 using Microsoft.Extensions.DependencyInjection;
@@ -28,11 +29,31 @@ internal sealed record FileTransferConnection(
 
     internal Uri ResolveServiceUri(Uri uri) => Session.Route.ResolveFileService(uri, AdvertisedFilesBaseUri);
 
+    internal Uri? GetDownloadFallback(Uri uri, Exception failure, CancellationToken token)
+    {
+        if (token.IsCancellationRequested || Session.Lifetime.IsCancellationRequested || Session.Route.IsDirect
+            || !IsDownloadRouteFailure(failure)) return null;
+        Uri fallback = ResolveServiceUri(uri);
+        return fallback == uri ? null : fallback;
+    }
+
+    private static bool IsDownloadRouteFailure(Exception failure)
+    {
+        for (Exception? current = failure; current is not null; current = current.InnerException)
+        {
+            if (current is HttpRequestException { StatusCode: { } status })
+                return status == HttpStatusCode.RequestTimeout || (int)status is >= 500 and <= 599;
+            if (current is TimeoutException or TaskCanceledException or SocketException or HttpIOException
+                || current is HttpRequestException { HttpRequestError: HttpRequestError.ConnectionError
+                    or HttpRequestError.NameResolutionError or HttpRequestError.HttpProtocolError or HttpRequestError.ResponseEnded })
+                return true;
+        }
+        return false;
+    }
+
     internal static Uri ValidateDownloadUri(Uri uri)
     {
-        if (!uri.IsAbsoluteUri || uri.UserInfo.Length != 0
-            || (!string.Equals(uri.Scheme, Uri.UriSchemeHttps, StringComparison.Ordinal)
-                && !string.Equals(uri.Scheme, Uri.UriSchemeHttp, StringComparison.Ordinal)))
+        if (!LightlessFiles.IsDownloadUri(uri))
             throw new HttpRequestException("File download requires an absolute HTTP or HTTPS URL without user information");
         return uri;
     }
@@ -57,6 +78,7 @@ internal sealed record FileTransferCapabilitySnapshot(
     bool SupportsXubc7DerivedDownload,
     string Xubc7DerivedProfile)
 {
+    internal int DownloadPlanVersion { get; init; }
     internal static FileTransferCapabilitySnapshot Empty { get; } = Create(null);
 
     internal static FileTransferCapabilitySnapshot Create(FileTransferCapabilitiesDto? capabilities)
@@ -70,16 +92,17 @@ internal sealed record FileTransferCapabilitySnapshot(
             capabilities?.SupportsXubc7DerivedDownload ?? false,
             string.IsNullOrWhiteSpace(capabilities?.Xubc7DerivedProfile)
                 ? LightlessFiles.DerivedXubc7DefaultProfile
-                : capabilities.Xubc7DerivedProfile);
+                : capabilities.Xubc7DerivedProfile)
+        { DownloadPlanVersion = capabilities?.DownloadPlanVersion ?? 0 };
 }
 
-internal sealed record FileTransferServerList(
-    FileTransferConnection Connection,
-    IReadOnlyList<string> Servers);
-
-public class FileTransferOrchestrator : DisposableMediatorSubscriberBase
+public partial class FileTransferOrchestrator : DisposableMediatorSubscriberBase
 {
-    private readonly ConcurrentDictionary<Guid, TaskCompletionSource> _downloadReady = new();
+    private const int MaxEarlyReadySignals = 256;
+    private static readonly TimeSpan EarlyReadyLifetime = TimeSpan.FromSeconds(30);
+    private readonly Lock _downloadReadyLock = new();
+    private readonly Dictionary<Guid, TaskCompletionSource> _downloadReady = [];
+    private readonly OrderedDictionary<Guid, long> _earlyDownloadReady = [];
     private readonly ApiConnectionSessionSource _connectionSessionSource;
     private readonly HttpClient _httpClient;
     private readonly LightlessConfigService _lightlessConfig;
@@ -92,6 +115,7 @@ public class FileTransferOrchestrator : DisposableMediatorSubscriberBase
     private readonly DownloadTransferScheduler _downloadScheduler;
     private readonly ConcurrencyMetrics _downloadSlotMetrics = new();
     private FileTransferConnection? _connection;
+    private volatile Crypto.HashAlgo _preferredFileHashAlgorithm = Crypto.HashAlgo.Blake3;
 
     private int CurrentlyUsedDownloadSlots => _downloadScheduler.UsedSlots;
 
@@ -113,7 +137,7 @@ public class FileTransferOrchestrator : DisposableMediatorSubscriberBase
         _downloadScheduler = new DownloadTransferScheduler(ConfiguredParallelDownloads);
 
         _connectionSessionSource.Subscribe(SetConnectionSession);
-        Mediator.Subscribe<DownloadReadyMessage>(this, msg => GetDownloadReadySignal(msg.RequestId).TrySetResult());
+        Mediator.Subscribe<DownloadReadyMessage>(this, msg => MarkDownloadReady(msg.RequestId));
     }
 
     /// <summary> selected destination for file service requests </summary>
@@ -121,6 +145,7 @@ public class FileTransferOrchestrator : DisposableMediatorSubscriberBase
     private FileTransferCapabilitySnapshot CurrentCapabilities
         => Volatile.Read(ref _connection)?.Capabilities ?? FileTransferCapabilitySnapshot.Empty;
     public bool SupportsAscfUpload => CurrentCapabilities.SupportsAscfUpload;
+    internal Crypto.HashAlgo PreferredFileHashAlgorithm => _preferredFileHashAlgorithm;
     public bool SupportsAscfDownload => CurrentCapabilities.SupportsAscfDownload;
     public bool SupportsAscfResume => CurrentCapabilities.SupportsAscfResume;
     public bool SupportsAscfChunkUpload => CurrentCapabilities.SupportsAscfChunkUpload;
@@ -251,9 +276,11 @@ public class FileTransferOrchestrator : DisposableMediatorSubscriberBase
     /// <param name="guid">Guid of download request</param>
     public void ClearDownloadRequest(Guid guid)
     {
-        if (_downloadReady.Remove(guid, out var signal))
+        lock (_downloadReadyLock)
         {
-            signal.TrySetCanceled();
+            _earlyDownloadReady.Remove(guid);
+            if (_downloadReady.Remove(guid, out var signal))
+                signal.TrySetCanceled();
         }
     }
 
@@ -263,17 +290,52 @@ public class FileTransferOrchestrator : DisposableMediatorSubscriberBase
     /// <param name="guid">Guid of download request</param>
     /// <returns>Completion of the download</returns>
     public bool IsDownloadReady(Guid guid)
-        => _downloadReady.TryGetValue(guid, out var signal) && signal.Task.IsCompletedSuccessfully;
+    {
+        lock (_downloadReadyLock)
+        {
+            return _downloadReady.TryGetValue(guid, out var signal) && signal.Task.IsCompletedSuccessfully
+                || _earlyDownloadReady.TryGetValue(guid, out long timestamp) && IsRecentReadySignal(timestamp);
+        }
+    }
 
     /// <summary>
     /// Completes when the server signals the download request for the given guid is ready
     /// </summary>
     /// <param name="guid">Guid of download request</param>
     public Task WaitForDownloadReadyAsync(Guid guid, CancellationToken ct)
-        => GetDownloadReadySignal(guid).Task.WaitAsync(ct);
+    {
+        lock (_downloadReadyLock)
+        {
+            if (!_downloadReady.TryGetValue(guid, out var signal))
+            {
+                signal = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                _downloadReady.Add(guid, signal);
+                if (_earlyDownloadReady.Remove(guid, out long timestamp) && IsRecentReadySignal(timestamp))
+                    signal.SetResult();
+            }
+            return signal.Task.WaitAsync(ct);
+        }
+    }
 
-    private TaskCompletionSource GetDownloadReadySignal(Guid guid)
-        => _downloadReady.GetOrAdd(guid, static _ => new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously));
+    private void MarkDownloadReady(Guid guid)
+    {
+        lock (_downloadReadyLock)
+        {
+            if (_downloadReady.TryGetValue(guid, out var signal))
+            {
+                signal.TrySetResult();
+                return;
+            }
+
+            // A notification can arrive before the enqueue response supplies the request ID.
+            _earlyDownloadReady.Remove(guid);
+            if (_earlyDownloadReady.Count >= MaxEarlyReadySignals) _earlyDownloadReady.RemoveAt(0);
+            _earlyDownloadReady.Add(guid, Stopwatch.GetTimestamp());
+        }
+    }
+
+    private static bool IsRecentReadySignal(long timestamp)
+        => Stopwatch.GetElapsedTime(timestamp) < EarlyReadyLifetime;
 
     /// <summary>
     /// Release a download slot after download is complete
@@ -417,14 +479,15 @@ public class FileTransferOrchestrator : DisposableMediatorSubscriberBase
         HttpMethod method,
         Uri uri,
         T content,
-        CancellationToken ct) where T : class
+        CancellationToken ct,
+        HttpCompletionOption completionOption = HttpCompletionOption.ResponseContentRead) where T : class
         => SendRequestInternalAsync(
             () => new HttpRequestMessage(method, uri)
             {
                 Content = JsonContent.Create(content),
             },
             ct,
-            HttpCompletionOption.ResponseContentRead,
+            completionOption,
             connection,
             allowRetry: true);
 
@@ -437,7 +500,7 @@ public class FileTransferOrchestrator : DisposableMediatorSubscriberBase
         => SendRequestInternalAsync(
             () => new HttpRequestMessage(method, uri) { Content = content },
             ct,
-            HttpCompletionOption.ResponseContentRead,
+            HttpCompletionOption.ResponseHeadersRead,
             connection,
             allowRetry: false);
 
@@ -449,7 +512,7 @@ public class FileTransferOrchestrator : DisposableMediatorSubscriberBase
     /// <param name="httpCompletionOption">response completion behavior</param>
     /// <param name="connection">connection that owns the request and its network route</param>
     /// <param name="allowRetry">whether transient failures may be retried</param>
-    /// <param name="isDownload">whether to preserve the content destination and omit service credentials</param>
+    /// <param name="isDownload">whether to validate the content destination and omit service credentials</param>
     /// <returns>HTTP response</returns>
     private async Task<HttpResponseMessage> SendRequestInternalAsync(
         Func<HttpRequestMessage> requestFactory,
@@ -579,10 +642,13 @@ public class FileTransferOrchestrator : DisposableMediatorSubscriberBase
                 _forbiddenServiceUri = connection.Session.ServiceUri;
             }
 
+            if (connection is not null)
+                _preferredFileHashAlgorithm = connection.Capabilities.SupportsAscfUpload ? Crypto.HashAlgo.Blake3 : Crypto.HashAlgo.Sha1;
             Volatile.Write(ref _connection, connection);
         }
         _observedHttpProtocols.Clear();
         _downloadSlotMetrics.Reset();
+        SetCatalogConnection(connection);
     }
 
     private bool IsCurrentConnection(FileTransferConnection connection)
@@ -635,6 +701,8 @@ public class FileTransferOrchestrator : DisposableMediatorSubscriberBase
         if (disposing)
         {
             _connectionSessionSource.Unsubscribe(SetConnectionSession);
+            Volatile.Write(ref _connection, null);
+            SetCatalogConnection(null);
             _downloadScheduler.Dispose();
         }
 

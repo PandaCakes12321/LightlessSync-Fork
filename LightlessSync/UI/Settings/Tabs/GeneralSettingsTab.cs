@@ -439,8 +439,12 @@ public sealed partial class GeneralSettingsTab
         }
     }
 
-    private void DrawServerInfoBarBehaviorCard(ref bool enableDtrEntry, ref bool showUidInDtrTooltip, ref bool preferNoteInDtrTooltip)
+    private void DrawServerInfoBarBehaviorCard()
     {
+        var config = _ctx.ConfigService.Current;
+        bool enableDtrEntry = config.EnableDtrEntry;
+        bool showUidInDtrTooltip = config.ShowUidInDtrTooltip;
+        bool preferNoteInDtrTooltip = config.PreferNoteInDtrTooltip;
         const string title = "Display status and visible pair count in Server Info Bar";
         var accent = UIColors.Get("LightlessPurple");
         var layout = BeginSettingsCard(title);
@@ -504,11 +508,6 @@ public sealed partial class GeneralSettingsTab
             var offsetX = (int)_ctx.ConfigService.Current.LightfinderLabelOffsetX;
             var offsetY = (int)_ctx.ConfigService.Current.LightfinderLabelOffsetY;
             var labelScale = _ctx.ConfigService.Current.LightfinderLabelScale;
-            bool showLightfinderInDtr = _ctx.ConfigService.Current.ShowLightfinderInDtr;
-            var dtrLightfinderEnabled = SwapColorChannels(_ctx.ConfigService.Current.DtrColorsLightfinderEnabled);
-            var dtrLightfinderDisabled = SwapColorChannels(_ctx.ConfigService.Current.DtrColorsLightfinderDisabled);
-            var dtrLightfinderCooldown = SwapColorChannels(_ctx.ConfigService.Current.DtrColorsLightfinderCooldown);
-            var dtrLightfinderUnavailable = SwapColorChannels(_ctx.ConfigService.Current.DtrColorsLightfinderUnavailable);
 
             SubcategoryChip.Draw("Connection", UIColors.Get("LightlessPurple"));
             if (UiSharedService.ToggleSwitch("Auto-enable Lightfinder on server connection", ref autoEnable))
@@ -549,7 +548,7 @@ public sealed partial class GeneralSettingsTab
             DrawLightfinderNameplateColors();
             UiSharedService.ColoredSeparator(UIColors.Get("LightlessPurpleDefault"), 1.5f);
 
-            DrawLightfinderInfoBar(showLightfinderInDtr, ref dtrLightfinderEnabled, ref dtrLightfinderDisabled, ref dtrLightfinderCooldown, ref dtrLightfinderUnavailable);
+            DrawLightfinderInfoBar();
             UiSharedService.ColoredSeparator(UIColors.Get("LightlessPurpleDefault"), 1.5f);
 
             DrawLightfinderRenderMode();
@@ -601,7 +600,7 @@ public sealed partial class GeneralSettingsTab
 
             foreach (var (key, label, description) in lightfinderColors)
             {
-                DrawLightfinderSettingsColorRow(key, label, description, accent);
+                DrawUiThemeColorRow(key, label, description, accent);
             }
 
             ImGui.EndTable();
@@ -610,7 +609,7 @@ public sealed partial class GeneralSettingsTab
         ImGui.Dummy(new Vector2(0f, backdropPadding + ImGui.GetStyle().ItemSpacing.Y));
     }
 
-    private void DrawLightfinderInfoBar(bool showLightfinderInDtr, ref DtrEntry.Colors dtrLightfinderEnabled, ref DtrEntry.Colors dtrLightfinderDisabled, ref DtrEntry.Colors dtrLightfinderCooldown, ref DtrEntry.Colors dtrLightfinderUnavailable)
+    private void DrawLightfinderInfoBar()
     {
         SubcategoryChip.Draw("Lightfinder Info Bar", UIColors.Get("LightlessPurple"));
         const string title = "Show Lightfinder status in Server info bar";
@@ -618,7 +617,7 @@ public sealed partial class GeneralSettingsTab
         var accent = UIColors.Get("LightlessPurple");
         var layout = BeginSettingsCard(title);
 
-        var showInDtr = showLightfinderInDtr;
+        var showInDtr = _ctx.ConfigService.Current.ShowLightfinderInDtr;
         if (UiSharedService.ToggleSwitch("##lightfinder-dtr-visible", ref showInDtr))
         {
             _ctx.ConfigService.Current.ShowLightfinderInDtr = showInDtr;
@@ -627,30 +626,21 @@ public sealed partial class GeneralSettingsTab
         DrawSettingsCardInfoCallout(layout.ContentStartX, layout.ContentWidth, "Adds a Lightfinder status to the Server info bar. Left click toggles Lightfinder when visible.");
 
         var lightfinderDisplayMode = _ctx.ConfigService.Current.LightfinderDtrDisplayMode;
-        var lightfinderDisplayLabel = lightfinderDisplayMode switch
-        {
-            LightfinderDtrDisplayMode.PendingPairRequests => "Pending pair requests",
-            _ => "Nearby Lightfinder users",
-        };
+        static string DisplayLabel(LightfinderDtrDisplayMode mode) => mode == LightfinderDtrDisplayMode.PendingPairRequests
+            ? "Pending pair requests" : "Nearby Lightfinder users";
 
         AddSettingsCardSectionSpacing(layout.ContentStartX);
         using (ImRaii.Disabled(!showInDtr))
         {
             ImGui.SetCursorPosX(layout.ContentStartX);
-            using (var combo = UiSharedService.BeginCombo("Info display", lightfinderDisplayLabel))
+            using (var combo = UiSharedService.BeginCombo("Info display", DisplayLabel(lightfinderDisplayMode)))
             {
                 if (combo)
                 {
                     foreach (var option in Enum.GetValues<LightfinderDtrDisplayMode>())
                     {
-                        var optionLabel = option switch
-                        {
-                            LightfinderDtrDisplayMode.PendingPairRequests => "Pending pair requests",
-                            _ => "Nearby Lightfinder users",
-                        };
-
                         var selected = option == lightfinderDisplayMode;
-                        if (ImGui.Selectable(optionLabel, selected))
+                        if (ImGui.Selectable(DisplayLabel(option), selected))
                         {
                             _ctx.ConfigService.Current.LightfinderDtrDisplayMode = option;
                             _ctx.ConfigService.Save();
@@ -679,68 +669,8 @@ public sealed partial class GeneralSettingsTab
 
         ImGui.Dummy(new Vector2(0f, ImGui.GetStyle().ItemSpacing.Y));
 
-        ImGui.BeginDisabled(!showInDtr || !useLightfinderColors);
-        const ImGuiTableFlags lightfinderInfoTableFlags = ImGuiTableFlags.SizingFixedFit;
-        using var lightfinderTablePadding = ImRaii.PushStyle(ImGuiStyleVar.CellPadding, Vector2.Zero);
-        var tableAccent = UIColors.Get("LightlessPurple");
-        var headerHeight = SettingsGridTable.CalcCellHeight(ImGui.GetTextLineHeight(), true, _settingsColorTableStyle);
-        var rowHeight = SettingsGridTable.CalcCellHeight(MathF.Max(ImGui.GetFrameHeight(), ImGui.GetTextLineHeight()), false, _settingsColorTableStyle);
-        var backdropPadding = SettingsGridTable.GetBackdropPadding(_settingsColorTableStyle);
-        var tableMin = ImGui.GetCursorScreenPos() + new Vector2(backdropPadding, backdropPadding);
-        var tableWidth = MathF.Max(1f, ImGui.GetContentRegionAvail().X - (backdropPadding * 2f));
-        var tableHeight = headerHeight + (rowHeight * 4f);
-        SettingsGridTable.DrawBackdrop(
-            tableMin,
-            tableWidth,
-            tableHeight,
-            tableAccent,
-            _settingsColorTableStyle);
-
-        ImGui.SetCursorScreenPos(tableMin);
-        if (ImGui.BeginTable("##LightfinderInfoBarColorTable", 3, lightfinderInfoTableFlags | ImGuiTableFlags.NoHostExtendX, new Vector2(tableWidth, tableHeight)))
-        {
-            ImGui.TableSetupColumn("Status", ImGuiTableColumnFlags.WidthFixed, 224f * ImGuiHelpers.GlobalScale);
-            ImGui.TableSetupColumn("Description", ImGuiTableColumnFlags.WidthStretch);
-            ImGui.TableSetupColumn("Reset", ImGuiTableColumnFlags.WidthFixed, 56f * ImGuiHelpers.GlobalScale);
-            DrawSettingsGridHeaderRow(tableAccent, "Status", "Description", "Reset");
-
-            DrawDtrColorRow(
-                "enabled",
-                "Enabled",
-                "Displayed when Lightfinder is active.",
-                ref dtrLightfinderEnabled,
-                SwapColorChannels(_defaultConfig.DtrColorsLightfinderEnabled),
-                value => _ctx.ConfigService.Current.DtrColorsLightfinderEnabled = SwapColorChannels(value));
-
-            DrawDtrColorRow(
-                "disabled",
-                "Disabled",
-                "Shown when Lightfinder is turned off.",
-                ref dtrLightfinderDisabled,
-                SwapColorChannels(_defaultConfig.DtrColorsLightfinderDisabled),
-                value => _ctx.ConfigService.Current.DtrColorsLightfinderDisabled = SwapColorChannels(value));
-
-            DrawDtrColorRow(
-                "cooldown",
-                "Cooldown",
-                "Displayed while Lightfinder is on cooldown.",
-                ref dtrLightfinderCooldown,
-                SwapColorChannels(_defaultConfig.DtrColorsLightfinderCooldown),
-                value => _ctx.ConfigService.Current.DtrColorsLightfinderCooldown = SwapColorChannels(value));
-
-            DrawDtrColorRow(
-                "unavailable",
-                "Unavailable",
-                "Used when Lightfinder is not available on the current server.",
-                ref dtrLightfinderUnavailable,
-                SwapColorChannels(_defaultConfig.DtrColorsLightfinderUnavailable),
-                value => _ctx.ConfigService.Current.DtrColorsLightfinderUnavailable = SwapColorChannels(value));
-
-            ImGui.EndTable();
-        }
-
-        ImGui.Dummy(new Vector2(0f, backdropPadding + ImGui.GetStyle().ItemSpacing.Y));
-        ImGui.EndDisabled();
+        using (ImRaii.Disabled(!showInDtr || !useLightfinderColors))
+            DrawDtrColorTable("##LightfinderInfoBarColorTable", LightfinderColorSettings, swapChannels: true);
     }
 
     private void DrawLightfinderRenderMode()
@@ -1915,11 +1845,7 @@ public sealed partial class GeneralSettingsTab
         var rowHeight = SettingsGridTable.CalcCellHeight(controlHeight, false, _settingsColorTableStyle);
         ImGui.TableNextRow(0, rowHeight);
 
-        ImGui.TableSetColumnIndex(0);
-        var cellMin = ImGui.GetCursorScreenPos();
-        var cellWidth = MathF.Max(1f, ImGui.GetContentRegionAvail().X);
-        SettingsGridTable.DrawCell(cellMin, cellWidth, rowHeight, accentColor, false, _settingsColorTableStyle);
-        ImGui.SetCursorScreenPos(SettingsGridTable.GetContentStart(cellMin, cellWidth, rowHeight, controlHeight, _settingsColorTableStyle));
+        DrawSettingsCell(0, rowHeight, accentColor, controlHeight);
         ImGui.TextUnformatted(option.Label);
         var showTooltip = ImGui.IsItemHovered();
 
@@ -1942,10 +1868,7 @@ public sealed partial class GeneralSettingsTab
                 showTooltip = true;
         }
 
-        ImGui.TableSetColumnIndex(2);
-        cellMin = ImGui.GetCursorScreenPos();
-        cellWidth = MathF.Max(1f, ImGui.GetContentRegionAvail().X);
-        SettingsGridTable.DrawCell(cellMin, cellWidth, rowHeight, accentColor, false, _settingsColorTableStyle);
+        var (cellMin, cellWidth) = DrawSettingsCell(2, rowHeight, accentColor);
         if (DrawGridCellResetButton($"reset-cell-theme-override-{option.Key}", cellMin, cellWidth, rowHeight, accentColor, existing?.Color is null))
         {
             UpdateStyleOverride(option.Key, entry =>
@@ -1965,11 +1888,7 @@ public sealed partial class GeneralSettingsTab
         var current = existing?.Color is { } packed ? SettingsHelper.PackedThemeColorToVector4(packed) : defaultColor;
         var edit = current;
 
-        ImGui.TableSetColumnIndex(1);
-        cellMin = ImGui.GetCursorScreenPos();
-        cellWidth = MathF.Max(1f, ImGui.GetContentRegionAvail().X);
-        SettingsGridTable.DrawCell(cellMin, cellWidth, rowHeight, accentColor, false, _settingsColorTableStyle);
-        ImGui.SetCursorScreenPos(SettingsGridTable.GetContentStart(cellMin, cellWidth, rowHeight, controlHeight, _settingsColorTableStyle));
+        DrawSettingsCell(1, rowHeight, accentColor, controlHeight);
         if (ImGui.ColorEdit4($"##theme-color-{option.Key}", ref edit, ImGuiColorEditFlags.AlphaPreviewHalf))
         {
             UpdateStyleOverride(option.Key, entry =>
@@ -1987,11 +1906,7 @@ public sealed partial class GeneralSettingsTab
         var rowHeight = SettingsGridTable.CalcCellHeight(controlHeight, false, _settingsColorTableStyle);
         ImGui.TableNextRow(0, rowHeight);
 
-        ImGui.TableSetColumnIndex(0);
-        var cellMin = ImGui.GetCursorScreenPos();
-        var cellWidth = MathF.Max(1f, ImGui.GetContentRegionAvail().X);
-        SettingsGridTable.DrawCell(cellMin, cellWidth, rowHeight, accentColor, false, _settingsColorTableStyle);
-        ImGui.SetCursorScreenPos(SettingsGridTable.GetContentStart(cellMin, cellWidth, rowHeight, controlHeight, _settingsColorTableStyle));
+        DrawSettingsCell(0, rowHeight, accentColor, controlHeight);
         ImGui.AlignTextToFramePadding();
         ImGui.TextUnformatted(option.Label);
         if (!string.IsNullOrEmpty(option.Description) && ImGui.IsItemHovered())
@@ -2000,10 +1915,7 @@ public sealed partial class GeneralSettingsTab
         var overrides = _ctx.ThemeConfigService.Current.StyleOverrides;
         overrides.TryGetValue(option.Key, out var existing);
 
-        ImGui.TableSetColumnIndex(2);
-        cellMin = ImGui.GetCursorScreenPos();
-        cellWidth = MathF.Max(1f, ImGui.GetContentRegionAvail().X);
-        SettingsGridTable.DrawCell(cellMin, cellWidth, rowHeight, accentColor, false, _settingsColorTableStyle);
+        var (cellMin, cellWidth) = DrawSettingsCell(2, rowHeight, accentColor);
         if (DrawGridCellResetButton($"reset-cell-theme-vector-{option.Key}", cellMin, cellWidth, rowHeight, accentColor, existing?.Vector2 is null))
         {
             UpdateStyleOverride(option.Key, entry =>
@@ -2019,12 +1931,8 @@ public sealed partial class GeneralSettingsTab
         var current = existing?.Vector2 is { } vectorOverride ? (Vector2)vectorOverride : defaultValue;
         var edit = current;
 
-        ImGui.TableSetColumnIndex(1);
-        cellMin = ImGui.GetCursorScreenPos();
-        cellWidth = MathF.Max(1f, ImGui.GetContentRegionAvail().X);
-        SettingsGridTable.DrawCell(cellMin, cellWidth, rowHeight, accentColor, false, _settingsColorTableStyle);
-        ImGui.SetCursorScreenPos(SettingsGridTable.GetContentStart(cellMin, cellWidth, rowHeight, controlHeight, _settingsColorTableStyle));
-        ImGui.SetNextItemWidth(SettingsGridTable.GetInnerWidth(cellWidth, _settingsColorTableStyle));
+        var inputCell = DrawSettingsCell(1, rowHeight, accentColor, controlHeight);
+        ImGui.SetNextItemWidth(SettingsGridTable.GetInnerWidth(inputCell.Width, _settingsColorTableStyle));
         if (ImGui.DragFloat2($"##theme-vector-{option.Key}", ref edit, option.Speed))
         {
             if (option.Min is { } min)
@@ -2047,11 +1955,7 @@ public sealed partial class GeneralSettingsTab
         var rowHeight = SettingsGridTable.CalcCellHeight(controlHeight, false, _settingsColorTableStyle);
         ImGui.TableNextRow(0, rowHeight);
 
-        ImGui.TableSetColumnIndex(0);
-        var cellMin = ImGui.GetCursorScreenPos();
-        var cellWidth = MathF.Max(1f, ImGui.GetContentRegionAvail().X);
-        SettingsGridTable.DrawCell(cellMin, cellWidth, rowHeight, accentColor, false, _settingsColorTableStyle);
-        ImGui.SetCursorScreenPos(SettingsGridTable.GetContentStart(cellMin, cellWidth, rowHeight, controlHeight, _settingsColorTableStyle));
+        DrawSettingsCell(0, rowHeight, accentColor, controlHeight);
         ImGui.AlignTextToFramePadding();
         ImGui.TextUnformatted(option.Label);
         if (!string.IsNullOrEmpty(option.Description) && ImGui.IsItemHovered())
@@ -2060,10 +1964,7 @@ public sealed partial class GeneralSettingsTab
         var overrides = _ctx.ThemeConfigService.Current.StyleOverrides;
         overrides.TryGetValue(option.Key, out var existing);
 
-        ImGui.TableSetColumnIndex(2);
-        cellMin = ImGui.GetCursorScreenPos();
-        cellWidth = MathF.Max(1f, ImGui.GetContentRegionAvail().X);
-        SettingsGridTable.DrawCell(cellMin, cellWidth, rowHeight, accentColor, false, _settingsColorTableStyle);
+        var (cellMin, cellWidth) = DrawSettingsCell(2, rowHeight, accentColor);
         if (DrawGridCellResetButton($"reset-cell-theme-float-{option.Key}", cellMin, cellWidth, rowHeight, accentColor, existing?.Float is null))
         {
             UpdateStyleOverride(option.Key, entry =>
@@ -2081,12 +1982,8 @@ public sealed partial class GeneralSettingsTab
         var min = option.Min ?? float.MinValue;
         var max = option.Max ?? float.MaxValue;
 
-        ImGui.TableSetColumnIndex(1);
-        cellMin = ImGui.GetCursorScreenPos();
-        cellWidth = MathF.Max(1f, ImGui.GetContentRegionAvail().X);
-        SettingsGridTable.DrawCell(cellMin, cellWidth, rowHeight, accentColor, false, _settingsColorTableStyle);
-        ImGui.SetCursorScreenPos(SettingsGridTable.GetContentStart(cellMin, cellWidth, rowHeight, controlHeight, _settingsColorTableStyle));
-        ImGui.SetNextItemWidth(SettingsGridTable.GetInnerWidth(cellWidth, _settingsColorTableStyle));
+        var inputCell = DrawSettingsCell(1, rowHeight, accentColor, controlHeight);
+        ImGui.SetNextItemWidth(SettingsGridTable.GetInnerWidth(inputCell.Width, _settingsColorTableStyle));
         if (ImGui.DragFloat($"##theme-float-{option.Key}", ref edit, option.Speed, min, max, "%.2f"))
         {
             if (option.Min.HasValue)
@@ -2126,18 +2023,11 @@ public sealed partial class GeneralSettingsTab
 
     private void DrawServerInfoBarSection(string? unifiedSection = null)
     {
-        var useColorsInDtr = _ctx.ConfigService.Current.UseColorsInDtr;
-        var dtrColorsDefault = _ctx.ConfigService.Current.DtrColorsDefault;
-        var dtrColorsNotConnected = _ctx.ConfigService.Current.DtrColorsNotConnected;
-        var dtrColorsPairsInRange = _ctx.ConfigService.Current.DtrColorsPairsInRange;
-        var enableDtrEntry = _ctx.ConfigService.Current.EnableDtrEntry;
-        var showUidInDtrTooltip = _ctx.ConfigService.Current.ShowUidInDtrTooltip;
-        var preferNoteInDtrTooltip = _ctx.ConfigService.Current.PreferNoteInDtrTooltip;
-
         using var serverInfoSection = BeginGeneralSection("Server Info Bar", unifiedSection);
         if (serverInfoSection.Visible)
         {
-            DrawServerInfoBarBehaviorCard(ref enableDtrEntry, ref showUidInDtrTooltip, ref preferNoteInDtrTooltip);
+            DrawServerInfoBarBehaviorCard();
+            var useColorsInDtr = _ctx.ConfigService.Current.UseColorsInDtr;
 
             if (UiSharedService.ToggleSwitch("Color-code the Server Info Bar entry according to status", ref useColorsInDtr))
             {
@@ -2148,60 +2038,8 @@ public sealed partial class GeneralSettingsTab
             _ctx.UiShared.DrawHelpText(
                 "This will color the Server Info Bar entry based on connection status and visible pairs.");
 
-            ImGui.BeginDisabled(!useColorsInDtr);
-            const ImGuiTableFlags serverInfoTableFlags = ImGuiTableFlags.SizingFixedFit;
-            using var serverInfoTablePadding = ImRaii.PushStyle(ImGuiStyleVar.CellPadding, Vector2.Zero);
-            var tableAccent = UIColors.Get("LightlessPurple");
-            var headerHeight = SettingsGridTable.CalcCellHeight(ImGui.GetTextLineHeight(), true, _settingsColorTableStyle);
-            var rowHeight = SettingsGridTable.CalcCellHeight(MathF.Max(ImGui.GetFrameHeight(), ImGui.GetTextLineHeight()), false, _settingsColorTableStyle);
-            var backdropPadding = SettingsGridTable.GetBackdropPadding(_settingsColorTableStyle);
-            var tableMin = ImGui.GetCursorScreenPos() + new Vector2(backdropPadding, backdropPadding);
-            var tableWidth = MathF.Max(1f, ImGui.GetContentRegionAvail().X - (backdropPadding * 2f));
-            var tableHeight = headerHeight + (rowHeight * 3f);
-            SettingsGridTable.DrawBackdrop(
-                tableMin,
-                tableWidth,
-                tableHeight,
-                tableAccent,
-                _settingsColorTableStyle);
-
-            ImGui.SetCursorScreenPos(tableMin);
-            if (ImGui.BeginTable("##ServerInfoBarColorTable", 3, serverInfoTableFlags | ImGuiTableFlags.NoHostExtendX, new Vector2(tableWidth, tableHeight)))
-            {
-                ImGui.TableSetupColumn("Status", ImGuiTableColumnFlags.WidthFixed, 224f * ImGuiHelpers.GlobalScale);
-                ImGui.TableSetupColumn("Description", ImGuiTableColumnFlags.WidthStretch);
-                ImGui.TableSetupColumn("Reset", ImGuiTableColumnFlags.WidthFixed, 56f * ImGuiHelpers.GlobalScale);
-                DrawSettingsGridHeaderRow(tableAccent, "Status", "Description", "Reset");
-
-                DrawDtrColorRow(
-                    "server-default",
-                    "Default",
-                    "Displayed when connected without any special status.",
-                    ref dtrColorsDefault,
-                    _defaultConfig.DtrColorsDefault,
-                    value => _ctx.ConfigService.Current.DtrColorsDefault = value);
-
-                DrawDtrColorRow(
-                    "server-not-connected",
-                    "Not Connected",
-                    "Shown while disconnected from the Lightless server.",
-                    ref dtrColorsNotConnected,
-                    _defaultConfig.DtrColorsNotConnected,
-                    value => _ctx.ConfigService.Current.DtrColorsNotConnected = value);
-
-                DrawDtrColorRow(
-                    "server-pairs",
-                    "Pairs in Range",
-                    "Used when nearby paired players are detected.",
-                    ref dtrColorsPairsInRange,
-                    _defaultConfig.DtrColorsPairsInRange,
-                    value => _ctx.ConfigService.Current.DtrColorsPairsInRange = value);
-
-                ImGui.EndTable();
-            }
-
-            ImGui.Dummy(new Vector2(0f, backdropPadding + ImGui.GetStyle().ItemSpacing.Y));
-            ImGui.EndDisabled();
+            using (ImRaii.Disabled(!useColorsInDtr))
+                DrawDtrColorTable("##ServerInfoBarColorTable", ServerColorSettings);
 
             serverInfoSection.CloseWithSeparator(UIColors.Get("LightlessPurple"));
         }
@@ -2227,7 +2065,7 @@ public sealed partial class GeneralSettingsTab
 
     private void DrawNameplateColorOverrideCard(
         ref bool nameColorsEnabled,
-        ref DtrEntry.Colors nameColors,
+        ref DtrColors nameColors,
         ref bool isFriendOverride,
         ref bool isPartyOverride)
     {
@@ -2374,48 +2212,6 @@ public sealed partial class GeneralSettingsTab
 
     #region DTR Color Helpers
 
-    private static Vector3 PackedColorToVector3(uint color)
-        => new(
-            (color & 0xFF) / 255f,
-            ((color >> 8) & 0xFF) / 255f,
-            ((color >> 16) & 0xFF) / 255f);
-
-    private static uint Vector3ToPackedColor(Vector3 color)
-    {
-        static byte ToByte(float channel)
-        {
-            var scaled = MathF.Round(Math.Clamp(channel, 0f, 1f) * 255.0f);
-            return (byte)Math.Clamp((int)scaled, 0, 255);
-        }
-
-        var r = ToByte(color.X);
-        var g = ToByte(color.Y);
-        var b = ToByte(color.Z);
-        return (uint)(r | (g << 8) | (b << 16));
-    }
-
-    private static bool DrawDtrColorEditors(ref DtrEntry.Colors colors)
-    {
-        var innerSpacing = ImGui.GetStyle().ItemInnerSpacing.X;
-        var foregroundColor = PackedColorToVector3(colors.Foreground);
-        var glowColor = PackedColorToVector3(colors.Glow);
-
-        const ImGuiColorEditFlags colorFlags = ImGuiColorEditFlags.NoInputs | ImGuiColorEditFlags.NoLabel;
-        var changed = ImGui.ColorEdit3("###foreground", ref foregroundColor, colorFlags);
-        if (ImGui.IsItemHovered())
-            UiSharedService.DrawLightlessTooltipText("Foreground Color - Set to pure black (#000000) to use the default color");
-
-        ImGui.SameLine(0.0f, innerSpacing);
-        changed |= ImGui.ColorEdit3("###glow", ref glowColor, colorFlags);
-        if (ImGui.IsItemHovered())
-            UiSharedService.DrawLightlessTooltipText("Glow Color - Set to pure black (#000000) to use the default color");
-
-        if (changed)
-            colors = new(Vector3ToPackedColor(foregroundColor), Vector3ToPackedColor(glowColor));
-
-        return changed;
-    }
-
     private static bool DrawNameplateColorOverride(string label, ref bool enabled, ref uint packedColor)
     {
         using var id = ImRaii.PushId(label);
@@ -2423,16 +2219,27 @@ public sealed partial class GeneralSettingsTab
         UiSharedService.AttachToolTip("Off: keep the game's color. On: use the selected color.");
         ImGui.SameLine();
         using var disabled = ImRaii.Disabled(!enabled);
-        var color = PackedColorToVector3(packedColor);
+        var color = SettingsHelper.PackedColorToVector3(packedColor);
         if (ImGui.ColorEdit3("##color", ref color, ImGuiColorEditFlags.NoInputs | ImGuiColorEditFlags.NoLabel))
         {
-            packedColor = Vector3ToPackedColor(color);
+            packedColor = SettingsHelper.Vector3ToPackedColor(color);
             changed = true;
         }
         return changed;
     }
 
-    private static void DrawSettingsGridHeaderRow(Vector4 accentColor, params string[] headers)
+    private static (Vector2 Min, float Width) DrawSettingsCell(int column, float rowHeight, Vector4 accent, float? contentHeight = null)
+    {
+        ImGui.TableSetColumnIndex(column);
+        var min = ImGui.GetCursorScreenPos();
+        var width = MathF.Max(1f, ImGui.GetContentRegionAvail().X);
+        SettingsGridTable.DrawCell(min, width, rowHeight, accent, false, _settingsColorTableStyle);
+        if (contentHeight.HasValue)
+            ImGui.SetCursorScreenPos(SettingsGridTable.GetContentStart(min, width, rowHeight, contentHeight.Value, _settingsColorTableStyle));
+        return (min, width);
+    }
+
+    private static void DrawSettingsGridHeaderRow(Vector4 accentColor, params ReadOnlySpan<string> headers)
     {
         var contentHeight = ImGui.GetTextLineHeight();
         var rowHeight = SettingsGridTable.CalcCellHeight(contentHeight, true, _settingsColorTableStyle);
@@ -2453,49 +2260,6 @@ public sealed partial class GeneralSettingsTab
         }
     }
 
-    private void DrawLightfinderSettingsColorRow(string key, string label, string description, Vector4 accentColor)
-    {
-        var controlHeight = ImGui.GetFrameHeight();
-        var rowHeight = SettingsGridTable.CalcCellHeight(controlHeight, false, _settingsColorTableStyle);
-
-        ImGui.TableNextRow(0, rowHeight);
-
-        ImGui.TableSetColumnIndex(0);
-        var cellMin = ImGui.GetCursorScreenPos();
-        var cellWidth = MathF.Max(1f, ImGui.GetContentRegionAvail().X);
-        SettingsGridTable.DrawCell(cellMin, cellWidth, rowHeight, accentColor, false, _settingsColorTableStyle);
-        ImGui.SetCursorScreenPos(SettingsGridTable.GetContentStart(cellMin, cellWidth, rowHeight, controlHeight, _settingsColorTableStyle));
-
-        var colorValue = UIColors.Get(key);
-        if (ImGui.ColorEdit4($"##color_{key}", ref colorValue, ImGuiColorEditFlags.NoInputs | ImGuiColorEditFlags.AlphaPreviewHalf))
-        {
-            UIColors.Set(key, colorValue);
-        }
-        ImGui.SameLine();
-        ImGui.AlignTextToFramePadding();
-        ImGui.TextUnformatted(label);
-
-        ImGui.TableSetColumnIndex(1);
-        cellMin = ImGui.GetCursorScreenPos();
-        cellWidth = MathF.Max(1f, ImGui.GetContentRegionAvail().X);
-        SettingsGridTable.DrawCell(cellMin, cellWidth, rowHeight, accentColor, false, _settingsColorTableStyle);
-        ImGui.SetCursorScreenPos(SettingsGridTable.GetContentStart(cellMin, cellWidth, rowHeight, controlHeight, _settingsColorTableStyle));
-        ImGui.AlignTextToFramePadding();
-        ImGui.TextUnformatted(description);
-
-        ImGui.TableSetColumnIndex(2);
-        cellMin = ImGui.GetCursorScreenPos();
-        cellWidth = MathF.Max(1f, ImGui.GetContentRegionAvail().X);
-        SettingsGridTable.DrawCell(cellMin, cellWidth, rowHeight, accentColor, false, _settingsColorTableStyle);
-
-        using var resetId = ImRaii.PushId($"Reset_{key}");
-        var isCustom = UIColors.IsCustom(key);
-        if (DrawGridCellResetButton($"reset-cell-{key}", cellMin, cellWidth, rowHeight, accentColor, !isCustom))
-            UIColors.Reset(key);
-
-        UiSharedService.AttachToolTip(isCustom ? "Reset this color to default" : "Color is already at default value");
-    }
-
     private void DrawUiThemeColorRow(string key, string label, string description, Vector4 accentColor)
     {
         var controlHeight = ImGui.GetFrameHeight();
@@ -2503,11 +2267,7 @@ public sealed partial class GeneralSettingsTab
 
         ImGui.TableNextRow(0, rowHeight);
 
-        ImGui.TableSetColumnIndex(0);
-        var cellMin = ImGui.GetCursorScreenPos();
-        var cellWidth = MathF.Max(1f, ImGui.GetContentRegionAvail().X);
-        SettingsGridTable.DrawCell(cellMin, cellWidth, rowHeight, accentColor, false, _settingsColorTableStyle);
-        ImGui.SetCursorScreenPos(SettingsGridTable.GetContentStart(cellMin, cellWidth, rowHeight, controlHeight, _settingsColorTableStyle));
+        DrawSettingsCell(0, rowHeight, accentColor, controlHeight);
 
         var colorValue = UIColors.Get(key);
         if (ImGui.ColorEdit4($"##theme-color-{key}", ref colorValue, ImGuiColorEditFlags.NoInputs | ImGuiColorEditFlags.AlphaPreviewHalf))
@@ -2518,18 +2278,11 @@ public sealed partial class GeneralSettingsTab
         ImGui.AlignTextToFramePadding();
         ImGui.TextUnformatted(label);
 
-        ImGui.TableSetColumnIndex(1);
-        cellMin = ImGui.GetCursorScreenPos();
-        cellWidth = MathF.Max(1f, ImGui.GetContentRegionAvail().X);
-        SettingsGridTable.DrawCell(cellMin, cellWidth, rowHeight, accentColor, false, _settingsColorTableStyle);
-        ImGui.SetCursorScreenPos(SettingsGridTable.GetContentStart(cellMin, cellWidth, rowHeight, controlHeight, _settingsColorTableStyle));
+        DrawSettingsCell(1, rowHeight, accentColor, controlHeight);
         ImGui.AlignTextToFramePadding();
         ImGui.TextUnformatted(description);
 
-        ImGui.TableSetColumnIndex(2);
-        cellMin = ImGui.GetCursorScreenPos();
-        cellWidth = MathF.Max(1f, ImGui.GetContentRegionAvail().X);
-        SettingsGridTable.DrawCell(cellMin, cellWidth, rowHeight, accentColor, false, _settingsColorTableStyle);
+        var (cellMin, cellWidth) = DrawSettingsCell(2, rowHeight, accentColor);
 
         using var resetId = ImRaii.PushId($"theme-reset-{key}");
         var isCustom = UIColors.IsCustom(key);
@@ -2541,55 +2294,102 @@ public sealed partial class GeneralSettingsTab
             : "Color is already at default value");
     }
 
-    private void DrawDtrColorRow(string id, string label, string description, ref DtrEntry.Colors colors, DtrEntry.Colors defaultDisplay, Action<DtrEntry.Colors> applyConfig)
+    private sealed record DtrColorSetting(string Id, string Label, string Description,
+        Func<LightlessConfig, DtrColors> Read, Action<LightlessConfig, DtrColors> Write);
+
+    private static readonly DtrColorSetting[] LightfinderColorSettings =
+    [
+        new("enabled", "Enabled", "Displayed when Lightfinder is active.",
+            static config => config.DtrColorsLightfinderEnabled, static (config, value) => config.DtrColorsLightfinderEnabled = value),
+        new("disabled", "Disabled", "Shown when Lightfinder is turned off.",
+            static config => config.DtrColorsLightfinderDisabled, static (config, value) => config.DtrColorsLightfinderDisabled = value),
+        new("cooldown", "Cooldown", "Displayed while Lightfinder is on cooldown.",
+            static config => config.DtrColorsLightfinderCooldown, static (config, value) => config.DtrColorsLightfinderCooldown = value),
+        new("unavailable", "Unavailable", "Used when Lightfinder is not available on the current server.",
+            static config => config.DtrColorsLightfinderUnavailable, static (config, value) => config.DtrColorsLightfinderUnavailable = value),
+    ];
+
+    private static readonly DtrColorSetting[] ServerColorSettings =
+    [
+        new("server-default", "Default", "Displayed when connected without any special status.",
+            static config => config.DtrColorsDefault, static (config, value) => config.DtrColorsDefault = value),
+        new("server-not-connected", "Not Connected", "Shown while disconnected from the Lightless server.",
+            static config => config.DtrColorsNotConnected, static (config, value) => config.DtrColorsNotConnected = value),
+        new("server-pairs", "Pairs in Range", "Used when nearby paired players are detected.",
+            static config => config.DtrColorsPairsInRange, static (config, value) => config.DtrColorsPairsInRange = value),
+    ];
+
+    private void DrawDtrColorTable(string id, ReadOnlySpan<DtrColorSetting> settings, bool swapChannels = false)
     {
-        var accentColor = UIColors.Get("LightlessPurple");
+        using var padding = ImRaii.PushStyle(ImGuiStyleVar.CellPadding, Vector2.Zero);
+        var accent = UIColors.Get("LightlessPurple");
+        var headerHeight = SettingsGridTable.CalcCellHeight(ImGui.GetTextLineHeight(), true, _settingsColorTableStyle);
+        var rowHeight = SettingsGridTable.CalcCellHeight(MathF.Max(ImGui.GetFrameHeight(), ImGui.GetTextLineHeight()), false, _settingsColorTableStyle);
+        var inset = SettingsGridTable.GetBackdropPadding(_settingsColorTableStyle);
+        var min = ImGui.GetCursorScreenPos() + new Vector2(inset);
+        var size = new Vector2(MathF.Max(1f, ImGui.GetContentRegionAvail().X - 2f * inset), headerHeight + rowHeight * settings.Length);
+        SettingsGridTable.DrawBackdrop(min, size.X, size.Y, accent, _settingsColorTableStyle);
+        ImGui.SetCursorScreenPos(min);
+
+        using (var table = ImRaii.Table(id, 3, ImGuiTableFlags.SizingFixedFit | ImGuiTableFlags.NoHostExtendX, size))
+        {
+            if (table)
+            {
+                ImGui.TableSetupColumn("Status", ImGuiTableColumnFlags.WidthFixed, 224f * ImGuiHelpers.GlobalScale);
+                ImGui.TableSetupColumn("Description", ImGuiTableColumnFlags.WidthStretch);
+                ImGui.TableSetupColumn("Reset", ImGuiTableColumnFlags.WidthFixed, 56f * ImGuiHelpers.GlobalScale);
+                DrawSettingsGridHeaderRow(accent, "Status", "Description", "Reset");
+
+                var config = _ctx.ConfigService.Current;
+                foreach (var setting in settings)
+                {
+                    var colors = ConvertChannels(setting.Read(config));
+                    var defaults = ConvertChannels(setting.Read(_defaultConfig));
+                    if (DrawDtrColorRow(setting, ref colors, defaults, accent))
+                    {
+                        setting.Write(config, ConvertChannels(colors));
+                        _ctx.ConfigService.Save();
+                    }
+                }
+            }
+        }
+        ImGui.Dummy(new Vector2(0f, inset + ImGui.GetStyle().ItemSpacing.Y));
+
+        DtrColors ConvertChannels(DtrColors value) => swapChannels ? value.SwapChannels() : value;
+    }
+
+    private static bool DrawDtrColorRow(DtrColorSetting setting, ref DtrColors colors, DtrColors defaultDisplay, Vector4 accentColor)
+    {
         var controlHeight = ImGui.GetFrameHeight();
         var rowHeight = SettingsGridTable.CalcCellHeight(controlHeight, false, _settingsColorTableStyle);
 
         ImGui.TableNextRow(0, rowHeight);
 
-        ImGui.TableSetColumnIndex(0);
-        var cellMin = ImGui.GetCursorScreenPos();
-        var cellWidth = MathF.Max(1f, ImGui.GetContentRegionAvail().X);
-        SettingsGridTable.DrawCell(cellMin, cellWidth, rowHeight, accentColor, false, _settingsColorTableStyle);
-        ImGui.SetCursorScreenPos(SettingsGridTable.GetContentStart(cellMin, cellWidth, rowHeight, controlHeight, _settingsColorTableStyle));
-        using (ImRaii.PushId(id))
+        DrawSettingsCell(0, rowHeight, accentColor, controlHeight);
+        bool edited;
+        using (ImRaii.PushId(setting.Id))
         {
-            var edited = DrawDtrColorEditors(ref colors);
+            edited = SettingsHelper.DrawDtrColorEditors(ref colors);
             ImGui.SameLine(0.0f, ImGui.GetStyle().ItemInnerSpacing.X);
             ImGui.AlignTextToFramePadding();
-            ImGui.TextUnformatted(label);
-
-            if (edited)
-            {
-                applyConfig(colors);
-                _ctx.ConfigService.Save();
-            }
+            ImGui.TextUnformatted(setting.Label);
         }
 
-        ImGui.TableSetColumnIndex(1);
-        cellMin = ImGui.GetCursorScreenPos();
-        cellWidth = MathF.Max(1f, ImGui.GetContentRegionAvail().X);
-        SettingsGridTable.DrawCell(cellMin, cellWidth, rowHeight, accentColor, false, _settingsColorTableStyle);
-        ImGui.SetCursorScreenPos(SettingsGridTable.GetContentStart(cellMin, cellWidth, rowHeight, controlHeight, _settingsColorTableStyle));
+        DrawSettingsCell(1, rowHeight, accentColor, controlHeight);
         ImGui.AlignTextToFramePadding();
-        ImGui.TextUnformatted(description);
+        ImGui.TextUnformatted(setting.Description);
 
-        ImGui.TableSetColumnIndex(2);
-        cellMin = ImGui.GetCursorScreenPos();
-        cellWidth = MathF.Max(1f, ImGui.GetContentRegionAvail().X);
-        SettingsGridTable.DrawCell(cellMin, cellWidth, rowHeight, accentColor, false, _settingsColorTableStyle);
-        using var resetId = ImRaii.PushId($"reset-{id}");
+        var (cellMin, cellWidth) = DrawSettingsCell(2, rowHeight, accentColor);
+        using var resetId = ImRaii.PushId($"reset-{setting.Id}");
         var isDefault = colors == defaultDisplay;
-        if (DrawGridCellResetButton($"reset-cell-{id}", cellMin, cellWidth, rowHeight, accentColor, isDefault))
+        if (DrawGridCellResetButton($"reset-cell-{setting.Id}", cellMin, cellWidth, rowHeight, accentColor, isDefault))
         {
             colors = defaultDisplay;
-            applyConfig(defaultDisplay);
-            _ctx.ConfigService.Save();
+            edited = true;
         }
 
         UiSharedService.AttachToolTip(isDefault ? "Colors already match the default value." : "Reset these colors to their default values.");
+        return edited;
     }
 
     private static bool DrawGridCellResetButton(string id, Vector2 cellMin, float cellWidth, float cellHeight, Vector4 accentColor, bool disabled)
@@ -2640,17 +2440,6 @@ public sealed partial class GeneralSettingsTab
         }
 
         return pressed && !disabled;
-    }
-
-    private static DtrEntry.Colors SwapColorChannels(DtrEntry.Colors colors)
-        => new(SwapColorChannels(colors.Foreground), SwapColorChannels(colors.Glow));
-
-    private static uint SwapColorChannels(uint color)
-    {
-        if (color == 0)
-            return 0;
-
-        return ((color & 0xFFu) << 16) | (color & 0xFF00u) | ((color >> 16) & 0xFFu);
     }
 
     #endregion

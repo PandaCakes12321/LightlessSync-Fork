@@ -32,6 +32,7 @@ public sealed partial class TextureDownscaleService : IDisposable
         TextureScheduleDecisionKind Kind,
         string Reason);
 
+    internal const string FolderName = "downscaled";
     private const int BlockMultiple = 4;
 
     private readonly ILogger<TextureDownscaleService> _logger;
@@ -44,7 +45,7 @@ public sealed partial class TextureDownscaleService : IDisposable
     private readonly AssetReadinessService _assetReadinessService;
 
     private readonly TaskRegistry<TextureDownscaleTaskKey> _downscaleDeduplicator = new();
-    private readonly ProcessedAssetPathTracker _downscaledPaths = new("downscaled");
+    private readonly ProcessedAssetPathTracker _downscaledPaths;
     private readonly ConcurrentDictionary<string, byte> _suppressedHashes = new(StringComparer.OrdinalIgnoreCase);
     private readonly ConcurrentDictionary<string, long> _outputVersions = new(StringComparer.OrdinalIgnoreCase);
     private readonly TextureSizeCache _sizeCache;
@@ -80,7 +81,8 @@ public sealed partial class TextureDownscaleService : IDisposable
         _optimizationQueueThresholdService = optimizationQueueThresholdService;
         _memoryLimiter = memoryLimiter;
         _configuredCacheRoot = configService.Current.CacheFolder;
-        _cacheRoot = FileCacheKey.NormalizePath(_configuredCacheRoot);
+        _cacheRoot = FileCacheKey.NormalizeResolvedPath(_configuredCacheRoot);
+        _downscaledPaths = new(IsManagedDownscaledPath);
         _sizeCache = new TextureSizeCache(ResolveEffectiveSize);
         _fileCacheManager.CachePathAddedOrUpdated += _sizeCache.InvalidatePath;
         _fileCacheManager.CachePathRemoved += _sizeCache.InvalidatePath;
@@ -229,7 +231,8 @@ public sealed partial class TextureDownscaleService : IDisposable
         }
 
         Xubc7DownscaleOutput? capturedOutput = null;
-        if (TextureDerivedCacheService.IsXubc7Path(filePath))
+        var isXubc7 = TextureDerivedCacheService.IsXubc7Path(filePath, _configService.Current.CacheFolder);
+        if (isXubc7)
         {
             try
             {
@@ -258,7 +261,7 @@ public sealed partial class TextureDownscaleService : IDisposable
             filePath,
             gamePath,
             mapKindFactory,
-            preserveOriginal || TextureDerivedCacheService.IsXubc7Path(filePath),
+            preserveOriginal || isXubc7,
             capturedOutput,
             cancellationToken,
             priority,
@@ -277,9 +280,6 @@ public sealed partial class TextureDownscaleService : IDisposable
 
     internal bool HasEnabledTextureProcessing
         => PairOptimizationService.IsTextureOptimizationEnabled(_playerPerformanceConfigService.Current);
-
-    internal TextureMapKind DetermineMapKind(string? gamePath, string? localTexturePath)
-        => _textureMetadataHelper.DetermineMapKind(gamePath, localTexturePath);
 
     public IReadOnlyDictionary<string, long> GetScheduleDecisionCounts()
         => _scheduleDecisionCounts.ToDictionary(static kvp => kvp.Key, static kvp => kvp.Value, StringComparer.OrdinalIgnoreCase);
@@ -491,16 +491,8 @@ public sealed partial class TextureDownscaleService : IDisposable
         return false;
     }
 
-    private static bool IsManagedDownscaledPath(string? path)
-    {
-        if (string.IsNullOrWhiteSpace(path))
-        {
-            return false;
-        }
-
-        var normalized = path.Replace(Path.AltDirectorySeparatorChar, Path.DirectorySeparatorChar);
-        return normalized.Contains($"{Path.DirectorySeparatorChar}downscaled{Path.DirectorySeparatorChar}", StringComparison.OrdinalIgnoreCase);
-    }
+    private bool IsManagedDownscaledPath(string path)
+        => ManagedAssetPathUtils.IsDerivedCachePath(path, _configService.Current.CacheFolder, FolderName);
 
     public void SetDownscaleSuppressed(IEnumerable<string> hashes, bool suppressed)
     {
@@ -538,7 +530,7 @@ public sealed partial class TextureDownscaleService : IDisposable
         }
 
         return _downscaledPaths.GetPreferredPath(hash, originalPath,
-            () => Path.Combine(cacheRoot, "downscaled", $"{hash}.tex"), pathExists);
+            () => Path.Combine(cacheRoot, FolderName, $"{hash}.tex"), pathExists);
     }
 
     internal long GetEffectiveSize(string hash, FileCacheEntity entry, long originalSize)
@@ -554,12 +546,12 @@ public sealed partial class TextureDownscaleService : IDisposable
         lock (_cacheRootLock)
         {
             string root = _configService.Current.CacheFolder;
-            if (!string.Equals(_configuredCacheRoot, root, StringComparison.OrdinalIgnoreCase))
+            if (!CachePathUtils.LocalPathComparer.Equals(_configuredCacheRoot, root))
             {
                 _downscaledPaths.Clear();
                 _sizeCache.Clear();
                 _configuredCacheRoot = root;
-                _cacheRoot = FileCacheKey.NormalizePath(root);
+                _cacheRoot = FileCacheKey.NormalizeResolvedPath(root);
             }
             return _cacheRoot;
         }
@@ -570,18 +562,18 @@ public sealed partial class TextureDownscaleService : IDisposable
         FileInfo? metadata = null;
         bool Exists(string path)
         {
-            if (metadata == null || !string.Equals(metadata.FullName, path, StringComparison.OrdinalIgnoreCase))
+            if (metadata == null || !CachePathUtils.LocalPathComparer.Equals(metadata.FullName, path))
                 metadata = new FileInfo(path);
             return metadata.Exists;
         }
 
         try
         {
-            string output = Path.Combine(input.CacheFolder, "downscaled", $"{input.Hash}.tex");
+            string output = Path.Combine(input.CacheFolder, FolderName, $"{input.Hash}.tex");
             string path = input.Suppressed ? input.SourcePath
                 : _downscaledPaths.GetPreferredPath(input.Hash, input.SourcePath, () => output, Exists);
             bool cacheable = _fileCacheManager.CanCacheFileSizes(path, input.CacheFolder);
-            if (string.Equals(path, input.SourcePath, StringComparison.OrdinalIgnoreCase)
+            if (CachePathUtils.LocalPathComparer.Equals(path, input.SourcePath)
                 && string.Equals(input.Hash, input.ContentHash, StringComparison.OrdinalIgnoreCase)
                 && !IsManagedDownscaledPath(path))
                 return new(input.OriginalSize, output, path, cacheable);
@@ -606,7 +598,6 @@ public sealed partial class TextureDownscaleService : IDisposable
         }
 
         bool cleared = _downscaledPaths.TryClear(hash, deleteFile, _fileCacheManager.TryDeleteCacheFile, () => GetExistingDownscaledPath(hash));
-        _downscaledPaths.Remove(hash);
         cleared |= _downscaledPaths.RemoveByKeyPrefix(Xubc7TextureCacheKey.GetOptimizedVariantPrefix(hash));
         if (deleteFile)
         {

@@ -26,10 +26,10 @@ namespace LightlessSync.PlayerData.Pairs
         {
             bool invalidated = Interlocked.Exchange(ref _trianglesInvalidated, 0) != 0;
             long now = Environment.TickCount64;
-            if (!invalidated && now < Volatile.Read(ref _nextTriangleSample))
+            if (!invalidated && now < Volatile.Read(ref _nextTriangleSample)
+                && _triangleSourcesTask is not { IsCompletedSuccessfully: true })
                 return false;
 
-            Volatile.Write(ref _nextTriangleSample, now + 1000);
             bool sampled = false;
             PairTriangleMetrics? counts = null;
             lock (_realizationTargetGate)
@@ -48,6 +48,7 @@ namespace LightlessSync.PlayerData.Pairs
                     && state.IsReady)
                 {
                     sampled = true;
+                    Volatile.Write(ref _nextTriangleSample, now + 1000);
                     counts = ReadTriangles(target.Address, session, metadata);
                     if (!ReferenceEquals(session, _penumbraSession.Current))
                         counts = null;

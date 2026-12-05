@@ -15,6 +15,7 @@ internal static class FileInventoryScanner
         FileInventoryPolicy policy,
         CancellationToken cancellationToken = default)
     {
+        cancellationToken.ThrowIfCancellationRequested();
         try
         {
             _ = File.GetAttributes(policy.RootPath);
@@ -30,50 +31,26 @@ internal static class FileInventoryScanner
             return new(false, [], exception);
         }
 
-        return Scan(
-            policy.RootPath,
-            policy.RecurseSubdirectories,
-            policy.IncludesEntry,
-            policy.ShouldRecurse,
-            cancellationToken);
-    }
-
-    private static FileInventoryScanResult Scan(
-        string root,
-        bool recurse,
-        FileSystemEnumerable<FileInventoryEntry>.FindPredicate shouldInclude,
-        FileSystemEnumerable<FileInventoryEntry>.FindPredicate shouldRecurse,
-        CancellationToken cancellationToken)
-    {
         try
         {
             EnumerationOptions options = new()
             {
                 AttributesToSkip = 0,
                 IgnoreInaccessible = false,
-                RecurseSubdirectories = recurse,
+                RecurseSubdirectories = policy.RecurseSubdirectories,
                 ReturnSpecialDirectories = false,
             };
-            FileSystemEnumerable<FileInventoryEntry> enumerable = new(
-                root,
-                static (ref FileSystemEntry entry) => new(
-                    entry.ToFullPath(),
-                    entry.Length,
-                    entry.LastWriteTimeUtc.UtcTicks),
-                options)
+            FileSystemEnumerable<FileInventoryEntry> enumerable = new(policy.RootPath, ReadEntry, options)
             {
-                ShouldIncludePredicate = shouldInclude,
-                ShouldRecursePredicate = shouldRecurse,
+                ShouldIncludePredicate = (ref FileSystemEntry entry) =>
+                {
+                    cancellationToken.ThrowIfCancellationRequested();
+                    return policy.IncludesEntry(ref entry);
+                },
+                ShouldRecursePredicate = policy.ShouldRecurse,
             };
 
-            List<FileInventoryEntry> entries = [];
-            foreach (var entry in enumerable)
-            {
-                cancellationToken.ThrowIfCancellationRequested();
-                entries.Add(entry);
-            }
-
-            return new(true, entries);
+            return new(true, new List<FileInventoryEntry>(enumerable));
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
         {
@@ -83,5 +60,16 @@ internal static class FileInventoryScanner
         {
             return new(false, [], ex);
         }
+    }
+
+    private static FileInventoryEntry ReadEntry(ref FileSystemEntry entry)
+    {
+        var path = entry.ToFullPath();
+        if ((entry.Attributes & FileAttributes.ReparsePoint) == 0)
+            return new(path, entry.Length, entry.LastWriteTimeUtc.UtcTicks);
+
+        return FileCacheHashService.TryReadFileMetadata(new FileInfo(path), out var target)
+            ? new(path, target.Length, target.LastModifiedTicks)
+            : new(path, -1, 0);
     }
 }

@@ -1,21 +1,14 @@
+using LightlessSync.FileCache;
 using System.Collections.Concurrent;
 
 namespace LightlessSync.Services;
 
 /// <summary> tracks processed asset output paths and keeps stale entries cleaned </summary>
-internal sealed class ProcessedAssetPathTracker
+internal sealed class ProcessedAssetPathTracker(Func<string, bool> ownsPath)
 {
     private static readonly Func<string, bool> DefaultPathExists = File.Exists;
 
     private readonly ConcurrentDictionary<string, string> _paths = new(StringComparer.OrdinalIgnoreCase);
-    private readonly string _managedFolderMarker;
-
-    public ProcessedAssetPathTracker(string managedFolderName)
-    {
-        _managedFolderMarker = string.IsNullOrWhiteSpace(managedFolderName)
-            ? string.Empty
-            : $"{Path.DirectorySeparatorChar}{managedFolderName}{Path.DirectorySeparatorChar}";
-    }
 
     public void Track(string hash, string path)
     {
@@ -25,16 +18,6 @@ internal sealed class ProcessedAssetPathTracker
         }
 
         _paths[hash] = normalized;
-    }
-
-    public bool Contains(string hash)
-    {
-        if (string.IsNullOrWhiteSpace(hash))
-        {
-            return false;
-        }
-
-        return _paths.ContainsKey(hash);
     }
 
     public void Remove(string hash)
@@ -128,9 +111,8 @@ internal sealed class ProcessedAssetPathTracker
             return false;
         }
 
-        var hadTrackedPath = _paths.TryRemove(hash, out var trackedPath);
-        var candidatePath = hadTrackedPath ? trackedPath : discoverPath();
-        if (!TryNormalizeManagedPath(candidatePath, out var normalized))
+        if ((!_paths.TryRemove(hash, out var tracked) || !TryNormalizeManagedPath(tracked, out var normalized))
+            && !TryNormalizeManagedPath(discoverPath(), out normalized))
         {
             return false;
         }
@@ -145,19 +127,7 @@ internal sealed class ProcessedAssetPathTracker
 
     private bool TryNormalizeManagedPath(string? path, out string normalized)
     {
-        normalized = string.Empty;
-        if (string.IsNullOrWhiteSpace(path) || string.IsNullOrEmpty(_managedFolderMarker))
-        {
-            return false;
-        }
-
-        var normalizedPath = path.Replace(Path.AltDirectorySeparatorChar, Path.DirectorySeparatorChar);
-        if (!normalizedPath.Contains(_managedFolderMarker, StringComparison.OrdinalIgnoreCase))
-        {
-            return false;
-        }
-
-        normalized = normalizedPath;
-        return true;
+        normalized = FileCacheKey.NormalizeResolvedPath(path);
+        return normalized.Length != 0 && ownsPath(normalized);
     }
 }

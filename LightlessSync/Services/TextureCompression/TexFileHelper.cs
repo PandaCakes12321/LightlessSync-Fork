@@ -1,6 +1,8 @@
-using System.Runtime.InteropServices;
+using LightlessSync.FileCache;
+using LightlessSync.Utils;
 using Lumina.Data.Files;
 using OtterTex;
+using System.Runtime.InteropServices;
 
 namespace LightlessSync.Services.TextureCompression;
 
@@ -49,25 +51,32 @@ internal static class TexFileHelper
     }
 
     public static bool IsValidBc7TexFile(string path)
-    {
-        try
-        {
-            using var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete, bufferSize: 1);
-            return TryReadValidHeader(stream, out var header)
-                && header.Format == TexFile.TextureFormat.BC7;
-        }
-        catch
-        {
-            return false;
-        }
-    }
+        => TryReadValidHeader(path, out var header) && header.Format == TexFile.TextureFormat.BC7;
 
     public static bool IsValidTexFile(string path)
+        => TryReadValidHeader(path, out _);
+
+    private static bool TryReadValidHeader(string path, out TexFile.TexHeader header)
     {
+        header = default;
         try
         {
-            using var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete, bufferSize: 1);
-            return TryReadValidHeader(stream, out _);
+            using var file = CachePathUtils.OpenExistingForRead(path);
+            if (file is null)
+                return false;
+
+            long length = RandomAccess.GetLength(file);
+            if (length < HeaderSize)
+                return false;
+            Span<byte> bytes = stackalloc byte[HeaderSize];
+            for (int offset = 0; offset < bytes.Length;)
+            {
+                int read = RandomAccess.Read(file, bytes[offset..], offset);
+                if (read == 0)
+                    return false;
+                offset += read;
+            }
+            return ValidateHeader(MemoryMarshal.Read<TexFile.TexHeader>(bytes), length, out header);
         }
         catch
         {
@@ -80,31 +89,30 @@ internal static class TexFileHelper
         header = default;
         try
         {
-            if (!TryReadHeaderMetadata(stream, out var parsed, out var meta))
-            {
-                return false;
-            }
-
-            Span<uint> mipOffsets = stackalloc uint[MaxSupportedMipLevels];
-            Span<int> mipSizes = stackalloc int[MaxSupportedMipLevels];
-            var mipCount = ComputeMipLayout(stream.Length, parsed, meta, mipOffsets, mipSizes);
-            if (mipCount <= 0
-                || meta.Width <= 0
-                || meta.Height <= 0
-                || (meta.Format.IsCompressed()
-                    && !TextureCompressionCapabilities.SupportsBlockCompressedDimensions(meta.Width, meta.Height))
-                || !HasCompleteMipChain(stream.Length, parsed.MipCount, mipCount, mipOffsets, mipSizes))
-            {
-                return false;
-            }
-
-            header = parsed;
-            return true;
+            stream.Position = 0;
+            return ValidateHeader(ReadHeader(stream), stream.Length, out header);
         }
         catch
         {
             return false;
         }
+    }
+
+    private static bool ValidateHeader(in TexFile.TexHeader parsed, long length, out TexFile.TexHeader header)
+    {
+        header = default;
+        if (!TryReadHeaderMetadata(parsed, out var meta) || meta.Width <= 0 || meta.Height <= 0)
+            return false;
+
+        Span<uint> offsets = stackalloc uint[MaxSupportedMipLevels];
+        Span<int> sizes = stackalloc int[MaxSupportedMipLevels];
+        int count = ComputeMipLayout(length, parsed, meta, offsets, sizes, out bool compressed);
+        if ((compressed && !TextureCompressionCapabilities.SupportsBlockCompressedDimensions(meta.Width, meta.Height))
+            || !HasCompleteMipChain(length, parsed.MipCount, count, offsets, sizes))
+            return false;
+
+        header = parsed;
+        return true;
     }
 
     private static bool HasCompleteMipChain(long totalLength, int declaredMipCount, int mipCount,
@@ -219,14 +227,18 @@ internal static class TexFileHelper
         GC.KeepAlive(image);
     }
 
-    public static void SaveBc7(string path, Xubc7NativeModule.Xubc7Bc7Buffer buffer)
+    public static string? SaveBc7(string path, Xubc7NativeModule.Xubc7Bc7Buffer buffer)
     {
         var header = BuildBc7Header(buffer);
         var mode = File.Exists(path) ? FileMode.Truncate : FileMode.CreateNew;
-        using var stream = new FileStream(path, mode, FileAccess.Write, FileShare.Read);
-        using var writer = new BinaryWriter(stream);
+        using var stream = new FileStream(path, mode, FileAccess.ReadWrite, FileShare.Read);
+        using var digest = FileGenerationIdentityReader.TryRead(stream.SafeFileHandle, out _)
+            ? null : new Blake3.Blake3Stream(stream, false);
+        using var writer = new BinaryWriter((Stream?)digest ?? stream, System.Text.Encoding.UTF8, leaveOpen: true);
         WriteHeader(writer, header);
         writer.Write(buffer.Pixels);
+        GC.KeepAlive(buffer);
+        return digest?.ComputeHash().ToString();
     }
 
     public static void WarmRuntimeBackends()
@@ -328,7 +340,7 @@ internal static class TexFileHelper
             }
             var mipOffsets = new uint[MaxSupportedMipLevels];
             var mipSizes = new int[MaxSupportedMipLevels];
-            var mipCount = ComputeMipLayout(stream.Length, header, meta, mipOffsets, mipSizes);
+            var mipCount = ComputeMipLayout(stream.Length, header, meta, mipOffsets, mipSizes, out _);
             if (mipCount <= 0)
             {
                 return false;
@@ -356,7 +368,7 @@ internal static class TexFileHelper
                 return false;
             var offsets = new uint[MaxSupportedMipLevels];
             var sizes = new int[MaxSupportedMipLevels];
-            int count = ComputeMipLayout(length, header, meta, offsets, sizes);
+            int count = ComputeMipLayout(length, header, meta, offsets, sizes, out _);
             if (!HasCompleteMipChain(length, header.MipCount, count, offsets, sizes))
                 return false;
             layout = new TexLayout(header, meta, count, offsets, sizes);
@@ -458,12 +470,15 @@ internal static class TexFileHelper
         in TexFile.TexHeader header,
         in TexMeta meta,
         Span<uint> mipOffsets,
-        Span<int> mipSizes)
+        Span<int> mipSizes,
+        out bool isCompressed)
     {
         var width = Math.Max(meta.Width, 1);
         var height = Math.Max(meta.Height, 1);
-        var isCompressed = meta.Format.IsCompressed();
-        var bitsPerPixel = meta.Format.BitsPerPixel();
+        // BC7 uses 16 bytes per 4x4 block.
+        var isBc7 = meta.Format == DXGIFormat.BC7UNorm;
+        isCompressed = isBc7 || meta.Format.IsCompressed();
+        var bitsPerPixel = isBc7 ? 8 : meta.Format.BitsPerPixel();
         var bytesPerBlock = isCompressed ? bitsPerPixel * 16 / 8 : 0;
 
         long expectedOffset = HeaderSize;

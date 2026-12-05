@@ -1,3 +1,5 @@
+using LightlessSync.API.Routes;
+using System.Net;
 using System.Net.Http.Headers;
 
 namespace LightlessSync.WebAPI.Files;
@@ -35,6 +37,18 @@ public static class DownloadBackoff
         return floor is { } value
             ? JitteredFloor(value, cap)
             : FullJitter(attempt, baseDelay, cap);
+    }
+
+    internal static TimeSpan? OriginRetryAfter(HttpResponseMessage response, TimeSpan fallback, TimeSpan cap)
+    {
+        if (response.StatusCode != HttpStatusCode.TooManyRequests
+            || !response.Headers.TryGetValues(LightlessFiles.RetryScopeResponseHeader, out var scopes))
+            return null;
+        using var values = scopes.GetEnumerator();
+        if (!values.MoveNext() || !string.Equals(values.Current, LightlessFiles.RetryScopeOrigin, StringComparison.Ordinal)
+            || values.MoveNext())
+            return null;
+        return RetryAfter(response.Headers.RetryAfter, cap) ?? fallback;
     }
 
     /// <summary>

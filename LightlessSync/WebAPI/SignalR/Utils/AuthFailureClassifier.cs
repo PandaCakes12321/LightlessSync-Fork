@@ -46,7 +46,7 @@ public static class AuthFailureClassifier
         AuthFailureContext context = AuthFailureContext.AuthenticationEndpoint)
     {
         var authFailure = ExtractAuthFailure(ex);
-        return authFailure ?? FromResponse(ExtractStatus(ex), bodyHint, context);
+        return authFailure ?? FromResponse(ExtractStatus(ex, context), bodyHint, context);
     }
 
     public static AuthFailure FromResponse(HttpStatusCode? status, string? body,
@@ -66,33 +66,31 @@ public static class AuthFailureClassifier
             return new(AuthFailureKind.Transient, status, body) { RetryAfter = TimeSpan.FromSeconds(60) };
         }
 
-        return (status, context) switch
+        var kind = status switch
         {
-            (HttpStatusCode.Unauthorized, AuthFailureContext.SignalRTransport) => new AuthFailure(AuthFailureKind.Transient,
-                status, body),
-            (HttpStatusCode.Forbidden, AuthFailureContext.SignalRTransport) => new AuthFailure(AuthFailureKind.Transient,
-                status, body),
-            (HttpStatusCode.Forbidden, AuthFailureContext.OAuthMaintenanceEndpoint) => new AuthFailure(
-                AuthFailureKind.Transient, status, body),
-            (HttpStatusCode.Unauthorized, _)
-                => new(AuthFailureKind.Invalidate, status, body),
-            (HttpStatusCode.Forbidden, _)
-                => new(AuthFailureKind.Reject, status, body),
-            _ => new(AuthFailureKind.Transient, status, body),
+            HttpStatusCode.Unauthorized when context != AuthFailureContext.SignalRTransport => AuthFailureKind.Invalidate,
+            HttpStatusCode.Forbidden when context is not (AuthFailureContext.SignalRTransport or AuthFailureContext.OAuthMaintenanceEndpoint)
+                => AuthFailureKind.Reject,
+            _ => AuthFailureKind.Transient,
         };
+        return new(kind, status, body);
     }
 
-    private static AuthFailure? ExtractAuthFailure(Exception? ex)
+    internal static AuthFailure? ExtractAuthFailure(Exception? ex)
     {
         while (ex is not null)
         {
             if (ex is ServiceRateLimitException limited)
                 return new AuthFailure(AuthFailureKind.Transient, HttpStatusCode.TooManyRequests, limited.Message)
                     { RetryAfter = limited.RetryAfter };
+
             if (ex is LightlessAuthFailureException auth)
             {
                 return auth.Failure;
             }
+
+            if (ex is AggregateException aggregate)
+                return SelectAggregateFailure(aggregate);
 
             ex = ex.InnerException;
         }
@@ -100,11 +98,54 @@ public static class AuthFailureClassifier
         return null;
     }
 
-    private static HttpStatusCode? ExtractStatus(Exception? ex)
+    private static AuthFailure? SelectAggregateFailure(AggregateException aggregate)
+    {
+        AuthFailure? selected = null;
+        (int Kind, TimeSpan Delay) best = (-1, TimeSpan.Zero);
+        foreach (Exception inner in aggregate.InnerExceptions)
+        {
+            if (ExtractAuthFailure(inner) is not { } failure)
+                continue;
+
+            var priority = (failure.Kind switch
+            {
+                AuthFailureKind.Reject => 3,
+                AuthFailureKind.Invalidate => 2,
+                AuthFailureKind.Transient => 1,
+                _ => 0,
+            }, failure.RetryAfter.GetValueOrDefault());
+
+            if (priority.CompareTo(best) <= 0)
+                continue;
+
+            best = priority;
+            selected = failure;
+        }
+        return selected;
+    }
+
+    private static HttpStatusCode? ExtractStatus(Exception? ex, AuthFailureContext context)
     {
         while (ex is not null)
         {
-            if (ex is HttpRequestException http) return http.StatusCode;
+            if (ex is HttpRequestException { StatusCode: { } status })
+                return status;
+
+            if (ex is AggregateException aggregate)
+            {
+                HttpStatusCode? firstStatus = null;
+                foreach (Exception inner in aggregate.InnerExceptions)
+                {
+                    if (ExtractStatus(inner, context) is not { } innerStatus)
+                        continue;
+
+                    if (context != AuthFailureContext.SignalRTransport
+                        || innerStatus is HttpStatusCode.Unauthorized or HttpStatusCode.Forbidden)
+                        return innerStatus;
+                    firstStatus ??= innerStatus;
+                }
+                return firstStatus;
+            }
             ex = ex.InnerException;
         }
         return null;

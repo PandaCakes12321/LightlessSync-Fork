@@ -75,13 +75,6 @@ namespace LightlessSync.Platform
         }
 
         [StructLayout(LayoutKind.Sequential)]
-        private struct IoStatusBlock
-        {
-            public nint Status;
-            public nuint Information;
-        }
-
-        [StructLayout(LayoutKind.Sequential)]
         private struct WindowsFileSystemAttributes
         {
             public uint Attributes;

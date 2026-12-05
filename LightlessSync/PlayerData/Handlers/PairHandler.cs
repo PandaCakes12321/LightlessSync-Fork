@@ -259,9 +259,8 @@ internal sealed partial class PairHandler : DisposableMediatorSubscriberBase, IP
         PairProcessingLimiter pairProcessingLimiter,
         ServerConfigurationManager serverConfigManager,
         TextureDownscaleService textureDownscaleService,
-        TextureDerivedCacheService textureDerivedCacheService,
         ModelDecimationService modelDecimationService,
-        PairAssetResolutionScheduler assetResolutionScheduler,
+        PairAssetResolver assetResolver,
         PairAssetOptimizationScheduler assetOptimizationScheduler, PapAnimationService papAnimationService,
         PapRebuildArtifactProcessScope papRebuildProcessScope,
         LightlessConfigService configService,
@@ -311,8 +310,6 @@ internal sealed partial class PairHandler : DisposableMediatorSubscriberBase, IP
 
         // pair runtime
         _applyMetricsTracker = new PairApplyMetricsTracker(Logger, GetLogIdentifier(), configService);
-        var assetResolver = new PairAssetResolver(Logger, fileDbManager, _downloadManager, textureDerivedCacheService,
-            _textureDownscaleService, _modelDecimationService, assetResolutionScheduler, configService);
         _animationPolicy = new PairAnimationPolicy(Logger, _papAnimationService, configService, papRebuildProcessScope,
             GetLogIdentifier);
         _pairRedrawManager = new PairRedrawManager(Logger, _ipcManager, _dalamudUtil, redrawEventTracker);

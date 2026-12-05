@@ -15,7 +15,8 @@ internal readonly record struct LocalCaptureActorAttempt(
     LocalCaptureActorAttemptKind Kind,
     ObjectKindSet FullCaptureKinds = default,
     bool CoversPendingBaselineChanges = false,
-    LocalModRefreshRequests ModRefreshRequests = default)
+    LocalModRefreshRequests ModRefreshRequests = default,
+    IReadOnlySet<CharacterFieldIntegration>? DeferredSources = null)
 {
     public bool Started => Kind != LocalCaptureActorAttemptKind.None;
 }
@@ -130,12 +131,12 @@ internal sealed class LocalCaptureActorWorker(
 /// and whether a capture is already running.
 /// </summary>
 internal sealed class LocalCaptureActorState(
-    IEnumerable<LocalCaptureSlot> slots,
+    IEnumerable<CharacterFieldIntegration> sources,
     TimeSpan fullRetryBaseDelay,
     TimeSpan maxFullRetryDelay)
 {
     private readonly Lock _gate = new();
-    private readonly LocalCaptureSlot[] _slots = slots.ToArray();
+    private readonly CharacterFieldIntegration[] _sources = sources.ToArray();
     private readonly int[] _fullRetryAttempts = new int[32];
     private ObjectKindSet _activeFullCaptureKinds;
     private ObjectKindSet _pendingFullCaptureKinds;
@@ -154,7 +155,7 @@ internal sealed class LocalCaptureActorState(
                     return true;
                 }
 
-                return _slots.Any(slot => slot.HasPending);
+                return _sources.Any(source => source.CaptureSlot.HasPending);
             }
         }
     }
@@ -174,23 +175,23 @@ internal sealed class LocalCaptureActorState(
             }
 
             DateTimeOffset? incrementalDueAt = null;
-            foreach (var slot in _slots)
+            var blocksFullCapture = false;
+            foreach (var source in _sources)
             {
-                if (slot.PendingDueAt is not { } slotDueAt ||
-                    incrementalDueAt is { } current && current <= slotDueAt)
-                {
+                if (source.CaptureSlot.PendingCapture is not { } pending)
                     continue;
-                }
 
-                incrementalDueAt = slotDueAt;
+                blocksFullCapture |= source.IsRequiredForFullCapture || !pending.IsRetry;
+                if (incrementalDueAt is null || incrementalDueAt > pending.DueAt)
+                    incrementalDueAt = pending.DueAt;
             }
 
-            if (incrementalDueAt is not null)
-            {
+            if (blocksFullCapture)
                 return incrementalDueAt;
-            }
 
-            return _pendingFullCaptureKinds.IsEmpty ? null : _fullCaptureDueAt;
+            var fullDueAt = _pendingFullCaptureKinds.IsEmpty ? null : _fullCaptureDueAt;
+            return fullDueAt is null || (incrementalDueAt is { } next && next < fullDueAt)
+                ? incrementalDueAt : fullDueAt;
         }
     }
 
@@ -251,10 +252,31 @@ internal sealed class LocalCaptureActorState(
                 return TryBeginFull(now, canCaptureFull, coversPendingBaselineChanges: true);
             }
 
+            if (canCaptureFull && !_pendingFullCaptureKinds.IsEmpty && _fullCaptureDueAt <= now)
+            {
+                HashSet<CharacterFieldIntegration>? deferredSources = null;
+                var blocked = false;
+                foreach (var source in _sources)
+                {
+                    if (source.CaptureSlot.PendingCapture is not { } pending)
+                        continue;
+                    if (source.IsRequiredForFullCapture || !pending.IsRetry)
+                    {
+                        blocked = true;
+                        break;
+                    }
+                    (deferredSources ??= new(ReferenceEqualityComparer.Instance)).Add(source);
+                }
+
+                if (!blocked)
+                    return TryBeginFull(now, true, coversPendingBaselineChanges: false, deferredSources);
+            }
+
             var hasPendingIncremental = false;
             var beganIncremental = false;
-            foreach (var slot in _slots)
+            foreach (var source in _sources)
             {
+                var slot = source.CaptureSlot;
                 hasPendingIncremental |= slot.HasPending;
                 if (canCaptureIncrementally && slot.TryBegin(now))
                 {
@@ -282,9 +304,9 @@ internal sealed class LocalCaptureActorState(
 
     public void AbandonIncremental(DateTimeOffset now)
     {
-        foreach (var slot in _slots)
+        foreach (var source in _sources)
         {
-            slot.CompleteActive(now, forceRetry: true);
+            source.CaptureSlot.CompleteActive(now, forceRetry: true);
         }
 
         CompleteIncremental();
@@ -300,9 +322,9 @@ internal sealed class LocalCaptureActorState(
 
         if (attempt.CoversPendingBaselineChanges)
         {
-            foreach (var slot in _slots)
+            foreach (var source in _sources)
             {
-                slot.CompleteBaseline(now, succeeded);
+                source.CaptureSlot.CompleteBaseline(now, succeeded);
             }
         }
 
@@ -342,7 +364,7 @@ internal sealed class LocalCaptureActorState(
     }
 
     private LocalCaptureActorAttempt TryBeginFull(DateTimeOffset now, bool canCaptureFull,
-        bool coversPendingBaselineChanges)
+        bool coversPendingBaselineChanges, IReadOnlySet<CharacterFieldIntegration>? deferredSources = null)
     {
         if (!canCaptureFull || _pendingFullCaptureKinds.IsEmpty || (_fullCaptureDueAt is { } dueAt && dueAt > now))
         {
@@ -356,14 +378,14 @@ internal sealed class LocalCaptureActorState(
 
         if (coversPendingBaselineChanges)
         {
-            foreach (var slot in _slots)
+            foreach (var source in _sources)
             {
-                slot.TryBegin(now, ignoreDebounce: true);
+                source.CaptureSlot.TryBegin(now, ignoreDebounce: true);
             }
         }
 
         return new LocalCaptureActorAttempt(LocalCaptureActorAttemptKind.Full, _activeFullCaptureKinds,
-            coversPendingBaselineChanges, TakeModRefreshRequestsUnderLock());
+            coversPendingBaselineChanges, TakeModRefreshRequestsUnderLock(), deferredSources);
     }
 
     private void MoveFullDueEarlier(DateTimeOffset candidate)

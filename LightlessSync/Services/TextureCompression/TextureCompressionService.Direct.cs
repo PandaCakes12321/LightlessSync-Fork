@@ -1,55 +1,11 @@
 using LightlessSync.Interop.Ipc;
 using Microsoft.Extensions.Logging;
 using OtterTex;
-using Penumbra.Api.Enums;
 
 namespace LightlessSync.Services.TextureCompression;
 
 public sealed partial class TextureCompressionService
 {
-    private async Task<bool> TryRunDirectConversionAsync(
-        TextureCompressionRequest request,
-        TextureType targetType,
-        DXGIFormat targetFormat,
-        int total,
-        int completedBefore,
-        IProgress<TextureConversionProgress>? progress,
-        CancellationToken token,
-        bool includeMipMaps,
-        bool allowPenumbraMutation)
-    {
-        var primaryPath = request.PrimaryFilePath;
-        if (!string.Equals(Path.GetExtension(primaryPath), ".tex", StringComparison.OrdinalIgnoreCase))
-        {
-            return false;
-        }
-
-        var displayJob = new TextureConversionJob(
-            primaryPath,
-            primaryPath,
-            targetType,
-            IncludeMipMaps: includeMipMaps,
-            request.DuplicateFilePaths);
-
-        progress?.Report(new TextureConversionProgress(completedBefore, total, displayJob));
-
-        if (!await TryCompressTextureFileToFileAsync(
-                primaryPath,
-                displayJob.OutputFile,
-                targetFormat,
-                includeMipMaps,
-                token,
-                allowPenumbraMutation).ConfigureAwait(false))
-        {
-            return false;
-        }
-
-        CopyDuplicateTargets(displayJob.OutputFile, displayJob.DuplicateTargets, allowPenumbraMutation);
-        UpdateFileCache(displayJob, allowPenumbraMutation);
-        progress?.Report(new TextureConversionProgress(completedBefore + 1, total, displayJob));
-        return true;
-    }
-
     internal async Task<bool> TryCompressTextureFileToFileAsync(
         string inputPath,
         string outputPath,

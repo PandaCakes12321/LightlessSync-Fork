@@ -4,6 +4,7 @@ using Dalamud.Interface.Colors;
 using Dalamud.Interface.Utility;
 using Dalamud.Interface.Utility.Raii;
 using LightlessSync.FileCache;
+using LightlessSync.LightlessConfiguration;
 using LightlessSync.UI.Style;
 using System.Numerics;
 using static LightlessSync.UI.Style.SetupWidgets;
@@ -15,36 +16,39 @@ namespace LightlessSync.UI
         private bool _folderDialogOpen;
         private int _folderSelectionId;
         private bool _scanRequested;
-        private bool _cacheFolderExists;
         private bool _penumbraReady;
-        private DateTime _nextStorageCheck;
+        private long _nextPenumbraCheck;
         private bool SelectingCacheFolder => _folderDialogOpen || _cacheFolderSelection.IsChecking;
-        private bool StorageReady => _configService.Current.AcceptedAgreement && _configService.Current.InitialScanComplete && _cacheFolderExists;
 
-        private void RefreshStoragePaths()
+        private bool VerifyStorage()
         {
-            if (DateTime.UtcNow < _nextStorageCheck) return;
-            _nextStorageCheck = DateTime.UtcNow.AddSeconds(1);
-            _cacheFolderExists = Directory.Exists(_configService.Current.CacheFolder);
-            _penumbraReady = _uiShared.HasValidPenumbraModPath;
+            var config = _configService.Current;
+            string folder = config.CacheFolder;
+            bool exists = Directory.Exists(folder);
+            _configService.CacheDirectory.Record(folder, exists);
+            return exists && config.HasConfiguredStorage();
         }
 
-        private void DrawStorage()
+        private void DrawStorage(bool folderExists)
         {
-            RefreshStoragePaths();
+            long now = Environment.TickCount64;
+            if (now >= _nextPenumbraCheck)
+            {
+                _nextPenumbraCheck = now + 1000;
+                _penumbraReady = _uiShared.HasValidPenumbraModPath;
+            }
             _widgets.Heading("File storage");
             UiSharedService.TextWrapped("Choose a dedicated cache folder for files downloaded through Lightless.");
             Section("Cache folder");
             SetupWarning("Keep cache and Penumbra mod folders separate; never put either inside the other.", SetupStyle.Negative);
             SetupWarning("Keep the cache near the drive root.", SetupStyle.Warning);
             SetupWarning("Use an internal SSD. HDDs and external drives are strongly discouraged: they can cause slow loading and stuttering.", SetupStyle.Warning);
-            CompleteFolderSelection();
             string folder = _configService.Current.CacheFolder;
             float browseWidth = ImGuiHelpers.GetButtonSize("Browse...").X;
             ImGui.SetNextItemWidth(MathF.Max(1, ImGui.GetContentRegionAvail().X - browseWidth - ImGui.GetStyle().ItemSpacing.X));
             ImGui.InputTextWithHint("##cache-folder", "Choose an empty folder", ref folder, 1024, ImGuiInputTextFlags.ReadOnly);
             ImGui.SameLine();
-            using (ImRaii.Disabled(SelectingCacheFolder || (_cacheMonitor.LightlessWatcher is not null && _cacheFolderExists) || _cacheMonitor.HasPendingScan))
+            using (ImRaii.Disabled(SelectingCacheFolder || (_cacheMonitor.LightlessWatcher is not null && folderExists) || _cacheMonitor.HasPendingScan))
             {
                 if (ImGui.Button("Browse..."))
                 {
@@ -64,7 +68,7 @@ namespace LightlessSync.UI
                 UiSharedService.AttachToolTip("The cache is being monitored. You can change its location later in Storage settings.");
             if (_cacheFolderSelection.IsChecking) Note("Checking the folder...");
             else if (_cacheFolderSelection.Error is { } folderError) UiSharedService.ColorTextWrapped(folderError, ImGuiColors.DalamudRed);
-            else UiSharedService.TextWrapped(_cacheFolderExists || string.IsNullOrEmpty(folder)
+            else UiSharedService.TextWrapped(folderExists || string.IsNullOrEmpty(folder)
                 ? "Use a new, empty folder. Keep it outside the game folder and OneDrive."
                 : "The cache folder is no longer available. Choose another folder to continue.");
 
@@ -148,7 +152,7 @@ namespace LightlessSync.UI
             UiSharedService.ColorText(status, paused || complete || failed ? statusColor : PopupSurfaceStyle.Muted);
             string scanAction = failed ? "Retry scan" : complete ? "Scan again" : "Scan mods";
             ImGui.SameLine(MathF.Max(ImGui.GetCursorPosX(), ImGui.GetWindowContentRegionMax().X - ImGuiHelpers.GetButtonSize(scanAction).X));
-            using (ImRaii.Disabled(running || SelectingCacheFolder || !_cacheFolderExists || !_penumbraReady))
+            using (ImRaii.Disabled(running || SelectingCacheFolder || !folderExists || !_penumbraReady))
             {
                 if (ImGui.Button(scanAction))
                 {
@@ -182,13 +186,6 @@ namespace LightlessSync.UI
             ImGui.SetCursorScreenPos(new Vector2(start.X + 20 * ImGuiHelpers.GlobalScale, start.Y));
             using (ImRaii.PushIndent(20 * ImGuiHelpers.GlobalScale))
                 UiSharedService.ColorTextWrapped(text, color);
-        }
-
-        private void CompleteFolderSelection()
-        {
-            if (!_cacheFolderSelection.TryComplete(out _)) return;
-            _cacheFolderExists = true;
-            _scanRequested = false;
         }
     }
 }

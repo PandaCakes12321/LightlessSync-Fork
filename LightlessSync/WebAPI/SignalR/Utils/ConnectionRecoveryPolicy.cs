@@ -90,40 +90,33 @@ namespace LightlessSync.WebAPI.SignalR.Utils
             };
         }
 
-        public static TokenRefreshFailureAction GetTokenRefreshFailureAction(Exception exception,
+        public static TokenRefreshFailureAction GetTokenRefreshFailureAction(AuthFailure? verifiedFailure,
             DateTime acknowledgedValidTo, DateTime utcNow)
         {
-            if (exception is not LightlessAuthFailureException authFailure)
+            return verifiedFailure switch
             {
-                return GetTransientRefreshFailureAction(acknowledgedValidTo, utcNow);
-            }
-
-            return authFailure.Failure.Kind switch
-            {
-                AuthFailureKind.Transient when authFailure.Failure.Status == HttpStatusCode.Conflict
+                { Kind: AuthFailureKind.Transient, Status: HttpStatusCode.Conflict }
                     => TokenRefreshFailureAction.Reconnect,
-                AuthFailureKind.Reject => TokenRefreshFailureAction.StopForbidden,
-                AuthFailureKind.Invalidate => TokenRefreshFailureAction.StopUnauthorized,
-                _ => GetTransientRefreshFailureAction(acknowledgedValidTo, utcNow)
+                { Kind: AuthFailureKind.Reject } => TokenRefreshFailureAction.StopForbidden,
+                { Kind: AuthFailureKind.Invalidate } => TokenRefreshFailureAction.StopUnauthorized,
+                _ => CanKeepAccessToken(acknowledgedValidTo, utcNow)
+                    ? TokenRefreshFailureAction.KeepConnection : TokenRefreshFailureAction.Reconnect
             };
         }
 
-        public static TokenRefreshFailureAction GetHubRefreshFailureAction(HttpStatusCode? status,
+        public static TokenRefreshFailureAction GetHubRefreshFailureAction(AuthFailure failure,
             DateTime acknowledgedValidTo, DateTime utcNow)
         {
-            if (status is { } response &&
+            if (failure.Kind == AuthFailureKind.Transient && failure.Status is { } response &&
                 (((int)response is >= 400 and < 500 &&
                   response is not HttpStatusCode.RequestTimeout and not HttpStatusCode.TooManyRequests) ||
                  response == HttpStatusCode.NotImplemented))
                 return TokenRefreshFailureAction.Reconnect;
 
-            return GetTransientRefreshFailureAction(acknowledgedValidTo, utcNow);
+            return GetTokenRefreshFailureAction(failure, acknowledgedValidTo, utcNow);
         }
 
-        private static TokenRefreshFailureAction GetTransientRefreshFailureAction(DateTime acknowledgedValidTo,
-            DateTime utcNow)
-            => acknowledgedValidTo > utcNow + ConnectionRefreshSafetyWindow
-                ? TokenRefreshFailureAction.KeepConnection
-                : TokenRefreshFailureAction.Reconnect;
+        internal static bool CanKeepAccessToken(DateTime validTo, DateTime utcNow)
+            => validTo > utcNow + ConnectionRefreshSafetyWindow;
     }
 }

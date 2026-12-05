@@ -50,6 +50,9 @@ public sealed class UiService : DisposableMediatorSubscriberBase
         _profileManager = profileManager;
         _disposeToken = _disposeCts.Token;
 
+        Mediator.Subscribe<OpenMainUiMessage>(this, _ => ToggleMainUi());
+        Mediator.Subscribe<OpenSettingsUiMessage>(this, _ => ToggleUi());
+
         _uiBuilder.DisableGposeUiHide = true;
         foreach (var window in windows)
         {
@@ -162,18 +165,23 @@ public sealed class UiService : DisposableMediatorSubscriberBase
 
     public void ToggleMainUi()
     {
-        if (_lightlessConfigService.Current.HasValidSetup())
+        if (!OpenSetupIfRequired())
             Mediator.Publish(new UiToggleMessage(typeof(CompactUi)));
-        else
-            Mediator.Publish(new UiToggleMessage(typeof(IntroUi)));
     }
 
     public void ToggleUi()
     {
-        if (_lightlessConfigService.Current.HasValidSetup())
+        if (!OpenSetupIfRequired())
             Mediator.Publish(new UiToggleMessage(typeof(SettingsUi)));
-        else
-            Mediator.Publish(new UiToggleMessage(typeof(IntroUi)));
+    }
+
+    internal bool OpenSetupIfRequired()
+    {
+        if (_lightlessConfigService.Current.HasValidSetup())
+            return false;
+
+        Mediator.Publish(new SwitchToIntroUiMessage());
+        return true;
     }
 
     protected override void Dispose(bool disposing)

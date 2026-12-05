@@ -10,7 +10,7 @@ internal abstract class CharacterFieldIntegration(IReadOnlyList<CharacterFieldDe
     public abstract string DisplayName { get; }
 
     /// <summary>
-    /// The capture slot for this integration. PlayerDataFactory pulls data from these slots;
+    /// The capture slot for this integration. LocalCapturePipeline pulls data from these slots;
     /// CacheCreationService schedules and settles the surrounding capture attempt.
     ///
     /// This is how integrations end up sending data into the capture system, ultimately.

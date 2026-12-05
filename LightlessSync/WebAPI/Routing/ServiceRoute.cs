@@ -16,7 +16,7 @@ namespace LightlessSync.WebAPI.Routing
         {
             if (!ServerConfigurationMaintenance.TryGetHttpBaseUri(serviceUri, out Uri? origin))
                 throw new InvalidOperationException("Current server URI is invalid");
-            ServiceUri = serviceUri;
+            ServiceUri = serviceUri.Trim().TrimEnd('/');
             ServiceOrigin = origin;
             BaseUri = baseUri ?? origin;
             GatewayId = gatewayId;
@@ -24,6 +24,13 @@ namespace LightlessSync.WebAPI.Routing
         }
 
         public static ServiceRoute Direct(string serviceUri) => new(serviceUri);
+
+        internal void ValidateService(string serviceUri)
+        {
+            if (!string.Equals(ServiceUri, serviceUri, StringComparison.OrdinalIgnoreCase)
+                && (!ServerConfigurationMaintenance.TryGetHttpBaseUri(serviceUri, out var origin) || origin != ServiceOrigin))
+                throw new InvalidOperationException("Authentication route belongs to a different service");
+        }
 
         public Uri ResolveService(Uri uri)
         {

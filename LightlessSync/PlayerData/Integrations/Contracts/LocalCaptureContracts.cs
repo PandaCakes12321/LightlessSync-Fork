@@ -27,27 +27,19 @@ internal abstract class LocalCaptureSlot(int debounceMilliseconds)
     private bool _activeCoveredByFull;
     private bool _active;
     private bool _retryActive;
+    private bool _pendingIsRetry;
 
     private int DebounceMilliseconds { get; } = debounceMilliseconds;
 
-    internal bool HasPending
-    {
-        get
-        {
-            lock (Gate)
-            {
-                return HasPendingUnderLock;
-            }
-        }
-    }
+    internal bool HasPending => PendingCapture.HasValue;
 
-    internal DateTimeOffset? PendingDueAt
+    internal (DateTimeOffset DueAt, bool IsRetry)? PendingCapture
     {
         get
         {
             lock (Gate)
             {
-                return HasPendingUnderLock ? _dueAt : null;
+                return HasPendingUnderLock ? (_dueAt, _pendingIsRetry) : null;
             }
         }
     }
@@ -86,6 +78,7 @@ internal abstract class LocalCaptureSlot(int debounceMilliseconds)
 
             MovePendingToActiveUnderLock();
             HasPendingUnderLock = false;
+            _pendingIsRetry = false;
             _active = true;
             _activeCoveredByFull = false;
             _retryActive = false;
@@ -140,7 +133,7 @@ internal abstract class LocalCaptureSlot(int debounceMilliseconds)
 
             if (forceRetry || _retryActive)
             {
-                RequeueActiveUnderLock(now.AddMilliseconds(DebounceMilliseconds));
+                RequeueActiveUnderLock(now.AddMilliseconds(DebounceMilliseconds), isRetry: true);
             }
 
             FinishActiveUnderLock();
@@ -158,16 +151,19 @@ internal abstract class LocalCaptureSlot(int debounceMilliseconds)
 
             if (!succeeded || !_activeCoveredByFull)
             {
-                RequeueActiveUnderLock(succeeded ? null : now.AddMilliseconds(DebounceMilliseconds));
+                RequeueActiveUnderLock(succeeded ? null : now.AddMilliseconds(DebounceMilliseconds), isRetry: false);
             }
 
             FinishActiveUnderLock();
         }
     }
 
-    private void RequeueActiveUnderLock(DateTimeOffset? retryAt)
+    private void RequeueActiveUnderLock(DateTimeOffset? retryAt, bool isRetry)
     {
+        var hadPending = HasPendingUnderLock;
         MergeActiveIntoPendingUnderLock();
+        if (!hadPending)
+            _pendingIsRetry = isRetry;
         HasPendingUnderLock = true;
         if (retryAt is { } dueAt && _dueAt < dueAt)
         {
@@ -186,6 +182,7 @@ internal abstract class LocalCaptureSlot(int debounceMilliseconds)
     protected void MarkPendingUnderLock(DateTimeOffset now)
     {
         HasPendingUnderLock = true;
+        _pendingIsRetry = false;
         _dueAt = now.AddMilliseconds(DebounceMilliseconds);
     }
 
@@ -687,7 +684,7 @@ internal readonly struct LocalFullCaptureResult(
     public IReadOnlyDictionary<ObjectKind, LocalModCaptureSidecar> ModSidecars { get; } = modSidecars;
 
     /// <summary>
-    /// Sources that were successfully captured. Failed sources remain eligible for future capture.
+    /// Sources that were successfully captured. Failed or deferred sources retain their pending work.
     /// </summary>
     public ImmutableArray<CharacterFieldIntegration> SuccessfulSources { get; } =
         successfulSources?.ToImmutableArray() ?? [];
@@ -727,7 +724,7 @@ internal sealed class LocalModCaptureSidecar(
                 .Distinct(StringComparer.Ordinal)
                 .Order(StringComparer.Ordinal)
         ]))
-        .OrderBy(static replacement => replacement.ResolvedPath, StringComparer.OrdinalIgnoreCase)
+        .OrderBy(static replacement => replacement.ResolvedPath, StringComparer.Ordinal)
         .ThenBy(static replacement => replacement.Hash, StringComparer.OrdinalIgnoreCase)
         .ThenBy(static replacement => string.Join('\0', replacement.GamePaths), StringComparer.Ordinal)
         .ToImmutableArray();
@@ -750,7 +747,7 @@ internal sealed class LocalModCaptureSidecar(
                                          replacement.GamePaths.Any(path => !string.Equals(path, replacement.ResolvedPath,
                                              StringComparison.OrdinalIgnoreCase)))
             .OrderBy(static replacement => replacement.Hash, StringComparer.OrdinalIgnoreCase)
-            .ThenBy(static replacement => replacement.ResolvedPath, StringComparer.OrdinalIgnoreCase)
+            .ThenBy(static replacement => replacement.ResolvedPath, StringComparer.Ordinal)
             .Select(static replacement => new LocalFileReplacementData(
                 replacement.Hash, replacement.ResolvedPath, [.. replacement.GamePaths]))
             .ToList();
@@ -762,6 +759,7 @@ internal sealed class LocalModCaptureSidecar(
             ToFileReplacement(replacement).ToFileReplacementDto()));
     }
 
+    /// <summary> Compares content hashes, exact physical paths and normalized game mappings. </summary>
     public bool PhysicalStateEquals(LocalModCaptureSidecar other)
     {
         if (PhysicalReplacements.Length != other.PhysicalReplacements.Length)
@@ -774,7 +772,7 @@ internal sealed class LocalModCaptureSidecar(
             var left = PhysicalReplacements[index];
             var right = other.PhysicalReplacements[index];
             if (!string.Equals(left.Hash, right.Hash, StringComparison.OrdinalIgnoreCase) ||
-                !string.Equals(left.ResolvedPath, right.ResolvedPath, StringComparison.OrdinalIgnoreCase) ||
+                !string.Equals(left.ResolvedPath, right.ResolvedPath, StringComparison.Ordinal) ||
                 !left.GamePaths.SequenceEqual(right.GamePaths))
             {
                 return false;

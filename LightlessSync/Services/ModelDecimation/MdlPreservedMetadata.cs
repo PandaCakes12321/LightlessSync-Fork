@@ -15,19 +15,24 @@ namespace LightlessSync.Services.ModelDecimation
         private static readonly UTF8Encoding NameEncoding = new(false, true);
 
         public static bool TryRead(byte[] source, out MdlFile model, out MdlPreservedMetadata metadata, out string? reason)
-            => TryRead(source, true, out model, out metadata, out reason);
+            => TryRead(source, true, out model, out metadata, out _, out reason);
 
         public static bool TryValidate(byte[] source, out string? reason)
-            => TryRead(source, false, out _, out _, out reason);
+            => TryValidate(source, out _, out reason);
 
-        private static bool TryRead(byte[] source, bool includeGeometry, out MdlFile model, out MdlPreservedMetadata metadata, out string? reason)
+        public static bool TryValidate(byte[] source, out MdlValidationRanges ranges, out string? reason)
+            => TryRead(source, false, out _, out _, out ranges, out reason);
+
+        private static bool TryRead(byte[] source, bool includeGeometry, out MdlFile model, out MdlPreservedMetadata metadata,
+            out MdlValidationRanges ranges, out string? reason)
         {
             model = null!;
             metadata = null!;
             reason = null;
+            ranges = new MdlValidationRanges(Math.Min(source.Length, (int)MdlFile.FileHeaderSize), 0, 0);
             try
             {
-                metadata = Read(source, includeGeometry, out model);
+                metadata = Read(source, includeGeometry, out model, ref ranges);
                 return true;
             }
             catch (Exception ex) when (ex is InvalidDataException or IOException or ArgumentException or OverflowException or IndexOutOfRangeException)
@@ -38,7 +43,7 @@ namespace LightlessSync.Services.ModelDecimation
             }
         }
 
-        private static MdlPreservedMetadata Read(byte[] source, bool includeGeometry, out MdlFile model)
+        private static MdlPreservedMetadata Read(byte[] source, bool includeGeometry, out MdlFile model, ref MdlValidationRanges ranges)
         {
             if (source.Length < MdlFile.FileHeaderSize)
                 throw new InvalidDataException("The model file header is incomplete.");
@@ -53,6 +58,7 @@ namespace LightlessSync.Services.ModelDecimation
                 || metadataEnd > source.Length || runtimeSize < 8)
                 throw new InvalidDataException("The model metadata range is invalid.");
 
+            ranges = ranges with { PrefixLength = (int)metadataEnd };
             int runtimeOffset = checked((int)(MdlFile.FileHeaderSize + stackSize));
             ReadOnlySpan<byte> runtime = source.AsSpan(runtimeOffset, (int)runtimeSize);
             if (!MdlRuntimeTables.TryRead(runtime, out MdlRuntimeTables tables))
@@ -108,7 +114,7 @@ namespace LightlessSync.Services.ModelDecimation
                     throw new InvalidDataException("A mesh references an invalid material index.");
             }
             ReadOnlySpan<byte> geometry = source.AsSpan((int)metadataEnd);
-            ValidateGeometry(model, geometry);
+            ValidateGeometry(model, geometry, ref ranges);
 
             model.Materials = names;
             model.Attributes = attributes;
@@ -181,7 +187,7 @@ namespace LightlessSync.Services.ModelDecimation
             return names;
         }
 
-        private static void ValidateGeometry(MdlFile model, ReadOnlySpan<byte> geometry)
+        private static void ValidateGeometry(MdlFile model, ReadOnlySpan<byte> geometry, ref MdlValidationRanges ranges)
         {
             long vertexBytes = model.VertexBufferSize[0];
             long indexBytes = model.IndexBufferSize[0];
@@ -194,6 +200,7 @@ namespace LightlessSync.Services.ModelDecimation
                 || model.IndexOffset[0] + indexBytes > geometry.Length)
                 throw new InvalidDataException("The model buffer range is outside the file.");
 
+            ranges = ranges with { IndexOffset = checked(ranges.PrefixLength + (int)model.IndexOffset[0]), IndexLength = (int)indexBytes };
             foreach (MeshStruct mesh in model.Meshes)
             {
                 if (mesh.VertexStreamCount > 3 || mesh.VertexCount != 0 && mesh.VertexStreamCount == 0)
@@ -240,4 +247,6 @@ namespace LightlessSync.Services.ModelDecimation
             return name;
         }
     }
+
+    internal readonly record struct MdlValidationRanges(int PrefixLength, int IndexOffset, int IndexLength);
 }

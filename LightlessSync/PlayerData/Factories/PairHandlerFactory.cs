@@ -18,9 +18,9 @@ using Microsoft.Extensions.Logging;
 
 namespace LightlessSync.PlayerData.Factories;
 
-public sealed class PairHandlerFactory
+internal sealed class PairHandlerFactory
 {
-    private readonly ILoggerFactory _loggerFactory;
+    private readonly ILogger<PairHandler> _logger;
     private readonly LightlessMediator _mediator;
     private readonly GameObjectHandlerFactory _gameObjectHandlerFactory;
     private readonly IpcManager _ipcManager;
@@ -37,9 +37,8 @@ public sealed class PairHandlerFactory
     private readonly PairProcessingLimiter _pairProcessingLimiter;
     private readonly ServerConfigurationManager _serverConfigManager;
     private readonly TextureDownscaleService _textureDownscaleService;
-    private readonly TextureDerivedCacheService _textureDerivedCacheService;
     private readonly ModelDecimationService _modelDecimationService;
-    private readonly PairAssetResolutionScheduler _assetResolutionScheduler;
+    private readonly PairAssetResolver _assetResolver;
     private readonly PairAssetOptimizationScheduler _assetOptimizationScheduler;
     private readonly PapAnimationService _papAnimationService;
     private readonly PapRebuildArtifactProcessScope _papRebuildProcessScope;
@@ -54,7 +53,7 @@ public sealed class PairHandlerFactory
     private readonly PairIntegrationCleanupFactory _integrationCleanupFactory;
     private readonly CharacterSyncAlgebra _characterSyncAlgebra;
 
-    internal PairHandlerFactory(
+    public PairHandlerFactory(
         ILoggerFactory loggerFactory,
         LightlessMediator mediator,
         GameObjectHandlerFactory gameObjectHandlerFactory,
@@ -72,9 +71,8 @@ public sealed class PairHandlerFactory
         PairProcessingLimiter pairProcessingLimiter,
         ServerConfigurationManager serverConfigManager,
         TextureDownscaleService textureDownscaleService,
-        TextureDerivedCacheService textureDerivedCacheService,
         ModelDecimationService modelDecimationService,
-        PairAssetResolutionScheduler assetResolutionScheduler,
+        PairAssetResolver assetResolver,
         PairAssetOptimizationScheduler assetOptimizationScheduler, PapAnimationService papAnimationService,
         PapRebuildArtifactProcessScope papRebuildProcessScope,
         LightlessConfigService configService,
@@ -84,7 +82,7 @@ public sealed class PairHandlerFactory
         PulsarIntegration pulsarIntegration, PairIntegrationApplyRunner integrationApplyRunner,
         PairIntegrationCleanupFactory integrationCleanupFactory, CharacterSyncAlgebra characterSyncAlgebra)
     {
-        _loggerFactory = loggerFactory;
+        _logger = loggerFactory.CreateLogger<PairHandler>();
         _mediator = mediator;
         _gameObjectHandlerFactory = gameObjectHandlerFactory;
         _ipcManager = ipcManager;
@@ -101,9 +99,8 @@ public sealed class PairHandlerFactory
         _pairProcessingLimiter = pairProcessingLimiter;
         _serverConfigManager = serverConfigManager;
         _textureDownscaleService = textureDownscaleService;
-        _textureDerivedCacheService = textureDerivedCacheService;
         _modelDecimationService = modelDecimationService;
-        _assetResolutionScheduler = assetResolutionScheduler;
+        _assetResolver = assetResolver;
         _assetOptimizationScheduler = assetOptimizationScheduler;
         _papAnimationService = papAnimationService;
         _papRebuildProcessScope = papRebuildProcessScope;
@@ -127,7 +124,7 @@ public sealed class PairHandlerFactory
         }
 
         return new PairHandler(
-            _loggerFactory.CreateLogger<PairHandler>(),
+            _logger,
             _mediator,
             pair,
             _gameObjectHandlerFactory,
@@ -145,9 +142,8 @@ public sealed class PairHandlerFactory
             _pairProcessingLimiter,
             _serverConfigManager,
             _textureDownscaleService,
-            _textureDerivedCacheService,
             _modelDecimationService,
-            _assetResolutionScheduler,
+            _assetResolver,
             _assetOptimizationScheduler, _papAnimationService, _papRebuildProcessScope,
             _configService,
             _blacklistService,

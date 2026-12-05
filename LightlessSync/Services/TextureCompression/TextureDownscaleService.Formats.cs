@@ -1,4 +1,3 @@
-using LightlessSync.FileCache;
 using LightlessSync.LightlessConfiguration.Configurations;
 using LightlessSync.Utils;
 using Lumina.Data.Files;
@@ -187,7 +186,6 @@ public sealed partial class TextureDownscaleService
         var key = outputKey.StartsWith(Xubc7TextureCacheKey.GetOptimizedPrefix(hash), StringComparison.OrdinalIgnoreCase) ? outputKey : hash;
         _downscaledPaths.Track(key, destination);
         _sizeCache.InvalidateHash(hash);
-        _fileCacheManager.ReportCachePathAddedOrUpdated(destination);
         if (outputChanged)
         {
             _outputVersions.AddOrUpdate(hash, 1, static (_, version) => version + 1);
@@ -198,100 +196,8 @@ public sealed partial class TextureDownscaleService
             _logger.LogTrace("Reusing optimized texture {Hash} -> {Path}", hash, destination);
         }
 
-        if (preserveOriginal)
-        {
-            return;
-        }
-
-        var performanceConfig = _playerPerformanceConfigService.Current;
-        if (performanceConfig.KeepOriginalTextureFiles)
-        {
-            return;
-        }
-
-        if (string.Equals(sourcePath, destination, StringComparison.OrdinalIgnoreCase))
-        {
-            return;
-        }
-
-        if (!TryReplaceCacheEntryWithDownscaled(hash, sourcePath, destination))
-        {
-            return;
-        }
-
-        _fileCacheManager.TryDeleteCacheFile(sourcePath);
-    }
-
-    private bool TryReplaceCacheEntryWithDownscaled(string hash, string sourcePath, string destination)
-    {
-        try
-        {
-            var cacheEntry = _fileCacheManager.GetFileCacheByHash(hash);
-            if (cacheEntry is null || !cacheEntry.IsCacheEntry)
-            {
-                return File.Exists(sourcePath) ? false : true;
-            }
-
-            var cacheFolder = _configService.Current.CacheFolder;
-            if (string.IsNullOrEmpty(cacheFolder))
-            {
-                return false;
-            }
-
-            if (!CachePathUtils.IsCacheManagedPath(destination, cacheFolder))
-            {
-                return false;
-            }
-
-            var info = new FileInfo(destination);
-            if (!info.Exists)
-            {
-                return false;
-            }
-
-            var originalSize = cacheEntry.Size.GetValueOrDefault();
-            if (originalSize <= 0 && !string.IsNullOrWhiteSpace(sourcePath) && File.Exists(sourcePath))
-            {
-                originalSize = new FileInfo(sourcePath).Length;
-            }
-
-            if (originalSize <= 0)
-            {
-                originalSize = info.Length;
-            }
-
-            var relative = Path.GetRelativePath(cacheFolder, destination)
-                .Replace(Path.AltDirectorySeparatorChar, Path.DirectorySeparatorChar);
-            var sanitizedRelative = relative.TrimStart(Path.DirectorySeparatorChar);
-            var prefixed = Path.Combine(FileCacheManager.CachePrefix, sanitizedRelative);
-
-            var replacement = new FileCacheEntity(
-                hash,
-                prefixed,
-                info.LastWriteTimeUtc.Ticks,
-                originalSize,
-                cacheEntry.CompressedSize,
-                contentHash: Crypto.ComputeFileHash(destination, Crypto.DetectAlgo(hash)));
-            replacement.SetResolvedFilePath(destination);
-
-            if (!string.Equals(cacheEntry.PrefixedFilePath, prefixed, StringComparison.OrdinalIgnoreCase))
-            {
-                _fileCacheManager.RemoveHashedFile(cacheEntry.Hash, cacheEntry.PrefixedFilePath, removeDerivedFiles: false);
-            }
-
-            _fileCacheManager.RefreshFileMetadata(replacement, computeProperties: false);
-            _fileCacheManager.UpdateSizeInfo(hash, original: originalSize);
-            _fileCacheManager.RequestCheckpoint();
-
-            _logger.LogTrace("Replaced cache entry for texture {Hash} to downscaled path {Path}", hash, destination);
-            return true;
-        }
-        catch (Exception ex)
-        {
-            _logger.LogTrace(ex, "Failed to replace cache entry for texture {Hash}", hash);
-            _fileCacheManager.ReportCacheInventoryDirty();
-            return false;
-        }
+        _fileCacheManager.RegisterOptimizedFile(hash, sourcePath, destination,
+            preserveOriginal || _playerPerformanceConfigService.Current.KeepOriginalTextureFiles);
     }
 
     private string? GetExistingDownscaledPath(string hash)
@@ -302,7 +208,7 @@ public sealed partial class TextureDownscaleService
 
     private string GetDownscaledDirectory()
     {
-        var directory = Path.Combine(_configService.Current.CacheFolder, "downscaled");
+        var directory = Path.Combine(_configService.Current.CacheFolder, FolderName);
         if (!Directory.Exists(directory))
         {
             try

@@ -117,7 +117,11 @@ internal sealed class PairOutboundDistributionCoordinator : IDisposable
         _observations.ObservationChanged += QueueObservation;
         _sessionSource.Subscribe(QueueConnectionSession);
 
-        QueueObservation(_observations.CaptureObservation());
+        // Keep the initial read ordered with live observations.
+        lock (_commandLock)
+        {
+            QueueObservation(_observations.CaptureObservation());
+        }
         RecipientsChanged();
         shutdownParticipants.Register(ShutdownAsync);
     }
@@ -393,7 +397,7 @@ internal sealed class PairOutboundDistributionCoordinator : IDisposable
             return true;
         }
 
-        if (_prepared is not { } prepared || !IsFullyPrepared(prepared, desired))
+        if (_prepared is not { } prepared || !_syncAlgebra.IsComplete(prepared.Projection))
         {
             return false;
         }
@@ -506,76 +510,50 @@ internal sealed class PairOutboundDistributionCoordinator : IDisposable
         return true;
     }
 
-    private bool IsFullyPrepared(PreparedState prepared, CharacterSyncSnapshot desired)
-    {
-        return prepared.Source.SemanticallyEquals(_syncAlgebra.CreatePatch(desired, _syncAlgebra.Fields)) &&
-               _syncAlgebra.IsComplete(prepared.Projection);
-    }
-
     private SendPlan? CreateSendPlan(PreparedState prepared)
     {
         var projection = _syncAlgebra.MaterializeComplete(prepared.Projection);
-        List<UserData> fullRecipients = [];
+        List<UserData>? fullRecipients = null;
+        SendPlan? delta = null;
+        CharacterSyncSnapshot? lastBaseline = null;
+        ImmutableArray<CharacterFieldKey> fields = [];
+        PairOutboundDispatchPlan dispatch = default;
         foreach (var (uid, recipient) in _eligible)
         {
             if (!_asserted.TryGetValue(uid, out var asserted))
             {
-                fullRecipients.Add(recipient.User);
+                (fullRecipients ??= []).Add(recipient.User);
                 continue;
             }
 
-            var fields = _syncAlgebra.GetChangedFields(asserted, projection);
+            if (!ReferenceEquals(asserted, lastBaseline))
+            {
+                lastBaseline = asserted;
+                fields = _syncAlgebra.GetChangedFields(asserted, projection);
+                dispatch = fields.IsEmpty ? default : _dispatchRules.ResolveDispatchPlan(fields);
+            }
+
             if (fields.IsEmpty)
             {
                 continue;
             }
 
-            var route = _dispatchRules.ResolveDispatchPlan(fields);
-            if (!recipient.SupportsDeltaUpdates || route.Route == PairOutboundRoute.Full)
+            if (!recipient.SupportsDeltaUpdates || dispatch.Route == PairOutboundRoute.Full)
             {
-                fullRecipients.Add(recipient.User);
+                (fullRecipients ??= []).Add(recipient.User);
             }
-        }
-
-        if (fullRecipients.Count > 0)
-        {
-            return new SendPlan(projection, PairOutboundRoute.Full, _syncAlgebra.Fields, fullRecipients, false);
-        }
-
-        foreach (var (firstUid, firstRecipient) in _eligible)
-        {
-            if (!TryGetDeltaBaseline(firstUid, firstRecipient, out var firstAsserted))
+            else if (fullRecipients is null)
             {
-                continue;
-            }
-
-            var fields = _syncAlgebra.GetChangedFields(firstAsserted, projection);
-            if (fields.IsEmpty)
-            {
-                continue;
-            }
-
-            var dispatch = _dispatchRules.ResolveDispatchPlan(fields);
-            List<UserData> recipients = [firstRecipient.User];
-            foreach (var (uid, recipient) in _eligible)
-            {
-                if (string.Equals(uid, firstUid, StringComparison.Ordinal) ||
-                    !TryGetDeltaBaseline(uid, recipient, out var asserted))
+                delta ??= new SendPlan(projection, dispatch.Route, fields, [], dispatch.HasManipulationChanges);
+                if (delta.Fields.AsSpan().SequenceEqual(fields.AsSpan()))
                 {
-                    continue;
-                }
-
-                var candidateFields = _syncAlgebra.GetChangedFields(asserted, projection);
-                if (candidateFields.SequenceEqual(fields))
-                {
-                    recipients.Add(recipient.User);
+                    delta.Recipients.Add(recipient.User);
                 }
             }
-
-            return new SendPlan(projection, dispatch.Route, fields, recipients, dispatch.HasManipulationChanges);
         }
 
-        return null;
+        return fullRecipients is null ? delta :
+            new SendPlan(projection, PairOutboundRoute.Full, _syncAlgebra.Fields, fullRecipients, false);
     }
 
     private async Task<bool> ExecuteSendAsync(ApiConnectionSession session, SendPlan plan,
@@ -642,18 +620,6 @@ internal sealed class PairOutboundDistributionCoordinator : IDisposable
     private List<UserData> CurrentRecipientUsers()
     {
         return _eligible.Values.Select(static recipient => recipient.User).ToList();
-    }
-
-    private bool TryGetDeltaBaseline(string uid, PairOutboundRecipientState recipient, out CharacterSyncSnapshot asserted)
-    {
-        if (recipient.SupportsDeltaUpdates && _asserted.TryGetValue(uid, out var baseline))
-        {
-            asserted = baseline;
-            return true;
-        }
-
-        asserted = null!;
-        return false;
     }
 
     private static bool IsOperationCancellation(ApiConnectionSession session, CancellationToken actorCancellation)

@@ -72,7 +72,7 @@ public sealed partial class TextureDownscaleService
 
             sourcePath = mutableSourcePath;
             if (capturedOutput.HasValue
-                && (!TextureDerivedCacheService.TryGetOutputPolicy(hash, sourcePath, out var sourcePolicy)
+                && (!TextureDerivedCacheService.TryGetOutputPolicy(hash, sourcePath, _configService.Current.CacheFolder, out var sourcePolicy)
                     || sourcePolicy != capturedOutput.Value.SourcePolicy))
             {
                 _logger.LogDebug("Skipping downscale for {Hash}; captured XUBC7 source is no longer available", hash);

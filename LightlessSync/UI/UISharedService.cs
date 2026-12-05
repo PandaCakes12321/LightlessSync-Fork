@@ -167,7 +167,7 @@ public partial class UiSharedService : DisposableMediatorSubscriberBase
     public bool EditTrackerPosition { get; set; }
 
     public IFontHandle GameFont { get; init; }
-    public bool HasValidPenumbraModPath => !(_ipcManager.Penumbra.ModDirectory ?? string.Empty).IsNullOrEmpty() && Directory.Exists(_ipcManager.Penumbra.ModDirectory);
+    public bool HasValidPenumbraModPath => Directory.Exists(_ipcManager.Penumbra.ModDirectory);
 
     public IFontHandle IconFont { get; init; }
     public bool IsInGpose => _dalamudUtil.IsInGpose;

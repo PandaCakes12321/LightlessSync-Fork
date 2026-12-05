@@ -2,7 +2,6 @@ using Dalamud.Bindings.ImGui;
 using Dalamud.Game.Command;
 using Dalamud.Plugin.Services;
 using LightlessSync.FileCache;
-using LightlessSync.LightlessConfiguration;
 using LightlessSync.LightlessConfiguration.Models;
 using LightlessSync.Services.Mediator;
 using LightlessSync.Services.ServerConfiguration;
@@ -20,14 +19,14 @@ public sealed class CommandManagerService : IDisposable
     private readonly ApiController _apiController;
     private readonly ICommandManager _commandManager;
     private readonly LightlessMediator _mediator;
-    private readonly LightlessConfigService _lightlessConfigService;
+    private readonly UiService _uiService;
     private readonly PerformanceCollectorService _performanceCollectorService;
     private readonly CacheMonitor _cacheMonitor;
     private readonly ServerConfigurationManager _serverConfigurationManager;
 
     public CommandManagerService(ICommandManager commandManager, PerformanceCollectorService performanceCollectorService,
         ServerConfigurationManager serverConfigurationManager, CacheMonitor periodicFileScanner,
-        ApiController apiController, LightlessMediator mediator, LightlessConfigService lightlessConfigService)
+        ApiController apiController, LightlessMediator mediator, UiService uiService)
     {
         _commandManager = commandManager;
         _performanceCollectorService = performanceCollectorService;
@@ -35,7 +34,7 @@ public sealed class CommandManagerService : IDisposable
         _cacheMonitor = periodicFileScanner;
         _apiController = apiController;
         _mediator = mediator;
-        _lightlessConfigService = lightlessConfigService;
+        _uiService = uiService;
         _commandManager.AddHandler(_longName, new CommandInfo(OnCommand)
         {
             HelpMessage = $"\u2191;"
@@ -63,20 +62,16 @@ public sealed class CommandManagerService : IDisposable
 
     private void OnCommand(string command, string args)
     {
+        if (_uiService.OpenSetupIfRequired())
+            return;
+
         var splitArgs = args.ToLowerInvariant().Trim().Split(" ", StringSplitOptions.RemoveEmptyEntries);
 
         if (splitArgs.Length == 0)
         {
-            // Interpret this as toggling the UI
-            if (_lightlessConfigService.Current.HasValidSetup())
-                _mediator.Publish(new UiToggleMessage(typeof(CompactUi)));
-            else
-                _mediator.Publish(new UiToggleMessage(typeof(IntroUi)));
+            _mediator.Publish(new UiToggleMessage(typeof(CompactUi)));
             return;
         }
-
-        if (!_lightlessConfigService.Current.HasValidSetup())
-            return;
 
         if (string.Equals(splitArgs[0], "toggle", StringComparison.OrdinalIgnoreCase))
         {
@@ -84,6 +79,7 @@ public sealed class CommandManagerService : IDisposable
             {
                 _mediator.Publish(new NotificationMessage("Lightless disconnecting", "Cannot use /toggle while Lightless is still disconnecting",
                     NotificationType.Error));
+                return;
             }
 
             if (_serverConfigurationManager.CurrentServer == null) return;
@@ -95,11 +91,7 @@ public sealed class CommandManagerService : IDisposable
             } : !_serverConfigurationManager.CurrentServer.FullPause;
 
             if (fullPause != _serverConfigurationManager.CurrentServer.FullPause)
-            {
-                _serverConfigurationManager.CurrentServer.FullPause = fullPause;
-                _serverConfigurationManager.Save();
-                _ = _apiController.CreateConnectionsAsync();
-            }
+                _ = _apiController.SetConnectionPausedAsync(fullPause);
         }
         else if (string.Equals(splitArgs[0], "gpose", StringComparison.OrdinalIgnoreCase))
         {

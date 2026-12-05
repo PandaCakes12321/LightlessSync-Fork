@@ -721,7 +721,7 @@ public class NotificationService : DisposableMediatorSubscriberBase, IHostedServ
 
         if (_pairRequestService.RegisterIncomingRequest(msg.HashedCid, msg.Message) is not { } request)
             return;
-        var senderName = string.IsNullOrEmpty(request.DisplayName) ? "Unknown User" : request.DisplayName;
+        var senderName = request.SenderName;
 
         _shownPairRequestNotifications.Add(request.HashedCid);
         ShowPairRequestNotification(

@@ -1,4 +1,5 @@
 using LightlessSync.Interop.Ipc;
+using LightlessSync.Utils;
 using Microsoft.Extensions.Logging;
 using Penumbra.Api.Enums;
 
@@ -20,51 +21,37 @@ public sealed partial class TextureCompressionService
         }
 
         var total = requests.Count;
-        var completed = 0;
         var convertedAny = false;
 
-        foreach (var request in requests)
+        for (int index = 0; index < total; index++)
         {
             token.ThrowIfCancellationRequested();
-            if (!TrySanitizeRequestForMutation(request, allowPenumbraMutation, out var sanitizedRequest))
+            if (!TrySanitizeRequestForMutation(requests[index], allowPenumbraMutation, out var request))
+                continue;
+
+            string path = request.PrimaryFilePath;
+            if (!TextureCompressionCapabilities.TryGetPenumbraTarget(request.Target, path, out var textureType)
+                || !TryGetDxgiTarget(request.Target, out var format))
             {
-                completed++;
+                _logger.LogWarning("Unsupported compression target {Target} requested.", request.Target);
                 continue;
             }
 
-            if (!TextureCompressionCapabilities.TryGetPenumbraTarget(sanitizedRequest.Target, sanitizedRequest.PrimaryFilePath, out var textureType))
+            if (Path.GetExtension(path).Equals(".tex", StringComparison.OrdinalIgnoreCase))
             {
-                _logger.LogWarning("Unsupported compression target {Target} requested.", sanitizedRequest.Target);
-                completed++;
-                continue;
+                var job = new TextureConversionJob(path, path, textureType, includeMipMaps, request.DuplicateFilePaths);
+                progress?.Report(new TextureConversionProgress(index, total, job));
+                if (await TryCompressTextureFileToFileAsync(path, path, format, includeMipMaps, token, allowPenumbraMutation).ConfigureAwait(false))
+                {
+                    _fileCacheManager.RefreshConvertedFile(path, allowPenumbraMutation);
+                    await CopyDuplicateTargetsAsync(job, allowPenumbraMutation, token).ConfigureAwait(false);
+                    progress?.Report(new TextureConversionProgress(index + 1, total, job));
+                    convertedAny = true;
+                    continue;
+                }
             }
 
-            if (!TryGetDxgiTarget(sanitizedRequest.Target, out var targetFormat))
-            {
-                _logger.LogWarning("Unsupported compression target {Target} requested.", sanitizedRequest.Target);
-                completed++;
-                continue;
-            }
-
-            if (await TryRunDirectConversionAsync(
-                    sanitizedRequest,
-                    textureType,
-                    targetFormat,
-                    total,
-                    completed,
-                    progress,
-                    token,
-                    includeMipMaps,
-                    allowPenumbraMutation)
-                .ConfigureAwait(false))
-            {
-                convertedAny = true;
-                completed++;
-                continue;
-            }
-
-            _logger.LogWarning("Automatic conversion failed for {Path}; skipping conversion.", sanitizedRequest.PrimaryFilePath);
-            completed++;
+            _logger.LogWarning("Automatic conversion failed for {Path}; skipping conversion.", path);
         }
 
         if (requestRedraw && convertedAny)
@@ -91,9 +78,10 @@ public sealed partial class TextureCompressionService
         }
 
         var allowedDuplicates = new List<string>(request.DuplicateFilePaths.Count);
+        HashSet<string> seen = new(CachePathUtils.LocalPathComparer) { request.PrimaryFilePath };
         foreach (var duplicate in request.DuplicateFilePaths)
         {
-            if (string.Equals(request.PrimaryFilePath, duplicate, StringComparison.OrdinalIgnoreCase))
+            if (!seen.Add(duplicate))
             {
                 continue;
             }

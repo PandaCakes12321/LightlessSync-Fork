@@ -158,20 +158,18 @@ internal sealed class CharacterSyncPatch(IEnumerable<KeyValuePair<CharacterField
     /// field differs from a present field whose value is empty.
     /// </summary>
     public bool SemanticallyEquals(CharacterSyncPatch other)
+        => _values.Count == other._values.Count && ContainsValuesOf(other);
+
+    internal bool ContainsValuesOf(CharacterSyncPatch other)
     {
         if (ReferenceEquals(this, other))
         {
             return true;
         }
 
-        if (_values.Count != other._values.Count)
+        foreach (var (key, value) in other._values)
         {
-            return false;
-        }
-
-        foreach (var (key, value) in _values)
-        {
-            if (!other._values.TryGetValue(key, out var otherValue) || !value.SemanticallyEquals(otherValue))
+            if (!_values.TryGetValue(key, out var current) || !current.SemanticallyEquals(value))
             {
                 return false;
             }

@@ -5,7 +5,6 @@ using LightlessSync.PlayerData.Pairs;
 using LightlessSync.Services;
 using LightlessSync.Services.Diagnostics;
 using LightlessSync.Services.Diagnostics.Profiling;
-using LightlessSync.Services.Mediator;
 using Microsoft.Extensions.Logging;
 using Penumbra.Api.Enums;
 using Penumbra.Api.IpcSubscribers;
@@ -68,10 +67,9 @@ public readonly record struct PenumbraTemporaryCollectionApplyResult(
 }
 
 public sealed class PenumbraCollections(
-    ILogger logger,
+    IpcServiceBase owner,
     IDalamudPluginInterface pluginInterface,
-    DalamudUtilService dalamudUtil,
-    LightlessMediator mediator) : PenumbraBase(logger, dalamudUtil, mediator)
+    DalamudUtilService dalamudUtil) : PenumbraBase(owner, dalamudUtil)
 {
     private static readonly Encoding StrictUtf8 = new UTF8Encoding(false, true);
     private const int MaxLocalPathCharacters = Utf8GamePath.MaxGamePathLength - 5;

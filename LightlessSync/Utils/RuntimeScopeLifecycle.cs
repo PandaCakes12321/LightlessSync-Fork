@@ -1,3 +1,5 @@
+using System.Runtime.ExceptionServices;
+
 namespace LightlessSync.Utils;
 
 /// <summary>Identifies the service scope launched for the current plugin runtime.</summary>
@@ -76,7 +78,10 @@ internal static class ShutdownSequence
             return;
         }
 
-        throw flattened.Length == 1 ? flattened[0] : new AggregateException(flattened);
+        if (flattened.Length == 1)
+            ExceptionDispatchInfo.Throw(flattened[0]);
+
+        throw new AggregateException(flattened);
     }
 }
 
@@ -342,6 +347,8 @@ internal sealed class RuntimeScopeWorkTracker : IDisposable
         }, out worker);
     }
 
+    public Task CancelWorkAsync() => _shutdownCts.CancelAsync();
+
     public Task ShutdownAsync()
     {
         lock (_stateLock)
@@ -350,7 +357,7 @@ internal sealed class RuntimeScopeWorkTracker : IDisposable
             if (_shutdown is null)
             {
                 var workers = _workers.ToArray();
-                _shutdown = Task.Run(() => ShutdownSequence.RunAsync(() => _shutdownCts.CancelAsync(),
+                _shutdown = Task.Run(() => ShutdownSequence.RunAsync(CancelWorkAsync,
                     () => Task.WhenAll(workers.Select(IgnoreShutdownCancellationAsync))));
             }
 

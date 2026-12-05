@@ -9,7 +9,7 @@ internal sealed class PairApplyChangeSetResolver(CharacterSyncAlgebra characterS
     public PairApplyChangeSet Resolve(CharacterSyncPatch acknowledged, CharacterSyncSnapshot desired,
         PairChangeType selectedTypes, bool forceReplay)
     {
-        var changedFields = new HashSet<CharacterFieldKey>();
+        Dictionary<ObjectKind, PairChangeType> changes = [];
         foreach (var field in characterSyncAlgebra.EnumerateBindings(selectedTypes))
         {
             foreach (var objectKind in field.ObjectKinds)
@@ -20,24 +20,12 @@ internal sealed class PairApplyChangeSetResolver(CharacterSyncAlgebra characterS
                 }
 
                 var key = new CharacterFieldKey(field.Type, objectKind);
-                var changed = !acknowledged.TryGetValue(key, out var acknowledgedValue) ||
-                              !acknowledgedValue.SemanticallyEquals(field.GetValue(desired, objectKind));
-                if (!changed && forceReplay)
+                if (forceReplay || !acknowledged.TryGetValue(key, out var acknowledgedValue) ||
+                    !acknowledgedValue.SemanticallyEquals(field.GetValue(desired, objectKind)))
                 {
-                    changed = true;
-                }
-
-                if (changed)
-                {
-                    changedFields.Add(key);
+                    changes[objectKind] = changes.GetValueOrDefault(objectKind) | field.Type;
                 }
             }
-        }
-
-        Dictionary<ObjectKind, PairChangeType> changes = [];
-        foreach (var field in changedFields)
-        {
-            changes[field.ObjectKind] = changes.GetValueOrDefault(field.ObjectKind) | field.Type;
         }
 
         // Penumbra realizes every object kind through one player-owned collection.

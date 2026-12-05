@@ -1,4 +1,6 @@
 using LightlessSync.FileCache;
+using LightlessSync.Services.ModelDecimation;
+using LightlessSync.Services.TextureCompression;
 
 namespace LightlessSync.Utils;
 
@@ -9,12 +11,9 @@ public static class ManagedAssetPathUtils
 
     public static bool IsCacheManagedAssetPath(string? path, string? cacheFolder, string extension)
     {
-        if (!HasExtension(path, extension))
-        {
-            return false;
-        }
-
-        return CachePathUtils.IsCacheManagedPath(path, cacheFolder);
+        return TryNormalizeExtension(extension, out var suffix)
+            && HasExtension(path, suffix)
+            && CachePathUtils.IsCacheManagedPath(path, cacheFolder);
     }
 
     public static async Task<string?> ResolveMutableManagedPathAsync(
@@ -81,10 +80,10 @@ public static class ManagedAssetPathUtils
         }
     }
 
-    private static bool TryNormalizeExtension(string extension, out string normalizedExtension)
+    internal static bool TryNormalizeExtension(string extension, out string normalizedExtension)
     {
         normalizedExtension = string.Empty;
-        if (string.IsNullOrWhiteSpace(extension))
+        if (string.IsNullOrWhiteSpace(extension) || extension.AsSpan().ContainsAny('\\', '/', ':'))
         {
             return false;
         }
@@ -95,18 +94,28 @@ public static class ManagedAssetPathUtils
         return normalizedExtension.Length > 1;
     }
 
-    private static bool HasExtension(string? path, string extension)
+    internal static bool HasExtension(string? path, string normalizedExtension)
+        => path?.EndsWith(normalizedExtension, StringComparison.OrdinalIgnoreCase) == true;
+
+    internal static bool IsDerivedCachePath(string path, string cacheFolder, string? folderName = null)
+        => FileCacheKey.TryGetPathSuffix(path, cacheFolder, Path.DirectorySeparatorChar, out var suffix, out _)
+            && IsDerivedAssetPath(suffix, folderName);
+
+    internal static bool IsDerivedAssetPath(ReadOnlySpan<char> path, string? folderName = null)
     {
-        if (string.IsNullOrWhiteSpace(path))
+        foreach (Range segment in path.SplitAny("/\\"))
         {
-            return false;
+            if (segment.Start.Value == 0 || segment.End.Value == path.Length)
+                continue;
+            var directory = path[segment];
+            if (folderName is null ? IsDerivedDirectory(directory) : directory.Equals(folderName, StringComparison.OrdinalIgnoreCase))
+                return true;
         }
-
-        if (!TryNormalizeExtension(extension, out var normalizedExtension))
-        {
-            return false;
-        }
-
-        return path.EndsWith(normalizedExtension, StringComparison.OrdinalIgnoreCase);
+        return false;
     }
+
+    internal static bool IsDerivedDirectory(ReadOnlySpan<char> directory)
+        => directory.Equals(TextureDerivedCacheService.Xubc7FolderName, StringComparison.OrdinalIgnoreCase)
+            || directory.Equals(TextureDownscaleService.FolderName, StringComparison.OrdinalIgnoreCase)
+            || directory.Equals(ModelDecimationCache.FolderName, StringComparison.OrdinalIgnoreCase);
 }

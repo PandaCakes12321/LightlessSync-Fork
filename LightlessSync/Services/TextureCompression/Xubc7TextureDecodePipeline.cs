@@ -128,9 +128,9 @@ public sealed class Xubc7TextureDecodePipeline
             if (decoder is null)
                 return Xubc7TextureDecodeResult.Failed("incomplete KTX2 header");
 
-            TexFileHelper.SaveBc7(outputPath, decoder.Output);
+            var outputHash = TexFileHelper.SaveBc7(outputPath, decoder.Output);
             LogDecoded(profile, checked((int)rawSize), outputPath, firstMip);
-            return Xubc7TextureDecodeResult.Success((int)rawSize);
+            return Xubc7TextureDecodeResult.Success((int)rawSize) with { OutputHash = outputHash };
         }
         finally
         {
@@ -230,13 +230,14 @@ public sealed class Xubc7TextureDecodePipeline
             return Xubc7TextureDecodeResult.Failed(failureReason ?? "native transcode failed");
 
         using (bc7)
-            TexFileHelper.SaveBc7(outputTexPath, bc7);
-        return Xubc7TextureDecodeResult.Success(ktx2.Length);
+            return Xubc7TextureDecodeResult.Success(ktx2.Length) with { OutputHash = TexFileHelper.SaveBc7(outputTexPath, bc7) };
     }
 }
 
 public readonly record struct Xubc7TextureDecodeResult(bool Succeeded, int Ktx2Bytes, string? FailureReason)
 {
+    internal string? OutputHash { get; init; }
+
     public static Xubc7TextureDecodeResult Success(int ktx2Bytes)
         => new(true, ktx2Bytes, null);
 

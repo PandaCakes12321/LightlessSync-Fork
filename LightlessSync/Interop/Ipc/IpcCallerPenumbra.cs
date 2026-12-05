@@ -57,10 +57,10 @@ public sealed class IpcCallerPenumbra : IpcServiceBase
             _eventSubscriptions.Push(EnabledChange.Subscriber(pluginInterface, HandlePenumbraEnabledChanged));
             _eventSubscriptions.Push(ModDirectoryChanged.Subscriber(pluginInterface, HandlePenumbraModDirectoryChanged));
             _eventSubscriptions.Push(ModSettingChanged.Subscriber(pluginInterface, HandlePenumbraModSettingChanged));
-            _collections = RegisterInterop(new PenumbraCollections(logger, pluginInterface, dalamudUtil, mediator));
-            _resources = RegisterInterop(new PenumbraResource(logger, pluginInterface, dalamudUtil, mediator));
-            _redraw = RegisterInterop(new PenumbraRedraw(logger, pluginInterface, dalamudUtil, mediator, redrawManager));
-            RegisterInterop(new PenumbraTexture(logger, pluginInterface, dalamudUtil, mediator, _redraw));
+            _collections = RegisterInterop(new PenumbraCollections(this, pluginInterface, dalamudUtil));
+            _resources = RegisterInterop(new PenumbraResource(this, pluginInterface, dalamudUtil, mediator));
+            _redraw = RegisterInterop(new PenumbraRedraw(this, pluginInterface, dalamudUtil, mediator, redrawManager));
+            RegisterInterop(new PenumbraTexture(logger, this, pluginInterface, dalamudUtil, mediator, _redraw));
 
             SubscribeMediatorEvents();
             CheckAPI();

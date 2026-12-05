@@ -1,7 +1,6 @@
 using Dalamud.Hooking;
 using Iced.Intel;
 using LightlessSync.Interop.NativeCode;
-using System.Runtime.InteropServices;
 
 namespace LightlessSync.Services.Animation;
 
@@ -38,29 +37,49 @@ internal sealed partial class SkeletonMappingGuardService
     private readonly List<AsmHook> _samplingHooks = [];
     private volatile bool _samplingCorrectionsEnabled;
 
-    private void EnableSamplingCorrections(CancellationToken token)
+    internal readonly record struct SamplingCorrection(nint Address, byte[] Code, string Name)
+    {
+        public void ValidateHookAddress(nint resolvedAddress)
+        {
+            // These corrections use registers and stack slots from this exact instruction.
+            if (resolvedAddress != Address)
+                throw new InvalidOperationException($"Sampling hook for {Name} resolved outside its verified site");
+        }
+    }
+
+    private List<SamplingCorrection> PrepareSamplingCorrections(CancellationToken token)
+    {
+        ValidateSamplingLayouts();
+        Instruction workerCall = ReadSamplingInstructions(sigScanner.ScanUniqueText(SamplingWorkerSignature, token))[0];
+        if (workerCall.Code != Code.Call_rel32_64)
+            throw new InvalidOperationException("Animation sampling worker call has changed");
+        Instruction[] code = ReadSamplingInstructions((nint)workerCall.NearBranchTarget);
+        nint[] calls = ReferencePosePatches.Select(patch => sigScanner.ScanUniqueText(patch.Signature, token)).ToArray();
+        int mapperOffset = ValidateReferencePoseFrame(code, calls);
+        var corrections = new List<SamplingCorrection>(ReferencePosePatches.Length + TrackMapPatches.Length);
+        for (int i = 0; i < ReferencePosePatches.Length; ++i)
+        {
+            var patch = ReferencePosePatches[i];
+            nint call = calls[i];
+            Instruction instruction = code.Single(instruction => instruction.IP == (ulong)call);
+            if (instruction.NearBranchTarget != (ulong)sigScanner.ScanUniqueText(patch.Callee, token))
+                throw new InvalidOperationException($"Unexpected sampling call for {patch.Name}");
+            corrections.Add(new(call, BuildReferencePoseCorrection(patch.Argument, mapperOffset), patch.Name));
+        }
+        PrepareTrackMapCorrections(corrections, token);
+        return corrections;
+    }
+
+    private void EnableSamplingCorrections(List<SamplingCorrection> corrections)
     {
         try
         {
-            ValidateSamplingLayouts();
-            nint workerCall = ResolveUniqueSamplingAddress(SamplingWorkerSignature, token);
-            if (Marshal.ReadByte(workerCall) != 0xE8)
-                throw new InvalidOperationException("Animation sampling worker call has changed");
-            nint worker = workerCall + 5 + Marshal.ReadInt32(workerCall + 1);
-            Instruction[] code = NativeExecutableCodeMemory.ReadInstructions(worker,
-                sigScanner.Module.BaseAddress + (nint)sigScanner.TextSectionOffset, sigScanner.TextSectionSize);
-            nint[] calls = ReferencePosePatches.Select(patch => ResolveUniqueSamplingAddress(patch.Signature, token)).ToArray();
-            int mapperOffset = ValidateReferencePoseFrame(code, calls);
-            for (int i = 0; i < ReferencePosePatches.Length; ++i)
+            foreach (var correction in corrections)
             {
-                var patch = ReferencePosePatches[i];
-                nint call = calls[i];
-                Instruction instruction = code.Single(instruction => instruction.IP == (ulong)call);
-                if (instruction.NearBranchTarget != (ulong)ResolveUniqueSamplingAddress(patch.Callee, token))
-                    throw new InvalidOperationException($"Unexpected sampling call for {patch.Name}");
-                _samplingHooks.Add(new AsmHook(call, BuildReferencePoseCorrection(patch.Argument, mapperOffset), patch.Name));
+                var hook = new AsmHook(correction.Address, correction.Code, correction.Name);
+                _samplingHooks.Add(hook);
+                correction.ValidateHookAddress(hook.Address);
             }
-            PrepareTrackMapCorrections(token);
             foreach (var hook in _samplingHooks)
                 hook.Enable();
             _samplingCorrectionsEnabled = true;
@@ -72,12 +91,9 @@ internal sealed partial class SkeletonMappingGuardService
         }
     }
 
-    private nint ResolveUniqueSamplingAddress(string signature, CancellationToken token)
-    {
-        nint[] matches = sigScanner.ScanAllText(signature, token).ToArray();
-        return matches.Length == 1 ? matches[0]
-            : throw new InvalidOperationException($"Animation sampling signature returned {matches.Length} matches; expected one");
-    }
+    private Instruction[] ReadSamplingInstructions(nint address)
+        => NativeExecutableCodeMemory.ReadInstructions(address,
+            sigScanner.Module.BaseAddress + (nint)sigScanner.TextSectionOffset, sigScanner.TextSectionSize, sigScanner.TextSectionBase);
 
     internal static int ValidateReferencePoseFrame(Instruction[] code, nint[] calls)
     {

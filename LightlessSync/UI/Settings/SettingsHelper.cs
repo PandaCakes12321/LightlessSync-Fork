@@ -1,14 +1,14 @@
 using Dalamud.Bindings.ImGui;
 using Dalamud.Interface;
+using Dalamud.Interface.Utility;
 using Dalamud.Interface.Utility.Raii;
 using LightlessSync.API.Data.Enum;
-using LightlessSync.API.Dto.Group;
 using LightlessSync.FileCache;
 using LightlessSync.Interop.Ipc;
-using LightlessSync.LightlessConfiguration.Models;
 using LightlessSync.PlayerData.Pairs;
 using LightlessSync.Services.Events;
-using LightlessSync.UI.Style;
+using LightlessSync.UI.FreyjaUI;
+using LightlessSync.WebAPI.Files;
 using Microsoft.Extensions.Logging;
 using System.Globalization;
 using System.Numerics;
@@ -26,53 +26,18 @@ public static class SettingsHelper
             ((color >> 16) & 0xFF) / 255f);
 
     public static uint Vector3ToPackedColor(Vector3 color)
-    {
-        static byte ToByte(float channel)
-        {
-            var scaled = MathF.Round(Math.Clamp(channel, 0f, 1f) * 255.0f);
-            return (byte)Math.Clamp((int)scaled, 0, 255);
-        }
-
-        var r = ToByte(color.X);
-        var g = ToByte(color.Y);
-        var b = ToByte(color.Z);
-        return (uint)(r | (g << 8) | (b << 16));
-    }
+        => PackChannel(color.X) | (PackChannel(color.Y) << 8) | (PackChannel(color.Z) << 16);
 
     public static Vector4 PackedThemeColorToVector4(uint packed)
-        => new(
-            (packed & 0xFF) / 255f,
-            ((packed >> 8) & 0xFF) / 255f,
-            ((packed >> 16) & 0xFF) / 255f,
-            ((packed >> 24) & 0xFF) / 255f);
+        => new(PackedColorToVector3(packed), (packed >> 24) / 255f);
 
     public static uint ThemeVector4ToPackedColor(Vector4 color)
-    {
-        static byte ToByte(float channel)
-        {
-            var scaled = MathF.Round(Math.Clamp(channel, 0f, 1f) * 255.0f);
-            return (byte)Math.Clamp((int)scaled, 0, 255);
-        }
+        => Vector3ToPackedColor(new Vector3(color.X, color.Y, color.Z)) | (PackChannel(color.W) << 24);
 
-        var r = ToByte(color.X);
-        var g = ToByte(color.Y);
-        var b = ToByte(color.Z);
-        var a = ToByte(color.W);
-        return (uint)(r | (g << 8) | (b << 16) | (a << 24));
-    }
+    private static uint PackChannel(float channel)
+        => (uint)Math.Clamp((int)MathF.Round(Math.Clamp(channel, 0f, 1f) * 255f), 0, 255);
 
-    public static DtrEntry.Colors SwapColorChannels(DtrEntry.Colors colors)
-        => new(SwapColorChannels(colors.Foreground), SwapColorChannels(colors.Glow));
-
-    public static uint SwapColorChannels(uint color)
-    {
-        if (color == 0)
-            return 0;
-
-        return ((color & 0xFFu) << 16) | (color & 0xFF00u) | ((color >> 16) & 0xFFu);
-    }
-
-    public static bool DrawDtrColorEditors(ref DtrEntry.Colors colors)
+    public static bool DrawDtrColorEditors(ref DtrColors colors)
     {
         var innerSpacing = ImGui.GetStyle().ItemInnerSpacing.X;
         var foregroundColor = PackedColorToVector3(colors.Foreground);
@@ -94,7 +59,7 @@ public static class SettingsHelper
         return changed;
     }
 
-    public static bool InputDtrColors(string label, ref DtrEntry.Colors colors)
+    public static bool InputDtrColors(string label, ref DtrColors colors)
     {
         using var id = ImRaii.PushId(label);
         var innerSpacing = ImGui.GetStyle().ItemInnerSpacing.X;
@@ -156,6 +121,73 @@ public static class SettingsHelper
     }
 
     public static string FormatBytes(long value) => value < 0 ? "n/a" : UiSharedService.ByteToString(value);
+
+    internal static string FormatSpeedTestResult(FileTransferSpeedTestResult result)
+        => result.Error is { } error ? $"{result.Server}: {error}" : $"{result.Server}: ~{FormatBytesPerSecond(result.BytesPerSecond)}";
+
+    internal static async Task<IReadOnlyList<string>> RunSpeedTestAsync(
+        FileTransferOrchestrator transfers, FileTransferServerList catalog, CancellationToken token)
+    {
+        IReadOnlyList<FileTransferSpeedTestResult> results = await transfers.RunSpeedTestAsync(catalog, token).ConfigureAwait(false);
+        return results.Select(FormatSpeedTestResult).ToArray();
+    }
+
+    internal static FileTransferCatalogSnapshot DrawDownloadServerCatalog(SettingsContext context, float width)
+    {
+        using var group = ImRaii.Group();
+        FileTransferCatalogSnapshot catalog = context.FileTransferOrchestrator.DownloadCatalog;
+        if (width >= 340f * ImGuiHelpers.GlobalScale)
+        {
+            using var padding = ImRaii.PushStyle(ImGuiStyleVar.CellPadding, Vector2.Zero);
+            using var table = ImRaii.Table("##download-catalog", 2,
+                ImGuiTableFlags.SizingStretchProp | ImGuiTableFlags.NoSavedSettings, new Vector2(width, 0));
+            if (table)
+            {
+                float buttonWidth = ActionButton.CalcWidth(FontAwesomeIcon.Sync, "Refresh");
+                ImGui.TableSetupColumn("Availability", ImGuiTableColumnFlags.WidthStretch);
+                ImGui.TableSetupColumn("Refresh", ImGuiTableColumnFlags.WidthFixed, buttonWidth);
+                ImGui.TableNextRow();
+                ImGui.TableNextColumn();
+                ImGui.AlignTextToFramePadding();
+                DrawStatus(ImGui.GetContentRegionAvail().X);
+                ImGui.TableNextColumn();
+                DrawRefresh();
+            }
+        }
+        else
+        {
+            DrawStatus(width);
+            DrawRefresh();
+        }
+        return catalog;
+
+        void DrawStatus(float availableWidth)
+        {
+            using var wrap = ImRaiiScope.TextWrapPos(ImGui.GetCursorPosX() + availableWidth);
+            using var color = ImRaii.PushColor(ImGuiCol.Text, catalog.Error is null
+                ? ImGui.GetStyle().Colors[(int)ImGuiCol.TextDisabled] : UIColors.Get("LightlessYellow"));
+            ImGui.TextUnformatted(FormatDownloadServerStatus(catalog));
+        }
+
+        void DrawRefresh()
+        {
+            using var disabled = ImRaii.Disabled(catalog.Connection is null || catalog.IsLoading);
+            if (!context.UiShared.IconTextButton(FontAwesomeIcon.Sync, "Refresh")) return;
+            context.FileTransferOrchestrator.RefreshDownloadServers();
+            catalog = context.FileTransferOrchestrator.DownloadCatalog;
+        }
+    }
+
+    internal static string FormatDownloadServerStatus(FileTransferCatalogSnapshot catalog)
+    {
+        if (catalog.Connection is null) return "Connect to load available regions and file servers.";
+        if (catalog.IsLoading) return catalog.Servers is null ? "Loading regions and file servers..." : "Updating regions and file servers. Your current choices remain available.";
+        if (catalog.Error is not null) return catalog.Servers is null ? "Could not load file servers. Select Refresh to retry." : "Refresh failed. Showing the last available regions and file servers.";
+        if (catalog.Servers is not { } servers) return "No file servers are available yet.";
+        return servers.SupportsRegionSelection
+            ? $"{servers.Regions.Count} regions / {servers.Servers.Count} file servers"
+            : $"{servers.Servers.Count} file servers. This service does not publish region choices.";
+    }
 
     public static string FormatBytesPerSecond(double value)
     {

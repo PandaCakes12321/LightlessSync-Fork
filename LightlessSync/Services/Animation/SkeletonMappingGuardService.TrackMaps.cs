@@ -1,4 +1,3 @@
-using Dalamud.Hooking;
 using Iced.Intel;
 using LightlessSync.Interop.NativeCode;
 
@@ -76,14 +75,13 @@ internal sealed partial class SkeletonMappingGuardService
                 (lookupFrameLoad, NativeInstructionRule.MemoryDisplacement)], allowNopPadding: true);
     }
 
-    private void PrepareTrackMapCorrections(CancellationToken token)
+    private void PrepareTrackMapCorrections(List<SamplingCorrection> corrections, CancellationToken token)
     {
-        nint scanner = ResolveUniqueSamplingAddress(TrackMapScannerSignature, token);
+        nint scanner = sigScanner.ScanUniqueText(TrackMapScannerSignature, token);
         foreach (var patch in TrackMapPatches)
         {
-            nint match = ResolveUniqueSamplingAddress(patch.Signature, token);
-            Instruction[] code = NativeExecutableCodeMemory.ReadInstructions(match,
-                sigScanner.Module.BaseAddress + (nint)sigScanner.TextSectionOffset, sigScanner.TextSectionSize);
+            nint match = sigScanner.ScanUniqueText(patch.Signature, token);
+            Instruction[] code = ReadSamplingInstructions(match);
             Instruction instruction = FindTrackMapCorrection(code, patch.Read);
             nint address = (nint)instruction.IP;
             if (patch.Read != TrackMapRead.BoneMask)
@@ -92,7 +90,7 @@ internal sealed partial class SkeletonMappingGuardService
                 if (target != scanner)
                     throw new InvalidOperationException("Animation map scan target has changed");
             }
-            _samplingHooks.Add(new AsmHook(address, BuildTrackMapCountCorrection(patch.Read), patch.Name));
+            corrections.Add(new(address, BuildTrackMapCountCorrection(patch.Read), patch.Name));
         }
     }
 

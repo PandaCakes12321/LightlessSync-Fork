@@ -29,8 +29,7 @@ internal static class FileReplacementFormatPolicy
         return !gamePath.EndsWith(".pap", StringComparison.OrdinalIgnoreCase) &&
                !gamePath.EndsWith(".tmb", StringComparison.OrdinalIgnoreCase) &&
                !AssetPathClassifier.IsSoundPath(gamePath) &&
-               (!(gamePath.EndsWith(".avfx", StringComparison.OrdinalIgnoreCase) ||
-                  gamePath.EndsWith(".atex", StringComparison.OrdinalIgnoreCase)) ||
+               (!AssetPathClassifier.IsVfxPath(gamePath) ||
                 gamePath.Contains("/weapon/", StringComparison.OrdinalIgnoreCase) ||
                 gamePath.Contains("/equipment/", StringComparison.OrdinalIgnoreCase));
     }

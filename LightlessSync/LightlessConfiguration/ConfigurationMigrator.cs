@@ -111,7 +111,7 @@ public class ConfigurationMigrator(ILogger<ConfigurationMigrator> logger, Transi
         if (serverConfigService.Current.Version == 1)
         {
             _logger.LogInformation("Migrating Server Config V1 => V2");
-            var centralServer = serverConfigService.Current.ServerStorage.Snapshot.Find(f => f.ServerName.Equals("Follow the light (Central Server EU)", StringComparison.Ordinal));
+            var centralServer = serverConfigService.Current.ServerStorage.Snapshot.Find(f => string.Equals(f.ServerName, "Follow the light (Central Server EU)", StringComparison.Ordinal));
             if (centralServer != null)
             {
                 centralServer.ServerName = ApiController.MainServer;
@@ -144,6 +144,12 @@ public class ConfigurationMigrator(ILogger<ConfigurationMigrator> logger, Transi
             serverConfigService.Save();
         }
 
+        if (MigrateGatewayRouting(serverConfigService.Current))
+        {
+            serverConfigService.Save();
+            _logger.LogInformation("Migrated gateway routing to Automatic with main preferred");
+        }
+
         MigrateTempCollectionConfig(tempCollectionConfigService);
         MigrateAnimationSettings(lightlessConfigService);
         MigrateTransferConcurrencyDefaults(lightlessConfigService);
@@ -154,6 +160,20 @@ public class ConfigurationMigrator(ILogger<ConfigurationMigrator> logger, Transi
         }
         if (MigrateTriangleSort(lightlessConfigService.Current))
             lightlessConfigService.Save();
+    }
+
+    internal static bool MigrateGatewayRouting(ServerConfig config)
+    {
+        if (config.Version >= 4)
+            return false;
+
+        foreach (ServerStorage server in config.ServerStorage)
+        {
+            server.EnableGateways = true;
+            server.PreferredGatewayId = null;
+        }
+        config.Version = 4;
+        return true;
     }
 
     internal static bool MigrateTriangleSort(LightlessConfig config)

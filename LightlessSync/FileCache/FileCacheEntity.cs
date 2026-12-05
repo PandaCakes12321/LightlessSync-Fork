@@ -1,5 +1,6 @@
 ﻿#nullable disable
 
+using LightlessSync.Utils;
 using System.Text.Json.Serialization;
 
 namespace LightlessSync.FileCache;
@@ -8,7 +9,7 @@ public class FileCacheEntity
 {
     private const long NullSize = long.MinValue;
     private long _compressedSize = NullSize;
-    private int _contentHashVerified;
+    private long _verifiedFileLength = NullSize;
     private FileGenerationIdentity _generation;
     private long _lastModifiedDateTicks;
     private string _resolvedFilepath;
@@ -75,6 +76,11 @@ public class FileCacheEntity
     public bool IsCacheEntry => PrefixedFilePath.StartsWith(FileCacheManager.CachePrefix, StringComparison.OrdinalIgnoreCase);
     public bool PreservesLookupHashOnContentChange => IsCacheEntry;
     public string EffectiveContentHash => string.IsNullOrWhiteSpace(ContentHash) ? Hash : ContentHash;
+    internal bool IsWrappedLz4 => PrefixedFilePath.EndsWith(FileCacheManager.WrappedUploadExtension, StringComparison.OrdinalIgnoreCase);
+    internal string IntegrityHash => IsWrappedLz4 && IsCacheEntry ? Hash : EffectiveContentHash;
+    internal bool HasSeparateTransferSize => IsCacheEntry && !string.Equals(Hash, EffectiveContentHash, StringComparison.OrdinalIgnoreCase);
+    internal long? ExpectedFileLength => IsWrappedLz4 && IsCacheEntry ? VerifiedFileLength ?? CompressedSize ?? Size
+        : HasSeparateTransferSize ? VerifiedFileLength : Size ?? VerifiedFileLength;
     public string LookupHash => Hash;
     public string LastModifiedDateTicks
     {
@@ -92,7 +98,16 @@ public class FileCacheEntity
         get => _lastModifiedDateTicks;
         set => _lastModifiedDateTicks = value;
     }
-    internal bool ContentHashVerified => Volatile.Read(ref _contentHashVerified) != 0;
+    internal long? VerifiedFileLength
+    {
+        get
+        {
+            var length = Volatile.Read(ref _verifiedFileLength);
+            return length == NullSize ? null : length;
+        }
+        set => Volatile.Write(ref _verifiedFileLength, value ?? NullSize);
+    }
+    internal bool ContentHashVerified => VerifiedFileLength.HasValue;
     public string PrefixedFilePath { get; init; }
     public string ResolvedFilepath
     {
@@ -108,7 +123,7 @@ public class FileCacheEntity
                 return string.Empty;
             }
 
-            var resolved = FileCacheKey.NormalizePath(
+            var resolved = FileCacheKey.NormalizeResolvedPath(
                 string.Concat(_resolvedPathRoot, PrefixedFilePath.AsSpan(_resolvedPathPrefixLength)));
             Interlocked.CompareExchange(ref _resolvedFilepath, resolved, null);
             return _resolvedFilepath;
@@ -123,7 +138,7 @@ public class FileCacheEntity
 
     public void SetResolvedFilePath(string filePath)
     {
-        var resolved = FileCacheKey.NormalizePath(filePath);
+        var resolved = FileCacheKey.NormalizeResolvedPath(filePath);
         Interlocked.Exchange(ref _resolvedFilepath, resolved);
         _resolvedPathRoot = null;
         _resolvedPathPrefixLength = 0;
@@ -131,9 +146,9 @@ public class FileCacheEntity
 
     internal void SetResolvedPathRoot(string root, int prefixLength)
     {
-        var normalizedRoot = string.IsNullOrEmpty(root) ? null : FileCacheKey.NormalizePath(root);
+        var normalizedRoot = string.IsNullOrEmpty(root) ? null : FileCacheKey.NormalizeResolvedPath(root);
         if (_resolvedPathPrefixLength == prefixLength
-            && string.Equals(_resolvedPathRoot, normalizedRoot, StringComparison.OrdinalIgnoreCase))
+            && string.Equals(_resolvedPathRoot, normalizedRoot, CachePathUtils.LocalPathComparison))
         {
             return;
         }
@@ -142,41 +157,4 @@ public class FileCacheEntity
         _resolvedPathRoot = normalizedRoot;
         Volatile.Write(ref _resolvedFilepath, null);
     }
-
-    internal void MarkContentHashVerified()
-        => Volatile.Write(ref _contentHashVerified, 1);
-
-    internal bool TryAdoptGeneration(FileGenerationSnapshot snapshot)
-    {
-        if (ContentHashVerified
-            || Generation != null
-            || snapshot.Identity is not { IsValid: true } generation
-            || !MatchesMetadata(snapshot))
-        {
-            return false;
-        }
-
-        Generation = generation;
-        MarkContentHashVerified();
-        return true;
-    }
-
-    internal bool TryVerifyLegacyMetadata(FileGenerationSnapshot snapshot)
-    {
-        if (ContentHashVerified || Generation != null || !MatchesMetadata(snapshot))
-        {
-            return false;
-        }
-
-        MarkContentHashVerified();
-        return true;
-    }
-
-    internal void ResetContentHashVerification()
-        => Volatile.Write(ref _contentHashVerified, 0);
-
-    private bool MatchesMetadata(FileGenerationSnapshot snapshot)
-        => Size is { } size
-            && snapshot.Length == size
-            && snapshot.LastModifiedTicks == LastModifiedTicks;
 }

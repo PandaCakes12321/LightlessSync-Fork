@@ -1,6 +1,4 @@
-using LightlessSync.FileCache;
 using LightlessSync.Interop.Ipc;
-using LightlessSync.Utils;
 using Microsoft.Extensions.Logging;
 using OtterTex;
 using System.Numerics;
@@ -238,40 +236,41 @@ public sealed partial class TextureCompressionService
         return Math.Min(MaxTexMipLevels, 1 + BitOperations.Log2((uint)maxDimension));
     }
 
-    private void CopyDuplicateTargets(string sourcePath, IReadOnlyList<string>? duplicateTargets, bool allowPenumbraMutation = false)
+    private async Task CopyDuplicateTargetsAsync(TextureConversionJob job, bool allowPenumbraMutation, CancellationToken token)
     {
-        if (duplicateTargets is not { Count: > 0 })
-        {
+        if (job.DuplicateTargets is not { Count: > 0 } targets)
             return;
-        }
 
-        foreach (var duplicate in duplicateTargets)
+        foreach (var duplicate in targets)
         {
-            if (string.Equals(sourcePath, duplicate, StringComparison.OrdinalIgnoreCase))
-            {
-                continue;
-            }
-
+            token.ThrowIfCancellationRequested();
             if (!_fileCacheManager.CanMutateManagedFilePath(duplicate, allowPenumbraMutation))
             {
-                _logger.LogWarning("Skipping duplicate texture target outside allowed managed roots {Duplicate} for {Path}", duplicate, sourcePath);
+                _logger.LogWarning("Skipping duplicate texture target outside allowed managed roots {Duplicate} for {Path}", duplicate, job.OutputFile);
                 continue;
             }
 
+            string stagingPath = string.Empty;
             try
             {
-                var duplicateDirectory = Path.GetDirectoryName(duplicate);
-                if (!string.IsNullOrEmpty(duplicateDirectory))
-                {
-                    Directory.CreateDirectory(duplicateDirectory);
-                }
-
+                stagingPath = CreateSiblingStagingPath(duplicate, "copy");
+                using var stagingWrite = _fileCacheManager.BeginManagedCacheWrite(stagingPath);
                 using var cacheWrite = _fileCacheManager.BeginManagedCacheWrite(duplicate);
-                File.Copy(sourcePath, duplicate, overwrite: true);
+                File.Copy(job.OutputFile, stagingPath);
+                await CommitStagedOutputAsync(stagingPath, duplicate, token).ConfigureAwait(false);
+                _fileCacheManager.RefreshConvertedFile(duplicate, allowPenumbraMutation);
+            }
+            catch (OperationCanceledException) when (token.IsCancellationRequested)
+            {
+                throw;
             }
             catch (Exception ex)
             {
                 _logger.LogError(ex, "Failed to copy duplicate {Duplicate}", duplicate);
+            }
+            finally
+            {
+                CleanupStagingFile(stagingPath);
             }
         }
     }
@@ -289,136 +288,6 @@ public sealed partial class TextureCompressionService
         };
 
         return format != DXGIFormat.Unknown;
-    }
-
-    private void UpdateFileCache(TextureConversionJob job, bool allowPenumbraMutation = false)
-    {
-        var paths = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
-        {
-            job.OutputFile
-        };
-
-        if (job.DuplicateTargets is { Count: > 0 })
-        {
-            foreach (var duplicate in job.DuplicateTargets)
-            {
-                paths.Add(duplicate);
-            }
-        }
-
-        if (paths.Count == 0)
-        {
-            return;
-        }
-
-        var cacheEntries = _fileCacheManager.GetValidatedFileCachesByPaths(paths.ToArray());
-        foreach (var path in paths)
-        {
-            if (!_fileCacheManager.CanMutateManagedFilePath(path, allowPenumbraMutation))
-            {
-                _logger.LogWarning("Skipping cache refresh for texture path outside allowed managed roots {Path}", path);
-                continue;
-            }
-
-            var hasExpectedHash = TryGetExpectedHashFromPath(path, out var expectedHash);
-            if (!cacheEntries.TryGetValue(path, out var entry) || entry is null)
-            {
-                if (hasExpectedHash)
-                {
-                    entry = TryCreateCacheEntryWithExpectedHash(path, expectedHash);
-                }
-
-                entry ??= _fileCacheManager.CreateFileEntry(path);
-                if (entry is null)
-                {
-                    _logger.LogWarning("Unable to locate cache entry for {Path}; skipping hash refresh", path);
-                    continue;
-                }
-            }
-            else if (hasExpectedHash && entry.IsCacheEntry && !string.Equals(entry.Hash, expectedHash, StringComparison.OrdinalIgnoreCase))
-            {
-                _logger.LogDebug("Fixing cache hash mismatch for {Path}: {Current} -> {Expected}", path, entry.Hash, expectedHash);
-                _fileCacheManager.RemoveHashedFile(entry.Hash, entry.PrefixedFilePath, removeDerivedFiles: false);
-                var corrected = TryCreateCacheEntryWithExpectedHash(path, expectedHash);
-                if (corrected is not null)
-                {
-                    entry = corrected;
-                }
-            }
-
-            try
-            {
-                if (!File.Exists(path))
-                {
-                    _logger.LogDebug("Skipping cache refresh for missing file {Path}", path);
-                    _fileCacheManager.RemoveHashedFile(entry.Hash, entry.PrefixedFilePath, removeDerivedFiles: false);
-                    continue;
-                }
-
-                if (entry.IsCacheEntry)
-                {
-                    var info = new FileInfo(path);
-                    entry.Size = info.Length;
-                    entry.CompressedSize = null;
-                    var hashForAlgo = string.IsNullOrWhiteSpace(entry.ContentHash) ? entry.Hash : entry.ContentHash;
-                    entry.ContentHash = Crypto.ComputeFileHash(path, Crypto.DetectAlgo(hashForAlgo));
-                    entry.LastModifiedTicks = info.LastWriteTimeUtc.Ticks;
-                    _fileCacheManager.RefreshFileMetadata(entry, computeProperties: false);
-                }
-                else
-                {
-                    _fileCacheManager.RefreshFileMetadata(entry);
-                }
-            }
-            catch (Exception ex)
-            {
-                _logger.LogWarning(ex, "Failed to refresh file cache entry for {Path}", path);
-                _fileCacheManager.ReportCacheInventoryDirty();
-            }
-        }
-    }
-
-    private FileCacheEntity? TryCreateCacheEntryWithExpectedHash(string path, string expectedHash)
-    {
-        try
-        {
-            var contentHash = Crypto.ComputeFileHash(path, Crypto.DetectAlgo(expectedHash));
-            return _fileCacheManager.CreateCacheEntryWithKnownHash(path, expectedHash, contentHash);
-        }
-        catch (Exception ex)
-        {
-            _logger.LogDebug(ex, "Falling back to expected-hash cache entry for {Path}", path);
-            return _fileCacheManager.CreateCacheEntryWithKnownHash(path, expectedHash, expectedHash);
-        }
-    }
-
-    private static bool TryGetExpectedHashFromPath(string path, out string hash)
-    {
-        hash = Path.GetFileNameWithoutExtension(path);
-        if (string.IsNullOrWhiteSpace(hash))
-        {
-            return false;
-        }
-
-        if (hash.Length is not (40 or 64))
-        {
-            return false;
-        }
-
-        for (var i = 0; i < hash.Length; i++)
-        {
-            var c = hash[i];
-            var isHex = (c >= '0' && c <= '9')
-                || (c >= 'a' && c <= 'f')
-                || (c >= 'A' && c <= 'F');
-            if (!isHex)
-            {
-                return false;
-            }
-        }
-
-        hash = hash.ToUpperInvariant();
-        return true;
     }
 
     private const int MaxAccessRetries = 10;

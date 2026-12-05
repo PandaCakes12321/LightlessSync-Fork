@@ -51,10 +51,7 @@ namespace LightlessSync.PlayerData.Pairs
             var ownerKey = GetOwnerKey(performanceSubject);
             var priority = GetDownloadPriority(performanceSubject);
             var optimizationPolicy = CaptureOptimizationPolicy(performanceSubject);
-            var originalTextureHashes = CaptureOriginalAssetHashes(
-                plan.DesiredSnapshot, performanceSubject.ShouldUseOriginalTexture);
-            var originalModelHashes = CaptureOriginalAssetHashes(
-                plan.DesiredSnapshot, performanceSubject.ShouldUseOriginalModel);
+            var (originalTextureHashes, originalModelHashes) = CaptureOriginalAssetHashes(plan.DesiredSnapshot, performanceSubject);
 
             var resolutionSession = assetResolver.CreateResolutionSession(applicationBase, plan.DesiredSnapshot,
                 originalTextureHashes, originalModelHashes, optimizationPolicy.OptimizeTextures);
@@ -112,13 +109,12 @@ namespace LightlessSync.PlayerData.Pairs
                         continue;
                     }
 
-                    resolveAttempts++;
                     DownloadPreparationResult preparation;
                     using (OperationTimingProfile.MeasureCurrent("download.prepare"))
                     {
                         preparation = await downloadManager
                             .PrepareDownloadsAsync(handler, pendingReplacements, cachedTransfers, cancellationToken, ownerKey,
-                                optimizationPolicy.OptimizeTextures, originalTextureHashes)
+                                optimizationPolicy.OptimizeTextures, hash => resolutionSession.Groups[hash].RequiresOriginal)
                             .ConfigureAwait(false);
                     }
 
@@ -130,6 +126,11 @@ namespace LightlessSync.PlayerData.Pairs
                         }
                     }
 
+                    if (preparation.Disposition == DownloadPreparationDisposition.ExecuteTransfers
+                        && await assetResolver.TryFindCachedSourcesAsync(resolutionSession, preparation, cancellationToken).ConfigureAwait(false))
+                        continue;
+
+                    resolveAttempts++;
                     if (preparation.Disposition == DownloadPreparationDisposition.ResolvePending)
                     {
                         noProgressAttempts = 0;
@@ -191,7 +192,7 @@ namespace LightlessSync.PlayerData.Pairs
                                 transfers,
                                 cancellationToken,
                                 true, true, ownerKey, priority,
-                                preparation.Xubc7OutputPolicies, preparation.OriginalTextureHashes)
+                                preparation.Assets)
                             .ConfigureAwait(false);
                         await ReleasePreparationAsync().ConfigureAwait(false);
                         if (downloadResult.FailureKind == DownloadExecutionFailureKind.StorageUnavailable)
@@ -378,19 +379,24 @@ namespace LightlessSync.PlayerData.Pairs
             return string.Equals(alias, subject.Ident, StringComparison.Ordinal) ? alias : $"{alias} ({subject.Ident})";
         }
 
-        private static HashSet<string> CaptureOriginalAssetHashes(CharacterSyncSnapshot snapshot,
-            Func<string, bool> shouldUseOriginal)
+        private static (HashSet<string> Textures, HashSet<string> Models) CaptureOriginalAssetHashes(
+            CharacterSyncSnapshot snapshot, IPairPerformanceSubject subject)
         {
-            var result = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-            foreach (var objectKind in PairTrackedObjectKinds.All)
+            HashSet<string> textures = new(StringComparer.OrdinalIgnoreCase);
+            HashSet<string> models = new(StringComparer.OrdinalIgnoreCase);
+            foreach (var kind in PairTrackedObjectKinds.All)
             {
-                result.UnionWith(snapshot.GetFiles(API.Data.Enum.PairChangeType.ModdedPaths, objectKind)
-                    .Where(replacement =>
-                        !string.IsNullOrWhiteSpace(replacement.Hash) && shouldUseOriginal(replacement.Hash))
-                    .Select(static replacement => replacement.Hash));
+                foreach (var file in snapshot.GetFiles(API.Data.Enum.PairChangeType.ModdedPaths, kind))
+                {
+                    if (string.IsNullOrWhiteSpace(file.Hash))
+                        continue;
+                    if (subject.ShouldUseOriginalTexture(file.Hash))
+                        textures.Add(file.Hash);
+                    if (subject.ShouldUseOriginalModel(file.Hash))
+                        models.Add(file.Hash);
+                }
             }
-
-            return result;
+            return (textures, models);
         }
 
         private readonly record struct AssetOptimizationPolicy(

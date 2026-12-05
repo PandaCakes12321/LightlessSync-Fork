@@ -1,15 +1,21 @@
+using LightlessSync.WebAPI.Routing;
 using Microsoft.AspNetCore.SignalR.Client;
 
 namespace LightlessSync.WebAPI.SignalR.Utils;
 
-public sealed class HubRetryPolicy(Action<Exception?> recoverAuthentication, Action connectionUnavailable) : IRetryPolicy
+public sealed class HubRetryPolicy(Action<AuthFailure> recoverAuthentication, Action connectionUnavailable,
+    bool reselectFailedGateway = false) : IRetryPolicy
 {
     public TimeSpan? NextRetryDelay(RetryContext retryContext)
     {
-        recoverAuthentication(retryContext.RetryReason);
         var failure = AuthFailureClassifier.FromException(
             retryContext.RetryReason, context: AuthFailureContext.SignalRTransport);
+        recoverAuthentication(failure);
         if (failure.IsTerminal || failure.ShouldInvalidateOAuthSession)
+            return null;
+
+        if (reselectFailedGateway && retryContext.PreviousRetryCount > 0 && failure.RetryAfter is null
+            && GatewayRouteService.IsRouteFailure(retryContext.RetryReason))
             return null;
 
         if (retryContext.PreviousRetryCount == 3)

@@ -6,12 +6,12 @@ namespace LightlessSync.FileCache
         internal Dictionary<string, object?> GetDiagnosticInfo()
         {
             var now = _timeProvider.GetUtcNow();
-            var penumbraPath = _ipcManager.Penumbra.ModDirectory;
+            var penumbraPath = _penumbra.ModDirectory;
             Dictionary<string, object?> result = new()
             {
                 ["capturedAt"] = now,
                 ["penumbraModDirectory"] = penumbraPath,
-                ["penumbraApiAvailable"] = _ipcManager.Penumbra.APIAvailable,
+                ["penumbraApiAvailable"] = _penumbra.APIAvailable,
                 ["cacheDirectory"] = _configService.Current.CacheFolder,
                 ["initialScanComplete"] = _configService.Current.InitialScanComplete,
                 ["blockCharacterLegacyShpk"] = _configService.Current.BlockCharacterLegacyShpk,
