@@ -358,7 +358,7 @@ internal static class PluginHostFactory
             {
                 EnableMultipleHttp2Connections = true,
                 PooledConnectionLifetime = TimeSpan.FromMinutes(2),
-                ConnectCallback = CreateConnectCallback(sp.GetRequiredService<HappyEyeballsCallback>()),
+                ConnectCallback = ServiceOriginHandler.CreateConnectCallback(sp.GetRequiredService<HappyEyeballsCallback>()),
             };
             var httpClient = new HttpClient(handler)
             {
@@ -373,15 +373,8 @@ internal static class PluginHostFactory
             return httpClient;
         });
 
-        services.AddKeyedSingleton<SocketsHttpHandler>(GatewayDirectory.HttpClientKey, (sp, _) => new()
-        {
-            AllowAutoRedirect = false,
-            UseCookies = false,
-            EnableMultipleHttp2Connections = true,
-            PooledConnectionLifetime = TimeSpan.FromMinutes(2),
-            ConnectTimeout = TimeSpan.FromSeconds(10),
-            ConnectCallback = CreateConnectCallback(sp.GetRequiredService<HappyEyeballsCallback>()),
-        });
+        services.AddKeyedSingleton<SocketsHttpHandler>(GatewayDirectory.HttpClientKey, (sp, _) =>
+            ServiceOriginHandler.CreateTransport(sp.GetRequiredService<HappyEyeballsCallback>()));
         services.AddKeyedSingleton<HttpClient>(GatewayDirectory.HttpClientKey, (sp, _) => CreateServiceHttpClient(sp));
         services.AddKeyedSingleton<HttpClient>(ServerConfigurationManager.TokenPollHttpClientKey, (sp, _) =>
         {
@@ -561,14 +554,6 @@ internal static class PluginHostFactory
         services.AddHostedService(sp => sp.GetRequiredService<PlayerPerformanceService>());
         services.AddHostedService(sp => sp.GetRequiredService<LightFinderNativePlateHandler>());
     }
-
-    // Dalamud's callback has a bug: it never completes if both IPv4/IPv6 are canceled or time out.
-    // This leaks a connection pool thread, and blocks later connections to that host.
-    // This is a workaround for that.
-    private static Func<SocketsHttpConnectionContext, CancellationToken, ValueTask<Stream>> CreateConnectCallback(
-        HappyEyeballsCallback happyEyeballs)
-        => async (context, token) => await happyEyeballs.ConnectCallback(context, token).AsTask()
-            .WaitAsync(token).ConfigureAwait(false);
 
     private static HttpClient CreateServiceHttpClient(IServiceProvider services)
     {

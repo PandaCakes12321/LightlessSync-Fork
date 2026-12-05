@@ -1,3 +1,4 @@
+using Dalamud.Networking.Http;
 using LightlessSync.API.Routing;
 using Microsoft.AspNetCore.Http.Connections.Client;
 using System.Net.WebSockets;
@@ -8,22 +9,47 @@ namespace LightlessSync.WebAPI.Routing
 {
     internal sealed class ServiceOriginHandler(HttpMessageHandler innerHandler, Uri origin) : DelegatingHandler(innerHandler)
     {
-        internal static HttpMessageHandler Protect(HttpMessageHandler handler, Uri origin)
+        internal static SocketsHttpHandler CreateTransport(HappyEyeballsCallback happyEyeballs) => new()
         {
-            HttpMessageHandler transport = handler;
-            while (transport is DelegatingHandler delegating && delegating.InnerHandler is not null)
-                transport = delegating.InnerHandler;
-            if (transport is HttpClientHandler clientHandler)
+            AllowAutoRedirect = false,
+            UseCookies = false,
+            EnableMultipleHttp2Connections = true,
+            PooledConnectionLifetime = TimeSpan.FromMinutes(2),
+            ConnectTimeout = TimeSpan.FromSeconds(10),
+            ConnectCallback = CreateConnectCallback(happyEyeballs),
+        };
+
+        // Dalamud's callback has a bug: it never completes if both IPv4/IPv6 are canceled or time out.
+        // This leaks a connection pool thread, and blocks later connections to that host.
+        // This is a workaround for that.
+        internal static Func<SocketsHttpConnectionContext, CancellationToken, ValueTask<Stream>> CreateConnectCallback(
+            HappyEyeballsCallback happyEyeballs)
+            => (context, token) => WaitForConnectionAsync(happyEyeballs.ConnectCallback(context, token).AsTask(), token);
+
+        internal static async ValueTask<Stream> WaitForConnectionAsync(Task<Stream> connection, CancellationToken token)
+        {
+            try
             {
-                clientHandler.AllowAutoRedirect = false;
-                clientHandler.UseCookies = false;
+                return await connection.WaitAsync(token).ConfigureAwait(false);
             }
-            else if (transport is SocketsHttpHandler socketsHandler)
+            catch (OperationCanceledException) when (token.IsCancellationRequested)
             {
-                socketsHandler.AllowAutoRedirect = false;
-                socketsHandler.UseCookies = false;
+                _ = DisposeAbandonedConnectionAsync(connection);
+                throw;
             }
-            return new ServiceOriginHandler(handler, origin);
+
+            static async Task DisposeAbandonedConnectionAsync(Task<Stream> connection)
+            {
+                try
+                {
+                    var stream = await connection.ConfigureAwait(ConfigureAwaitOptions.ForceYielding);
+                    await stream.DisposeAsync().ConfigureAwait(false);
+                }
+                catch
+                {
+                    // The request is already canceled. Observe any late connection or disposal failure here.
+                }
+            }
         }
 
         internal static async ValueTask<WebSocket> ConnectWebSocketAsync(WebSocketConnectionContext context,
