@@ -1,6 +1,7 @@
 using Dalamud.Interface;
 using Dalamud.Interface.ImGuiFileDialog;
 using Dalamud.Interface.Windowing;
+using Dalamud.Networking.Http;
 using Dalamud.Plugin;
 using Dalamud.Plugin.Services;
 using LightlessSync.FileCache;
@@ -346,31 +347,40 @@ internal static class PluginHostFactory
         services.AddSingleton<NotificationService>();
         services.AddSingleton<ClientEnvironmentAlertService>();
 
+        // Use Dalamud's HappyEyeballs implementation for IPv4/IPv6 compat.
+        // We've had a user report they weren't able to connect to the service because IPv6 was broken
+        // on their network. Turns out, .NET HttpClient doesn't implement HappyEyeballs. :-(
+        services.AddSingleton<HappyEyeballsCallback>();
+
         services.AddSingleton(sp =>
         {
             var handler = new SocketsHttpHandler
             {
                 EnableMultipleHttp2Connections = true,
                 PooledConnectionLifetime = TimeSpan.FromMinutes(2),
+                ConnectCallback = CreateConnectCallback(sp.GetRequiredService<HappyEyeballsCallback>()),
             };
             var httpClient = new HttpClient(handler)
             {
                 // Warning: this doesn't apply to SendAsync for whatever reason,
                 // as documented here: https://learn.microsoft.com/en-us/dotnet/api/system.net.http.httpclient.defaultrequestversion?view=net-10.0
                 // "The DefaultRequestVersion property doesn't apply to the SendAsync method"
-                DefaultRequestVersion = HttpVersion.Version30,
+                // HTTP/3 isn't compatible with our HappyEyeballs ConnectCallback.
+                // Also, at the time of writing, Dalamud disables HTTP/3 in the runtime anyway.
+                DefaultRequestVersion = HttpVersion.Version20,
             };
             httpClient.DefaultRequestHeaders.UserAgent.Add(UserAgent);
             return httpClient;
         });
 
-        services.AddKeyedSingleton<SocketsHttpHandler>(GatewayDirectory.HttpClientKey, (_, _) => new()
+        services.AddKeyedSingleton<SocketsHttpHandler>(GatewayDirectory.HttpClientKey, (sp, _) => new()
         {
             AllowAutoRedirect = false,
             UseCookies = false,
             EnableMultipleHttp2Connections = true,
             PooledConnectionLifetime = TimeSpan.FromMinutes(2),
             ConnectTimeout = TimeSpan.FromSeconds(10),
+            ConnectCallback = CreateConnectCallback(sp.GetRequiredService<HappyEyeballsCallback>()),
         });
         services.AddKeyedSingleton<HttpClient>(GatewayDirectory.HttpClientKey, (sp, _) => CreateServiceHttpClient(sp));
         services.AddKeyedSingleton<HttpClient>(ServerConfigurationManager.TokenPollHttpClientKey, (sp, _) =>
@@ -551,6 +561,14 @@ internal static class PluginHostFactory
         services.AddHostedService(sp => sp.GetRequiredService<PlayerPerformanceService>());
         services.AddHostedService(sp => sp.GetRequiredService<LightFinderNativePlateHandler>());
     }
+
+    // Dalamud's callback has a bug: it never completes if both IPv4/IPv6 are canceled or time out.
+    // This leaks a connection pool thread, and blocks later connections to that host.
+    // This is a workaround for that.
+    private static Func<SocketsHttpConnectionContext, CancellationToken, ValueTask<Stream>> CreateConnectCallback(
+        HappyEyeballsCallback happyEyeballs)
+        => async (context, token) => await happyEyeballs.ConnectCallback(context, token).AsTask()
+            .WaitAsync(token).ConfigureAwait(false);
 
     private static HttpClient CreateServiceHttpClient(IServiceProvider services)
     {
