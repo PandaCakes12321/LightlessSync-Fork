@@ -15,17 +15,16 @@ namespace LightlessSync.Utils
         private const string OptimizedVariantSuffix = ".xubc7-opt-v";
         private const string OptimizedCurrentSuffix = OptimizedVariantSuffix + "2-";
 
-        internal static string GetConvertedKey(string hash, Xubc7TextureOutputPolicy policy)
+        internal static string GetConvertedKey(string normalizedHash, Xubc7TextureOutputPolicy policy)
         {
-            string normalizedHash = FileCacheKey.NormalizeHash(hash);
             if (policy.PreserveFormat)
                 return normalizedHash + PreservedCurrentSuffix + policy.MaxDimension.ToString(CultureInfo.InvariantCulture);
             return policy.IsFull ? normalizedHash
                 : normalizedHash + ConvertedCurrentSuffix + policy.MaxDimension.ToString(CultureInfo.InvariantCulture);
         }
 
-        internal static string GetConvertedVariantPrefix(string hash)
-            => FileCacheKey.NormalizeHash(hash) + ConvertedVariantSuffix;
+        internal static string GetConvertedVariantPrefix(string normalizedHash)
+            => normalizedHash + ConvertedVariantSuffix;
 
         internal static string GetOptimizedKey(string hash, Xubc7TextureOutputPolicy sourcePolicy,
             TextureMapKind kind, int targetDimension)

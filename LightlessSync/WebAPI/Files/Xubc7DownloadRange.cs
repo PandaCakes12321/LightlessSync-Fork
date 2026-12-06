@@ -8,7 +8,7 @@ using System.Security.Cryptography;
 
 namespace LightlessSync.WebAPI.Files
 {
-    internal sealed record Xubc7DownloadRange
+    internal sealed class Xubc7DownloadRange
     {
         internal Xubc7DownloadRange(Xubc7MipArchiveDto archive, Xubc7MipCutoffDto cutoff)
         {
@@ -18,7 +18,6 @@ namespace LightlessSync.WebAPI.Files
 
         internal Xubc7TexturePrefix Prefix { get; }
         private string WireBlake3 { get; }
-        internal Func<Xubc7TextureInput, CancellationToken, Task>? ConsumeBufferedAsync { get; init; }
 
         internal static Xubc7DownloadRange?[]? SelectByRoute(DownloadFileDerivedDto file, Xubc7TextureOutputPolicy policy)
         {

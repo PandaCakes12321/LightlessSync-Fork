@@ -4,14 +4,21 @@ namespace LightlessSync.Utils;
 
 public sealed class TaskRegistry<HandleType> where HandleType : notnull
 {
-    private readonly ConcurrentDictionary<HandleType, Lazy<Task>> _activeTasks = new();
+    private readonly ConcurrentDictionary<HandleType, Lazy<Task>> _activeTasks;
+
+    public TaskRegistry() : this(EqualityComparer<HandleType>.Default) { }
+
+    public TaskRegistry(IEqualityComparer<HandleType> comparer)
+    {
+        _activeTasks = new(comparer);
+    }
 
     public Task GetOrStart(HandleType handle, Func<Task> taskFactory)
     {
         Lazy<Task> entry = _activeTasks.GetOrAdd(handle,
             static (key, state) => state.Registry.CreateEntry(key, state.Factory),
             (Registry: this, Factory: taskFactory));
-        return GetEntryTask(handle, entry);
+        return entry.Value;
     }
 
     public Task<T> GetOrStart<T>(HandleType handle, Func<Task<T>> taskFactory)
@@ -19,14 +26,14 @@ public sealed class TaskRegistry<HandleType> where HandleType : notnull
         Lazy<Task> entry = _activeTasks.GetOrAdd(handle,
             static (key, state) => state.Registry.CreateEntry(key, state.Factory),
             (Registry: this, Factory: taskFactory));
-        return (Task<T>)GetEntryTask(handle, entry);
+        return (Task<T>)entry.Value;
     }
 
     public bool TryGetExisting(HandleType handle, out Task task)
     {
         if (_activeTasks.TryGetValue(handle, out Lazy<Task>? entry))
         {
-            task = GetEntryTask(handle, entry);
+            task = entry.Value;
             if (!task.IsCompleted)
             {
                 return true;
@@ -47,17 +54,6 @@ public sealed class TaskRegistry<HandleType> where HandleType : notnull
         }
 
         return tasks;
-    }
-
-    private Task GetEntryTask(HandleType handle, Lazy<Task> entry)
-    {
-        Task task = entry.Value;
-        if (task.IsCompleted)
-        {
-            _activeTasks.TryRemove(new KeyValuePair<HandleType, Lazy<Task>>(handle, entry));
-        }
-
-        return task;
     }
 
     private Lazy<Task> CreateEntry(HandleType handle, Func<Task> taskFactory)

@@ -8,7 +8,6 @@ using LightlessSync.Services.Diagnostics;
 using LightlessSync.Services.Events;
 using LightlessSync.Services.Mediator;
 using LightlessSync.Services.PairProcessing;
-using LightlessSync.Services.TextureCompression;
 using LightlessSync.WebAPI.Files;
 using LightlessSync.WebAPI.Files.Models;
 using Microsoft.Extensions.Logging;
@@ -26,13 +25,12 @@ namespace LightlessSync.PlayerData.Pairs
         PairAssetOptimizationScheduler optimization,
         PlayerPerformanceConfigService performanceConfig,
         LightlessConfigService config,
-        TextureDownscaleService textures,
         PairProcessingLimiter processing)
     {
         public PairModAssetPreparer Create(ILogger logger, IPairPerformanceSubject subject, CancellationToken lifetime)
         {
             return new PairModAssetPreparer(logger, mediator, downloads, cache, resolver, performance, optimization,
-                performanceConfig, config, textures, processing, subject, lifetime);
+                performanceConfig, config, processing, subject, lifetime);
         }
     }
 
@@ -47,7 +45,6 @@ namespace LightlessSync.PlayerData.Pairs
         PairAssetOptimizationScheduler assetOptimizationScheduler,
         PlayerPerformanceConfigService playerPerformanceConfigService,
         LightlessConfigService lightlessConfigService,
-        TextureDownscaleService textureDownscaleService,
         PairProcessingLimiter pairProcessingLimiter,
         IPairPerformanceSubject performanceSubject,
         CancellationToken pairLifetimeToken)
@@ -245,15 +242,11 @@ namespace LightlessSync.PlayerData.Pairs
             var scheduled = ScheduleAssetOptimization(preparedSnapshot, optimizationPolicy, resolutionSession);
             if (scheduled.TextureWork.Count > 0 && optimizationPolicy.WaitForTexturesBeforeApply)
             {
-                PairAssetResolutionProgress? refreshed;
+                PairAssetResolutionProgress? refreshed = null;
                 using (OperationTimingProfile.MeasureCurrent("download.wait_texture_jobs"))
                 {
-                    refreshed = await PairAwaitedTextureOptimization.RefreshAsync(resolutionSession,
-                            scheduled,
-                            textureDownscaleService.WaitForPendingJobsAsync,
-                            textureDownscaleService.GetOutputVersion,
-                            assetResolver.RealizePendingAsync, cancellationToken)
-                        .ConfigureAwait(false);
+                    if (await resolutionSession.WaitForTextureOutputsAsync(scheduled.TextureWork, cancellationToken).ConfigureAwait(false))
+                        refreshed = await assetResolver.RealizePendingAsync(resolutionSession, cancellationToken).ConfigureAwait(false);
                 }
 
                 if (refreshed is { } resolution)

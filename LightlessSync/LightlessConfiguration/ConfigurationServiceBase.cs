@@ -5,12 +5,25 @@ namespace LightlessSync.LightlessConfiguration;
 
 public abstract class ConfigurationServiceBase<T> : IConfigService<T> where T : class, ILightlessConfiguration, new()
 {
+    private const long UnavailableWriteTime = -1;
+    private const FileShare ConfigReadShare = FileShare.Read | FileShare.Delete;
+    private static readonly long MissingWriteTime = DateTime.FromFileTimeUtc(0).Ticks;
+
     private readonly CancellationTokenSource _watchCts = new();
     private readonly Task _watchTask;
-    private DateTime _configLastWriteTime;
-    private Lazy<T> _currentConfigInternal;
-    private int _saveDefaultConfigPending;
+    private readonly long _initialWriteTime;
+    private Lazy<ConfigSnapshot> _currentConfigInternal;
     private bool _disposed = false;
+
+    private sealed class ConfigSnapshot(T value, long lastWriteTime, bool saveDefaults = false)
+    {
+        private int _saveDefaults = saveDefaults ? 1 : 0;
+        public readonly T Config = value;
+        public long LastWriteTime = lastWriteTime;
+
+        public bool TakeDefaultSave()
+            => Volatile.Read(ref _saveDefaults) != 0 && Interlocked.Exchange(ref _saveDefaults, 0) != 0;
+    }
 
     public event EventHandler? ConfigSave;
     public event EventHandler? ConfigReload;
@@ -18,7 +31,8 @@ public abstract class ConfigurationServiceBase<T> : IConfigService<T> where T : 
     protected ConfigurationServiceBase(string configDirectory)
     {
         ConfigurationDirectory = configDirectory;
-        _currentConfigInternal = LazyConfig();
+        _initialWriteTime = GetConfigLastWriteTime();
+        _currentConfigInternal = new(() => TryLoadConfig(GetConfigLastWriteTime()) ?? new(new T(), UnavailableWriteTime));
         _watchTask = WatchForChangesAsync(_watchCts.Token);
     }
 
@@ -27,19 +41,28 @@ public abstract class ConfigurationServiceBase<T> : IConfigService<T> where T : 
     {
         get
         {
-            var current = ReadCurrent();
-            if (Interlocked.Exchange(ref _saveDefaultConfigPending, 0) != 0)
+            ConfigSnapshot current = Volatile.Read(ref _currentConfigInternal).Value;
+            if (current.TakeDefaultSave())
             {
                 Save();
             }
 
-            return current;
+            return current.Config;
         }
     }
     public abstract string ConfigurationName { get; }
     public string ConfigurationPath => Path.Combine(ConfigurationDirectory, ConfigurationName);
 
-    internal T ReadCurrent() => Volatile.Read(ref _currentConfigInternal).Value;
+    internal T ReadCurrent() => Volatile.Read(ref _currentConfigInternal).Value.Config;
+
+    T? IConfigService<T>.GetForSave()
+    {
+        ConfigSnapshot current = Volatile.Read(ref _currentConfigInternal).Value;
+        long lastWriteTime = Volatile.Read(ref current.LastWriteTime);
+        return lastWriteTime != UnavailableWriteTime && lastWriteTime == GetConfigLastWriteTime(requireReadAccess: true)
+            ? current.Config
+            : null;
+    }
 
     public void Dispose()
     {
@@ -54,7 +77,9 @@ public abstract class ConfigurationServiceBase<T> : IConfigService<T> where T : 
 
     public void UpdateLastWriteTime()
     {
-        _configLastWriteTime = GetConfigLastWriteTime();
+        Lazy<ConfigSnapshot> current = Volatile.Read(ref _currentConfigInternal);
+        if (current.IsValueCreated && Volatile.Read(ref current.Value.LastWriteTime) != UnavailableWriteTime)
+            Volatile.Write(ref current.Value.LastWriteTime, GetConfigLastWriteTime());
     }
 
     protected virtual void Dispose(bool disposing)
@@ -66,77 +91,75 @@ public abstract class ConfigurationServiceBase<T> : IConfigService<T> where T : 
         _watchCts.Dispose();
     }
 
-    protected T LoadConfig()
+    private ConfigSnapshot? TryLoadConfig(long lastWriteTime)
     {
-        T? config = null;
-        if (File.Exists(ConfigurationPath))
-        {
-            try
-            {
-                using var stream = OpenConfigReadStream(ConfigurationPath);
-                config = JsonSerializer.Deserialize<T>(stream);
-            }
-            catch
-            {
-            }
-        }
-
-        config ??= AttemptToLoadBackup();
-        if (config is null)
-        {
-            config = new T();
-            Interlocked.Exchange(ref _saveDefaultConfigPending, 1);
-        }
-
-        _configLastWriteTime = GetConfigLastWriteTime();
-        return config;
-    }
-
-    private T? AttemptToLoadBackup()
-    {
-        var configBackupFolder = Path.Join(ConfigurationDirectory, ConfigurationSaveService.BackupFolder);
-        if (!Directory.Exists(configBackupFolder))
+        if (lastWriteTime == UnavailableWriteTime)
             return null;
 
-        List<FileInfo> existingBackups;
         try
         {
-            existingBackups = new DirectoryInfo(configBackupFolder)
-                .EnumerateFiles(ConfigurationSaveService.GetBackupSearchPattern(ConfigurationName))
-                .OrderByDescending(file => file.LastWriteTimeUtc)
-                .ToList();
+            (T? config, _) = ReadConfigFile(ConfigurationPath);
+            if (config is not null)
+                return new(config, lastWriteTime);
+
+            if (FindBackup() is not { } backup)
+                return new(new T(), lastWriteTime, saveDefaults: true);
+
+            // The primary may have been replaced while reading the backup.
+            if (GetConfigLastWriteTime() != lastWriteTime)
+                return null;
+
+            try
+            {
+                File.Copy(backup.Path, ConfigurationPath, true);
+                lastWriteTime = GetConfigLastWriteTime();
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { }
+            return new(backup.Config, lastWriteTime);
         }
-        catch
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {
             return null;
         }
+    }
 
-        foreach (var file in existingBackups)
+    private (T Config, string Path)? FindBackup()
+    {
+        string configBackupFolder = Path.Join(ConfigurationDirectory, ConfigurationSaveService.BackupFolder);
+        try
         {
-            T? config;
-            try
+            foreach (FileInfo file in ConfigurationSaveService.EnumerateBackups(configBackupFolder, ConfigurationName))
             {
-                using var stream = OpenConfigReadStream(file.FullName);
-                config = JsonSerializer.Deserialize<T>(stream);
-            }
-            catch
-            {
-                TryDelete(file.FullName);
-                continue;
-            }
+                (T? config, bool invalid) = ReadConfigFile(file.FullName);
+                if (config is not null)
+                    return (config, file.FullName);
 
-            if (config is null)
-            {
-                TryDelete(file.FullName);
-                continue;
+                if (invalid)
+                    TryDelete(file.FullName);
             }
-
-            try { File.Copy(file.FullName, ConfigurationPath, true); }
-            catch { }
-            return config;
         }
+        catch (DirectoryNotFoundException) { }
 
-        return null;
+        return default;
+    }
+
+    private static (T? Config, bool Invalid) ReadConfigFile(string path)
+    {
+        try
+        {
+            using var stream = new FileStream(path, FileMode.Open, FileAccess.Read, ConfigReadShare,
+                64 * 1024, FileOptions.SequentialScan);
+            T? config = JsonSerializer.Deserialize<T>(stream);
+            return (config, config is null);
+        }
+        catch (JsonException)
+        {
+            return (null, true);
+        }
+        catch (Exception ex) when (ex is FileNotFoundException or DirectoryNotFoundException)
+        {
+            return default;
+        }
     }
 
     private static void TryDelete(string file)
@@ -144,9 +167,6 @@ public abstract class ConfigurationServiceBase<T> : IConfigService<T> where T : 
         try { File.Delete(file); }
         catch { }
     }
-
-    private static FileStream OpenConfigReadStream(string path)
-        => new(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete, 64 * 1024, FileOptions.SequentialScan);
 
     private async Task WatchForChangesAsync(CancellationToken token)
     {
@@ -156,14 +176,26 @@ public abstract class ConfigurationServiceBase<T> : IConfigService<T> where T : 
             {
                 await Task.Delay(TimeSpan.FromSeconds(5), token).ConfigureAwait(false);
 
-                var lastWriteTime = GetConfigLastWriteTime();
-                if (lastWriteTime != _configLastWriteTime)
+                long lastWriteTime = GetConfigLastWriteTime();
+                Lazy<ConfigSnapshot> current = Volatile.Read(ref _currentConfigInternal);
+                bool loaded = current.IsValueCreated;
+                if (lastWriteTime == (loaded ? Volatile.Read(ref current.Value.LastWriteTime) : _initialWriteTime))
+                    continue;
+
+                if (loaded)
                 {
-                    var reloaded = LazyConfig();
-                    _ = reloaded.Value;
-                    Volatile.Write(ref _currentConfigInternal, reloaded);
-                    ConfigReload?.Invoke(this, EventArgs.Empty);
+                    ConfigSnapshot? reloaded = TryLoadConfig(lastWriteTime);
+                    if (reloaded is null)
+                        continue;
+
+                    Volatile.Write(ref _currentConfigInternal, new Lazy<ConfigSnapshot>(reloaded));
                 }
+                else if (Volatile.Read(ref current.Value.LastWriteTime) == UnavailableWriteTime)
+                {
+                    continue;
+                }
+
+                ConfigReload?.Invoke(this, EventArgs.Empty);
             }
         }
         catch (OperationCanceledException) when (token.IsCancellationRequested)
@@ -171,16 +203,18 @@ public abstract class ConfigurationServiceBase<T> : IConfigService<T> where T : 
         }
     }
 
-    private DateTime GetConfigLastWriteTime()
+    private long GetConfigLastWriteTime(bool requireReadAccess = false)
     {
-        try { return new FileInfo(ConfigurationPath).LastWriteTimeUtc; }
-        catch { return DateTime.MinValue; }
-    }
+        try
+        {
+            string path = ConfigurationPath;
+            if (!requireReadAccess)
+                return File.GetLastWriteTimeUtc(path).Ticks;
 
-
-    private Lazy<T> LazyConfig()
-    {
-        _configLastWriteTime = GetConfigLastWriteTime();
-        return new Lazy<T>(LoadConfig);
+            using var handle = File.OpenHandle(path, FileMode.Open, FileAccess.Read, ConfigReadShare);
+            return File.GetLastWriteTimeUtc(handle).Ticks;
+        }
+        catch (Exception ex) when (ex is FileNotFoundException or DirectoryNotFoundException) { return MissingWriteTime; }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { return UnavailableWriteTime; }
     }
 }

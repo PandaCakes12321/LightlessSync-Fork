@@ -16,8 +16,10 @@ public class ConfigurationSaveService : IHostedService
     private Task? _saveTask;
     public const string BackupFolder = "config_backup";
 
-    internal static string GetBackupSearchPattern(string configurationName)
-        => Path.GetFileNameWithoutExtension(configurationName) + ".*" + Path.GetExtension(configurationName);
+    internal static IOrderedEnumerable<FileInfo> EnumerateBackups(string directory, string configurationName)
+        => new DirectoryInfo(directory)
+            .EnumerateFiles(Path.GetFileNameWithoutExtension(configurationName) + ".*" + Path.GetExtension(configurationName))
+            .OrderByDescending(static file => file.LastWriteTimeUtc);
 
     public ConfigurationSaveService(ILogger<ConfigurationSaveService> logger, IEnumerable<IConfigService<ILightlessConfiguration>> configs)
     {
@@ -46,8 +48,9 @@ public class ConfigurationSaveService : IHostedService
         }
     }
 
-    private async Task RunSaveLoopAsync(CancellationToken token)
+    private async Task RunSaveLoopAsync()
     {
+        CancellationToken token = _saveCts.Token;
         try
         {
             while (true)
@@ -90,44 +93,44 @@ public class ConfigurationSaveService : IHostedService
 
     private async Task<bool> SaveConfig(IConfigService<ILightlessConfiguration> config)
     {
-        _logger.LogTrace("Saving {configName}", config.ConfigurationName);
-        var isTempCollections = string.Equals(config.ConfigurationName, TempCollectionConfigService.ConfigName, StringComparison.OrdinalIgnoreCase);
+        ILightlessConfiguration? current = config.GetForSave();
+        if (current is null)
+            return false;
 
-        if (!isTempCollections && File.Exists(config.ConfigurationPath))
+        string configurationName = config.ConfigurationName;
+        string path = config.ConfigurationPath;
+        _logger.LogTrace("Saving {configName}", configurationName);
+        var isTempCollections = string.Equals(configurationName, TempCollectionConfigService.ConfigName, StringComparison.OrdinalIgnoreCase);
+
+        if (!isTempCollections && File.Exists(path))
         {
             try
             {
-                var configDir = Path.GetDirectoryName(config.ConfigurationPath)
-                    ?? throw new InvalidOperationException($"Configuration path has no directory: {config.ConfigurationPath}");
+                var configDir = Path.GetDirectoryName(path)
+                    ?? throw new InvalidOperationException($"Configuration path has no directory: {path}");
                 var configBackupFolder = Path.Join(configDir, BackupFolder);
-                if (!Directory.Exists(configBackupFolder))
-                    Directory.CreateDirectory(configBackupFolder);
+                Directory.CreateDirectory(configBackupFolder);
 
-                var configName = Path.GetFileNameWithoutExtension(config.ConfigurationName);
-                var configExtension = Path.GetExtension(config.ConfigurationName);
+                var configName = Path.GetFileNameWithoutExtension(configurationName);
+                var configExtension = Path.GetExtension(configurationName);
                 var backupPath = Path.Combine(configBackupFolder, $"{configName}.{DateTime.Now:yyyyMMddHHmmss}{configExtension}");
                 _logger.LogTrace("Backing up current config to {backupPath}", backupPath);
-                File.Copy(config.ConfigurationPath, backupPath, overwrite: true);
+                File.Copy(path, backupPath, overwrite: true);
                 File.SetLastWriteTimeUtc(backupPath, DateTime.UtcNow);
 
-                var existingConfigs = new DirectoryInfo(configBackupFolder).EnumerateFiles(GetBackupSearchPattern(config.ConfigurationName))
-                    .OrderByDescending(c => c.LastWriteTime).ToList();
-                foreach (var oldBackup in existingConfigs.Skip(10))
-                {
+                foreach (var oldBackup in EnumerateBackups(configBackupFolder, configurationName).Skip(10))
                     oldBackup.Delete();
-                }
             }
             catch (Exception ex)
             {
                 // ignore if file cannot be backed up
-                _logger.LogWarning(ex, "Could not create backup for {config}", config.ConfigurationPath);
+                _logger.LogWarning(ex, "Could not create backup for {config}", path);
             }
         }
 
-        var temp = config.ConfigurationPath + ".tmp";
+        var temp = path + ".tmp";
         try
         {
-            var current = config.Current;
             await using (var stream = new FileStream(
                              temp,
                              FileMode.Create,
@@ -144,20 +147,27 @@ public class ConfigurationSaveService : IHostedService
                     .ConfigureAwait(false);
             }
 
-            File.Move(temp, config.ConfigurationPath, true);
+            // A reload or an external edit can land while the snapshot is being serialized.
+            if (!ReferenceEquals(current, config.GetForSave()))
+            {
+                File.Delete(temp);
+                return false;
+            }
+
+            File.Move(temp, path, overwrite: true);
             config.UpdateLastWriteTime();
             return true;
         }
         catch (Exception ex)
         {
-            _logger.LogWarning(ex, "Error during config save of {config}", config.ConfigurationName);
+            _logger.LogWarning(ex, "Error during config save of {config}", configurationName);
             return false;
         }
     }
 
     public Task StartAsync(CancellationToken cancellationToken)
     {
-        _saveTask = Task.Run(() => RunSaveLoopAsync(_saveCts.Token));
+        _saveTask = Task.Run(RunSaveLoopAsync);
         return Task.CompletedTask;
     }
 

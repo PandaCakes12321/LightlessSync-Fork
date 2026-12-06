@@ -22,10 +22,10 @@ public partial class FileDownloadManager
         const int maxRetries = 5;
         var timingProfile = OperationTimingProfile.Current;
         AdaptiveThrottle? throttle = queued ? null : _shardHealthTracker.GetThrottle(requestUrl, downloadSlot.Routing);
-        long resumeFrom = resume is { Offset: > 0, Validator: not null } ? resume.Offset : 0;
-        Action<HttpRequestMessage> configure = resumeFrom == 0 && xubc7Range is null
-            ? ConfigureIdentityDownload
-            : ConfigureRangedDownload(xubc7Range, resume);
+        if (resume is not { Offset: > 0, Validator: not null })
+            resume = DirectDownloadResumeState.Restart;
+        Action<HttpRequestMessage> configure = resume.Offset == 0 && xubc7Range is null
+            ? ConfigureIdentityDownload : ConfigureRange;
         int retryCount = 0;
 
         while (true)
@@ -59,24 +59,7 @@ public partial class FileDownloadManager
                 progress.ReportServerBackoff(null);
 
                 long headersStarted = timingProfile is null ? 0 : OperationTimingProfile.GetTimestamp();
-                candidate = !queued
-                    ? await _orchestrator.SendDownloadRequestAsync(
-                            connection,
-                            HttpMethod.Get,
-                            requestUrl,
-                            ct,
-                            HttpCompletionOption.ResponseHeadersRead,
-                            configure,
-                            allowRetry: false)
-                        .ConfigureAwait(false)
-                    : await _orchestrator.SendRequestAsync(
-                            connection,
-                            HttpMethod.Get,
-                            requestUrl,
-                            ct,
-                            HttpCompletionOption.ResponseHeadersRead,
-                            configure,
-                            allowRetry: false)
+                candidate = await _orchestrator.OpenDownloadBodyAsync(connection, requestUrl, queued, ct, configure)
                     .ConfigureAwait(false);
                 timingProfile?.RecordElapsed("download.http_response_headers", headersStarted);
                 var wasRateLimited = candidate.StatusCode == HttpStatusCode.TooManyRequests;
@@ -116,21 +99,21 @@ public partial class FileDownloadManager
                     if (isXubc7Prefix)
                         xubc7Range!.Validate(candidate);
                     else
-                        ValidateDownloadResponse(candidate, resumeFrom, resume.Validator);
-                    if (resumeFrom > 0 && candidate.StatusCode == HttpStatusCode.OK)
+                        ValidateDownloadResponse(candidate, resume);
+                    if (resume.Offset > 0 && candidate.StatusCode == HttpStatusCode.OK)
                     {
                         Logger.LogDebug("Resume ignored for {url}; restarting from 0", SanitizeDirectUrl(requestUrl.ToString()));
-                        resumeFrom = 0;
+                        resume = DirectDownloadResumeState.Restart;
                     }
                     routing.HeadersReceived();
                     accepted = true;
-                    return new(candidate, resumeFrom, isXubc7Prefix);
+                    return new(candidate, resume.Offset, isXubc7Prefix);
                 }
             }
-            catch (HttpRequestException ex) when (resumeFrom > 0 && ex.StatusCode == HttpStatusCode.RequestedRangeNotSatisfiable)
+            catch (HttpRequestException ex) when (resume.Offset > 0 && ex.StatusCode == HttpStatusCode.RequestedRangeNotSatisfiable)
             {
                 retryCount = 0;
-                resumeFrom = 0;
+                resume = DirectDownloadResumeState.Restart;
                 if (xubc7Range is null)
                     configure = ConfigureIdentityDownload;
                 Logger.LogDebug("Resume range not satisfiable for {url}; restarting from 0", SanitizeDirectUrl(requestUrl.ToString()));
@@ -177,42 +160,38 @@ public partial class FileDownloadManager
             progress.ReportServerBackoff(wait);
             return Task.Delay(wait, ct);
         }
-    }
 
-    private static void ConfigureIdentityDownload(HttpRequestMessage request)
-        => request.Headers.AcceptEncoding.Add(IdentityDownloadEncoding);
-
-    private static Action<HttpRequestMessage> ConfigureRangedDownload(Xubc7DownloadRange? range, DirectDownloadResumeState resume)
-    {
-        return request =>
+        void ConfigureRange(HttpRequestMessage request)
         {
             ConfigureIdentityDownload(request);
-            if (range is not null)
-                range.Configure(request);
+            if (xubc7Range is not null)
+                xubc7Range.Configure(request);
             else
             {
                 request.Headers.Range = new RangeHeaderValue(resume.Offset, null);
                 request.Headers.IfRange = new RangeConditionHeaderValue(resume.Validator!);
             }
-        };
+        }
     }
 
-    private static void ValidateDownloadResponse(HttpResponseMessage response, long offset, EntityTagHeaderValue? savedTag)
+    private static void ConfigureIdentityDownload(HttpRequestMessage request)
+        => request.Headers.AcceptEncoding.Add(IdentityDownloadEncoding);
+
+    private static void ValidateDownloadResponse(HttpResponseMessage response, DirectDownloadResumeState resume)
     {
         var headers = response.Content.Headers;
         bool valid = FileHttpResponseReader.HasArchiveContentEncoding(headers, allowWrappedLz4: true);
         if (response.StatusCode == HttpStatusCode.PartialContent)
         {
             valid = valid
-                && offset > 0
-                && savedTag is not null
+                && resume is { Offset: > 0, Validator: { } savedTag }
                 && FileHttpResponseReader.HasStrongWireBlake3Tag(response.Headers.ETag)
                 && string.Equals(savedTag.Tag, response.Headers.ETag!.Tag, StringComparison.Ordinal)
                 && FileHttpResponseReader.GetSinglePartByteRange(headers) is { } range
-                && range.From == offset
-                && range.Length > offset
+                && range.From == resume.Offset
+                && range.Length > resume.Offset
                 && range.To == range.Length - 1
-                && (!headers.ContentLength.HasValue || headers.ContentLength == range.Length - offset);
+                && (!headers.ContentLength.HasValue || headers.ContentLength == range.Length - resume.Offset);
         }
         else
         {

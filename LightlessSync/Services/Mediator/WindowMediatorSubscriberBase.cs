@@ -16,17 +16,10 @@ public abstract class WindowMediatorSubscriberBase : Window, IMediatorSubscriber
     private readonly string _drawPerformanceCounterName;
     private ConcurrentQueue<(Action Action, IMediatorExecutionGuard? Guard)>? _pendingUiActions;
     private int _disposed;
-    private LayoutResetState _layoutResetState;
-    private LayoutOverrides _layoutBeforeReset;
+    private bool _layoutResetPending;
+    private LayoutOverrides? _layoutBeforeReset;
 
     private static readonly Vector2 _defaultWindowOffset = new(60f, 60f);
-
-    private enum LayoutResetState
-    {
-        None,
-        Pending,
-        Applied,
-    }
 
     private readonly record struct LayoutOverrides(
         Vector2? Position, ImGuiCond PositionCondition,
@@ -47,7 +40,7 @@ public abstract class WindowMediatorSubscriberBase : Window, IMediatorSubscriber
         SubscribeUi<ResetUiLayoutMessage>(_ =>
         {
             RestoreLayoutAfterReset();
-            _layoutResetState = LayoutResetState.Pending;
+            _layoutResetPending = true;
             OnLayoutResetRequested();
         });
 
@@ -126,15 +119,10 @@ public abstract class WindowMediatorSubscriberBase : Window, IMediatorSubscriber
     {
         base.PreDraw();
         RestoreLayoutAfterReset();
-        ApplyPendingLayoutReset();
-    }
-
-    private void ApplyPendingLayoutReset()
-    {
-        if (_layoutResetState != LayoutResetState.Pending)
+        if (!_layoutResetPending)
             return;
 
-        _layoutBeforeReset = new(Position, PositionCondition, Size, SizeCondition, Collapsed, CollapsedCondition);
+        var previous = new LayoutOverrides(Position, PositionCondition, Size, SizeCondition, Collapsed, CollapsedCondition);
 
         Position ??= ForceMainWindow
             ? _defaultWindowOffset
@@ -148,21 +136,22 @@ public abstract class WindowMediatorSubscriberBase : Window, IMediatorSubscriber
         IsPinned = false;
         IsClickthrough = false;
 
-        _layoutResetState = LayoutResetState.Applied;
+        _layoutBeforeReset = previous;
+        _layoutResetPending = false;
     }
 
     private void RestoreLayoutAfterReset()
     {
-        if (_layoutResetState != LayoutResetState.Applied)
+        if (_layoutBeforeReset is not { } previous)
             return;
 
-        Position = _layoutBeforeReset.Position;
-        PositionCondition = _layoutBeforeReset.PositionCondition;
-        Size = _layoutBeforeReset.Size;
-        SizeCondition = _layoutBeforeReset.SizeCondition;
-        Collapsed = _layoutBeforeReset.Collapsed;
-        CollapsedCondition = _layoutBeforeReset.CollapsedCondition;
-        _layoutResetState = LayoutResetState.None;
+        Position = previous.Position;
+        PositionCondition = previous.PositionCondition;
+        Size = previous.Size;
+        SizeCondition = previous.SizeCondition;
+        Collapsed = previous.Collapsed;
+        CollapsedCondition = previous.CollapsedCondition;
+        _layoutBeforeReset = null;
     }
 
     public override bool DrawConditions()

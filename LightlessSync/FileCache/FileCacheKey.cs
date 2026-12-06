@@ -110,7 +110,7 @@ internal static class FileCacheKey
     }
 
     internal static bool IsValidHash(ReadOnlySpan<char> hash)
-        => hash.Length is 40 or Crypto.Blake3HexLength && char.IsAsciiHexDigit(hash[0]) && Crypto.HasOnlyHexDigits(hash);
+        => hash.Length is 40 or Crypto.Blake3HexLength && Crypto.HasOnlyHexDigits(hash);
 
     public static string NormalizePath(string? path)
         => NormalizePath(path, '\\');

@@ -36,5 +36,8 @@ namespace LightlessSync.Services.TextureCompression
 
             return drop;
         }
+
+        internal static int ReduceDimension(int dimension, int mipLevels)
+            => mipLevels <= 0 ? dimension : Math.Max(1, dimension >> Math.Min(mipLevels, 31));
     }
 }

@@ -22,9 +22,12 @@ public partial class FileDownloadManager
 
     private enum DownloadBufferReservation { None, Ascf, Xubc7 }
 
+    internal readonly record struct Xubc7PrefixDownload(Xubc7DownloadRange Range,
+        Func<Xubc7TextureInput, CancellationToken, Task>? ConsumeBufferedAsync = null);
+
     private readonly record struct DownloadBodyTarget(string Path, DownloadWireKind WireKind,
         Func<ProgressiveFileReadStream, CancellationToken, Task>? StreamConsumer,
-        AscfDownloadConsumer? AscfConsumer, Xubc7DownloadRange? Range);
+        AscfDownloadConsumer? AscfConsumer, Xubc7PrefixDownload? Xubc7Prefix);
 
     internal async Task<DownloadTransferResult> DownloadFileThrottled(
         Uri requestUrl,
@@ -38,7 +41,7 @@ public partial class FileDownloadManager
         DirectDownloadResumeState? preparedResume = null,
         Func<ProgressiveFileReadStream, CancellationToken, Task>? streamConsumer = null,
         AscfDownloadConsumer? ascfConsumer = null,
-        Xubc7DownloadRange? xubc7Range = null)
+        Xubc7PrefixDownload? xubc7Prefix = null)
     {
         DirectDownloadResumeState resume = DirectDownloadResumeState.Restart;
         if (wireKind == DownloadWireKind.ResumableDirect)
@@ -59,8 +62,8 @@ public partial class FileDownloadManager
         }
 
         var opened = await OpenDownloadResponseAsync(requestUrl, connection, progress, downloadSlot,
-            wireKind == DownloadWireKind.QueuedBlock, resume, xubc7Range, ct).ConfigureAwait(false);
-        var target = new DownloadBodyTarget(destinationFilename, wireKind, streamConsumer, ascfConsumer, xubc7Range);
+            wireKind == DownloadWireKind.QueuedBlock, resume, xubc7Prefix?.Range, ct).ConfigureAwait(false);
+        var target = new DownloadBodyTarget(destinationFilename, wireKind, streamConsumer, ascfConsumer, xubc7Prefix);
         using var destination = new DownloadBodyDestination(this, target, opened);
         try
         {
@@ -70,118 +73,8 @@ public partial class FileDownloadManager
         }
         catch (Exception ex)
         {
-            Exception? abortFailure = null;
-            try { await destination.AbortAsync(ex).ConfigureAwait(false); }
-            catch (Exception failure) { abortFailure = failure; }
-
-            try
-            {
-                if (!await destination.TryKeepPartialAsync(abortFailure ?? ex, ct).ConfigureAwait(false))
-                    TryDeleteDownloadArtifacts(destinationFilename);
-                else if (Logger.IsEnabled(LogLevel.Debug))
-                    Logger.LogDebug("Preserving partial download for {url} after failure ({type})",
-                        SanitizeDirectUrl(requestUrl.AbsoluteUri), (abortFailure ?? ex).GetType().Name);
-            }
-            catch
-            {
-                // Preserve the original transfer error.
-            }
-
-            if (abortFailure is not null)
-                ExceptionDispatchInfo.Throw(abortFailure);
+            await destination.RecoverFailedTransferAsync(requestUrl, ex, ct).ConfigureAwait(false);
             throw;
-        }
-    }
-
-    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
-    private async ValueTask ReadDownloadBodyAsync(Stream body, DownloadBodyDestination destination,
-        Xubc7DownloadRange.FullResponsePrefix? prefixCheck, DownloadProgress progress, DownloadSlotLease downloadSlot,
-        TimeSpan readIdleTimeout, CancellationToken ct)
-    {
-        var timingProfile = OperationTimingProfile.Current;
-        CancellationToken transferToken = destination.TransferToken(ct);
-        using var stream = new ThrottledDownloadBody(body, _orchestrator.DownloadBandwidth, transferToken);
-        var readCts = CancellationTokenSource.CreateLinkedTokenSource(transferToken);
-        long transferStarted = Stopwatch.GetTimestamp();
-        try
-        {
-            bool completedAtPrefix = false;
-            while (!completedAtPrefix)
-            {
-                transferToken.ThrowIfCancellationRequested();
-
-                int readOffset = destination.PendingBytes;
-                Memory<byte> readBuffer = destination.GetReadBuffer();
-                if (prefixCheck is not null)
-                    readBuffer = readBuffer[..prefixCheck.LimitRead(destination.BytesTransferred, readBuffer.Length)];
-                ValueTask<int> read = stream.ReadAsync(readBuffer, readCts.Token);
-                bool readPending = !read.IsCompleted;
-                bool deadlineArmed = readPending && readIdleTimeout > TimeSpan.Zero;
-                if (deadlineArmed)
-                    readCts.CancelAfter(readIdleTimeout);
-
-                if (readPending && destination.HasSpoolConsumer && readOffset > 0)
-                {
-                    try { await destination.WritePendingAsync(transferToken).ConfigureAwait(false); }
-                    catch
-                    {
-                        await CancelPendingReadAsync(readCts, read).ConfigureAwait(false);
-                        throw;
-                    }
-                }
-
-                int bytesRead;
-                try { bytesRead = await read.ConfigureAwait(false); }
-                catch (OperationCanceledException ex) when (deadlineArmed && readCts.IsCancellationRequested
-                    && !transferToken.IsCancellationRequested)
-                {
-                    throw new TimeoutException($"Download stalled for {readIdleTimeout}.", ex);
-                }
-
-                if (bytesRead == 0)
-                {
-                    destination.ValidateEndOfBody();
-                    break;
-                }
-                if (deadlineArmed)
-                    FileHttpResponseReader.ResetReadDeadline(ref readCts, transferToken);
-
-                completedAtPrefix = destination.AcceptRead(readOffset, bytesRead, prefixCheck);
-                if (!completedAtPrefix && destination.NeedsPrefixSpool)
-                {
-                    await destination.SpillPrefixAsync(ct).ConfigureAwait(false);
-                    var spoolToken = destination.TransferToken(ct);
-                    if (spoolToken != transferToken)
-                    {
-                        transferToken = spoolToken;
-                        stream.UpdateTransferToken(transferToken);
-                        readCts.Dispose();
-                        readCts = CancellationTokenSource.CreateLinkedTokenSource(transferToken);
-                    }
-                }
-
-                long pacingDeadline = stream.GetPacingDeadline(bytesRead);
-                if (destination.ShouldWritePending(pacingDeadline))
-                    await destination.WritePendingAsync(transferToken).ConfigureAwait(false);
-
-                progress.Report(bytesRead);
-                if (pacingDeadline != 0)
-                    await stream.WaitForPacingAsync(pacingDeadline).ConfigureAwait(false);
-            }
-
-            destination.IsXubc7Prefix |= completedAtPrefix;
-            long bodyEnded = Stopwatch.GetTimestamp();
-            downloadSlot.Routing?.Complete(destination.BytesTransferred, Stopwatch.GetElapsedTime(transferStarted, bodyEnded),
-                stream.WasBandwidthLimited);
-            downloadSlot.Release();
-            if (timingProfile is not null && bodyEnded > transferStarted)
-                timingProfile.RecordTicks("download.http_body", bodyEnded - transferStarted);
-        }
-        finally
-        {
-            readCts.Dispose();
-            if (destination.HasSpool && destination.PendingBytes > 0 && !transferToken.IsCancellationRequested)
-                await destination.WritePendingAsync(transferToken).ConfigureAwait(false);
         }
     }
 
@@ -199,14 +92,12 @@ public partial class FileDownloadManager
         private ProgressiveDownloadPipeline? _pipeline;
         private long? _expectedBodyLength;
 
-        public long ResumeOffset { get; } = response.ResumeOffset;
-        public bool IsXubc7Prefix { get; set; } = response.IsXubc7Prefix;
+        private long ResumeOffset { get; } = response.ResumeOffset;
+        private bool IsXubc7Prefix { get; set; } = response.IsXubc7Prefix;
         private long? AdvertisedTotal => _expectedBodyLength + ResumeOffset;
-        public long BytesTransferred { get; private set; }
-        public int PendingBytes { get; private set; }
-        public bool HasSpool => _spool is not null;
-        public bool HasSpoolConsumer => _pipeline is not null;
-        public bool NeedsPrefixSpool => _prefixSpillLength != 0 && PendingBytes == _prefixSpillLength;
+        private long BytesTransferred { get; set; }
+        private int PendingBytes { get; set; }
+        private bool NeedsPrefixSpool => _prefixSpillLength != 0 && PendingBytes == _prefixSpillLength;
 
         [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
         public async ValueTask ReceiveAsync(DownloadProgress progress, DownloadSlotLease downloadSlot,
@@ -222,13 +113,12 @@ public partial class FileDownloadManager
                     _expectedBodyLength = total - ResumeOffset;
                     progress.BeginAttempt(ResumeOffset, total is > 0 ? total : null);
                     using var prefixCheck = target.WireKind == DownloadWireKind.Direct && !IsXubc7Prefix
-                        ? target.Range?.TryReadPrefixFromFullResponse(_message) : null;
+                        ? target.Xubc7Prefix?.Range.TryReadPrefixFromFullResponse(_message) : null;
                     await OpenAsync(prefixCheck is not null, token).ConfigureAwait(false);
 
                     var body = await _message.Content.ReadAsStreamAsync(token).ConfigureAwait(false);
                     StartSpoolConsumer(prefixCheck?.NeedsFullBody, token);
-                    await owner.ReadDownloadBodyAsync(body, this, prefixCheck, progress, downloadSlot, readIdleTimeout, token)
-                        .ConfigureAwait(false);
+                    await ReadBodyAsync(body, prefixCheck, progress, downloadSlot, readIdleTimeout, token).ConfigureAwait(false);
 
                     var transferToken = TransferToken(token);
                     if (_spool is not null)
@@ -236,7 +126,7 @@ public partial class FileDownloadManager
                     else
                         transferToken.ThrowIfCancellationRequested();
                     progress.CompleteAttempt(_spool?.Position ?? BytesTransferred);
-                    if (target.Range is { } range)
+                    if (target.Xubc7Prefix is { Range: var range })
                     {
                         if (_message.StatusCode == HttpStatusCode.PartialContent)
                             OperationTimingProfile.CountCurrent("download.xubc7.partial_response");
@@ -282,17 +172,109 @@ public partial class FileDownloadManager
             }
         }
 
+        [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
+        private async ValueTask ReadBodyAsync(Stream body, Xubc7DownloadRange.FullResponsePrefix? prefix,
+            DownloadProgress progress, DownloadSlotLease downloadSlot, TimeSpan readIdleTimeout, CancellationToken ct)
+        {
+            var timingProfile = OperationTimingProfile.Current;
+            CancellationToken transferToken = TransferToken(ct);
+            using var stream = new ThrottledDownloadBody(body, owner._orchestrator.DownloadBandwidth, transferToken);
+            var readCts = CancellationTokenSource.CreateLinkedTokenSource(transferToken);
+            long transferStarted = Stopwatch.GetTimestamp();
+            try
+            {
+                bool completedAtPrefix = false;
+                while (!completedAtPrefix)
+                {
+                    transferToken.ThrowIfCancellationRequested();
+
+                    int readOffset = PendingBytes;
+                    Memory<byte> readBuffer = GetReadBuffer();
+                    if (prefix is not null)
+                        readBuffer = readBuffer[..prefix.LimitRead(BytesTransferred, readBuffer.Length)];
+                    ValueTask<int> read = stream.ReadAsync(readBuffer, readCts.Token);
+                    bool readPending = !read.IsCompleted;
+                    bool deadlineArmed = readPending && readIdleTimeout > TimeSpan.Zero;
+                    if (deadlineArmed)
+                        readCts.CancelAfter(readIdleTimeout);
+
+                    if (readPending && _pipeline is not null && readOffset > 0)
+                    {
+                        try { await WritePendingAsync(transferToken).ConfigureAwait(false); }
+                        catch
+                        {
+                            await CancelPendingReadAsync(readCts, read).ConfigureAwait(false);
+                            throw;
+                        }
+                    }
+
+                    int bytesRead;
+                    try { bytesRead = await read.ConfigureAwait(false); }
+                    catch (OperationCanceledException ex) when (deadlineArmed && readCts.IsCancellationRequested
+                        && !transferToken.IsCancellationRequested)
+                    {
+                        throw new TimeoutException($"Download stalled for {readIdleTimeout}.", ex);
+                    }
+
+                    if (bytesRead == 0)
+                    {
+                        ValidateEndOfBody();
+                        break;
+                    }
+                    if (deadlineArmed)
+                        FileHttpResponseReader.ResetReadDeadline(ref readCts, transferToken);
+
+                    completedAtPrefix = AcceptRead(readOffset, bytesRead, prefix);
+                    if (!completedAtPrefix && NeedsPrefixSpool)
+                    {
+                        await SpillPrefixAsync(ct).ConfigureAwait(false);
+                        var spoolToken = TransferToken(ct);
+                        if (spoolToken != transferToken)
+                        {
+                            transferToken = spoolToken;
+                            stream.UpdateTransferToken(transferToken);
+                            readCts.Dispose();
+                            readCts = CancellationTokenSource.CreateLinkedTokenSource(transferToken);
+                        }
+                    }
+
+                    long pacingDeadline = stream.GetPacingDeadline(bytesRead);
+                    if (ShouldWritePending(pacingDeadline))
+                        await WritePendingAsync(transferToken).ConfigureAwait(false);
+
+                    progress.Report(bytesRead);
+                    if (pacingDeadline != 0)
+                        await stream.WaitForPacingAsync(pacingDeadline).ConfigureAwait(false);
+                }
+
+                IsXubc7Prefix |= completedAtPrefix;
+                long bodyEnded = Stopwatch.GetTimestamp();
+                downloadSlot.Routing?.Complete(BytesTransferred, Stopwatch.GetElapsedTime(transferStarted, bodyEnded),
+                    stream.WasBandwidthLimited);
+                downloadSlot.Release();
+                if (timingProfile is not null && bodyEnded > transferStarted)
+                    timingProfile.RecordTicks("download.http_body", bodyEnded - transferStarted);
+            }
+            finally
+            {
+                readCts.Dispose();
+                if (_spool is not null && PendingBytes > 0 && !transferToken.IsCancellationRequested)
+                    await WritePendingAsync(transferToken).ConfigureAwait(false);
+            }
+        }
+
         private async ValueTask OpenAsync(bool checksFullResponsePrefix, CancellationToken token)
         {
             _etagPath = target.WireKind == DownloadWireKind.ResumableDirect ? target.Path + ".etag" : null;
-            _responseTag = _etagPath is null ? null : _message.Headers.ETag;
+            bool resuming = ResumeOffset > 0;
+            var tag = !resuming && _etagPath is not null ? _message.Headers.ETag : null;
+            _responseTag = FileHttpResponseReader.HasStrongWireBlake3Tag(tag) ? tag : null;
             int bufferedLength = ReserveBuffer(checksFullResponsePrefix);
             _readCapacity = bufferedLength switch { 0 => DownloadReadSize, < DownloadReadSize => bufferedLength + 1, _ => bufferedLength };
             _buffer = ArrayPool<byte>.Shared.Rent(_readCapacity);
             if (_reservation != DownloadBufferReservation.None)
                 return;
 
-            bool resuming = ResumeOffset > 0;
             if (!resuming && _etagPath is not null)
                 File.Delete(_etagPath);
             _spool = OpenSpool();
@@ -300,25 +282,24 @@ public partial class FileDownloadManager
             if (resuming && _spool.Position != ResumeOffset)
                 throw new IOException("The partial download changed before it could be resumed.");
 
-            if (!resuming && _etagPath is not null && FileHttpResponseReader.HasStrongWireBlake3Tag(_responseTag))
-                await File.WriteAllTextAsync(_etagPath, _responseTag!.ToString(), token).ConfigureAwait(false);
+            if (_etagPath is not null && _responseTag is { } responseTag)
+                await File.WriteAllTextAsync(_etagPath, responseTag.ToString(), token).ConfigureAwait(false);
         }
 
         private int ReserveBuffer(bool checksFullResponsePrefix)
         {
             const int maxXubc7Buffer = Xubc7TextureDecodePipeline.MaximumBufferedPrefixBytes;
             bool prefixOnly = checksFullResponsePrefix && _expectedBodyLength > maxXubc7Buffer;
-            long? xubc7Length = prefixOnly ? target.Range!.Prefix.EncodedBytes : _expectedBodyLength;
-            if (target.Range?.ConsumeBufferedAsync is not null &&
+            if (target.Xubc7Prefix is { ConsumeBufferedAsync: not null } prefix &&
                 (IsXubc7Prefix || (checksFullResponsePrefix && target.StreamConsumer is null && target.AscfConsumer is not null)) &&
-                xubc7Length is > 0 and <= maxXubc7Buffer &&
+                (prefixOnly ? prefix.Range.Prefix.EncodedBytes : _expectedBodyLength) is long length &&
+                length is > 0 and <= maxXubc7Buffer &&
                 TryReserveBufferedDownload(ref owner._bufferedXubc7Downloads, _maxBufferedXubc7Downloads))
             {
                 _reservation = DownloadBufferReservation.Xubc7;
-                int length = (int)xubc7Length.Value;
                 if (prefixOnly)
-                    _prefixSpillLength = length;
-                return length;
+                    _prefixSpillLength = (int)length;
+                return (int)length;
             }
 
             if (!IsXubc7Prefix && target.AscfConsumer is not null && _etagPath is not null && ResumeOffset == 0 &&
@@ -350,19 +331,19 @@ public partial class FileDownloadManager
                 owner._downloadDecodeLimiter.AcquireContextAsync, token, recentByteCapacity, fullBodyRequired);
         }
 
-        public CancellationToken TransferToken(CancellationToken token) => _pipeline?.TransferToken ?? token;
+        private CancellationToken TransferToken(CancellationToken token) => _pipeline?.TransferToken ?? token;
 
-        public Memory<byte> GetReadBuffer()
+        private Memory<byte> GetReadBuffer()
             => PendingBytes == _readCapacity ? new byte[1]
                 : _buffer.AsMemory(PendingBytes, Math.Min(DownloadReadSize, _readCapacity - PendingBytes));
 
-        public void ValidateEndOfBody()
+        private void ValidateEndOfBody()
         {
             if (_expectedBodyLength is { } length && BytesTransferred != length)
                 throw new HttpRequestException(HttpRequestError.ResponseEnded, "Download body ended before its declared length.");
         }
 
-        public bool AcceptRead(int offset, int count, Xubc7DownloadRange.FullResponsePrefix? prefixCheck)
+        private bool AcceptRead(int offset, int count, Xubc7DownloadRange.FullResponsePrefix? prefixCheck)
         {
             if (_expectedBodyLength is { } length && BytesTransferred > length - count)
                 throw new HttpRequestException(HttpRequestError.InvalidResponse, "Download body exceeded its size limit.");
@@ -378,12 +359,12 @@ public partial class FileDownloadManager
             return prefixCheck?.Append(received, BytesTransferred) == true;
         }
 
-        public bool ShouldWritePending(long pacingDeadline)
+        private bool ShouldWritePending(long pacingDeadline)
             => _spool is not null && (PendingBytes == _readCapacity || (pacingDeadline != 0
                 && _pipeline?.WouldUnblockReader(_spool.Position + PendingBytes) == true));
 
         [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
-        public async ValueTask WritePendingAsync(CancellationToken token)
+        private async ValueTask WritePendingAsync(CancellationToken token)
         {
             var bytes = _buffer.AsMemory(0, PendingBytes);
             PendingBytes = 0;
@@ -391,7 +372,7 @@ public partial class FileDownloadManager
             _pipeline?.Publish(_spool.Position, bytes.Span);
         }
 
-        public async ValueTask SpillPrefixAsync(CancellationToken token)
+        private async ValueTask SpillPrefixAsync(CancellationToken token)
         {
             _spool = OpenSpool();
             await WritePendingAsync(token).ConfigureAwait(false);
@@ -408,9 +389,34 @@ public partial class FileDownloadManager
                 FileAccess.Write, !IsXubc7Prefix && (target.StreamConsumer is not null || target.AscfConsumer is not null)
                     ? FileShare.Read : FileShare.None, bufferSize: 1, FileOptions.Asynchronous | FileOptions.SequentialScan);
 
-        public Task AbortAsync(Exception error) => _pipeline?.AbortAsync(error) ?? Task.CompletedTask;
+        public async ValueTask RecoverFailedTransferAsync(Uri requestUrl, Exception error, CancellationToken token)
+        {
+            Exception? abortFailure = null;
+            if (_pipeline is { } pipeline)
+            {
+                try { await pipeline.AbortAsync(error).ConfigureAwait(false); }
+                catch (Exception failure) { abortFailure = failure; }
+            }
 
-        public async ValueTask<bool> TryKeepPartialAsync(Exception error, CancellationToken token)
+            var failureReason = abortFailure ?? error;
+            try
+            {
+                if (!await TryKeepPartialAsync(failureReason, token).ConfigureAwait(false))
+                    owner.TryDeleteDownloadArtifacts(target.Path);
+                else if (owner.Logger.IsEnabled(LogLevel.Debug))
+                    owner.Logger.LogDebug("Preserving partial download for {url} after failure ({type})",
+                        SanitizeDirectUrl(requestUrl.AbsoluteUri), failureReason.GetType().Name);
+            }
+            catch
+            {
+                // Preserve the original transfer error.
+            }
+
+            if (abortFailure is not null)
+                ExceptionDispatchInfo.Throw(abortFailure);
+        }
+
+        private async ValueTask<bool> TryKeepPartialAsync(Exception error, CancellationToken token)
         {
             if (target.WireKind != DownloadWireKind.ResumableDirect || !ShouldPreservePartialDownload(error, token))
                 return false;
@@ -418,14 +424,14 @@ public partial class FileDownloadManager
             if (_reservation == DownloadBufferReservation.None)
                 return true;
 
-            if (_buffer is null || BytesTransferred == 0 || _etagPath is null || !FileHttpResponseReader.HasStrongWireBlake3Tag(_responseTag))
+            if (_buffer is null || BytesTransferred == 0 || _etagPath is null || _responseTag is not { } responseTag)
                 return false;
 
             try
             {
                 File.Delete(_etagPath);
                 await File.WriteAllBytesAsync(target.Path, _buffer.AsMemory(0, (int)BytesTransferred), token).ConfigureAwait(false);
-                await File.WriteAllTextAsync(_etagPath, _responseTag!.ToString(), token).ConfigureAwait(false);
+                await File.WriteAllTextAsync(_etagPath, responseTag.ToString(), token).ConfigureAwait(false);
                 return true;
             }
             catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or OperationCanceledException)
@@ -442,7 +448,7 @@ public partial class FileDownloadManager
             var input = new BufferedDownloadInput(owner, _buffer!, checked((int)BytesTransferred), _reservation);
             _buffer = null;
             _reservation = DownloadBufferReservation.None;
-            var completion = ConsumeBufferedDownloadAsync(input, target.AscfConsumer, IsXubc7Prefix ? target.Range : null, token);
+            var completion = ConsumeBufferedDownloadAsync(input, target.AscfConsumer, IsXubc7Prefix ? target.Xubc7Prefix : null, token);
             return new(BytesTransferred, completion, IsXubc7Prefix, IsBuffered: true);
         }
 
@@ -474,14 +480,14 @@ public partial class FileDownloadManager
     }
 
     private static async Task ConsumeBufferedDownloadAsync(BufferedDownloadInput input, AscfDownloadConsumer? ascfConsumer,
-        Xubc7DownloadRange? prefix, CancellationToken token)
+        Xubc7PrefixDownload? prefix, CancellationToken token)
     {
         await using (input.ConfigureAwait(false))
         {
-            if (prefix is { ConsumeBufferedAsync: { } consume })
+            if (prefix is { Range: var range, ConsumeBufferedAsync: { } consume })
             {
                 await Task.Yield();
-                await consume(new(input.Payload, prefix.Prefix, input), token).ConfigureAwait(false);
+                await consume(new(input.Payload, range.Prefix, input), token).ConfigureAwait(false);
                 return;
             }
 

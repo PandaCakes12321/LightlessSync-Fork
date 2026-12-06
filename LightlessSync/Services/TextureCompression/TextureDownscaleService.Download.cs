@@ -27,7 +27,7 @@ public sealed partial class TextureDownscaleService
         return header.IsSupported2D && header.Format == TexFile.TextureFormat.B8G8R8A8
             && TextureCompressionCapabilities.SupportsBlockCompressedDimensions(header.Width, header.Height)
             && (!config.EnableTextureDownscale || Math.Max(header.Width, header.Height) <= ResolveTargetMaxDimension())
-            && TryResolveInlineAutoCompressionTarget(string.Empty, gamePath, mapKind, header, OtterTex.DXGIFormat.Unknown,
+            && TryResolveInlineAutoCompressionTarget(gamePath, mapKind, header, OtterTex.DXGIFormat.Unknown,
                 out var target, out bool includeMips)
             && target == TextureCompressionTarget.BC7
             && (!includeMips || header.MipLevels == Math.Min(TexFileHelper.MaxSupportedMipLevels,
@@ -126,20 +126,20 @@ public sealed partial class TextureDownscaleService
                 }
                 if (_mip == _layout.MipCount)
                     throw new InvalidDataException("Unexpected data after the texture mip chain.");
-                int sourceBytes = _layout.MipSizes[_mip];
+                int sourceBytes = _layout.GetMipSize(_mip);
                 if (_work is null && bytes.Length >= sourceBytes)
                 {
                     await using var cpu = await _owner._textureCompressionService.AcquireEncodingAsync(token).ConfigureAwait(false);
                     do
                     {
                         token.ThrowIfCancellationRequested();
-                        sourceBytes = _layout.MipSizes[_mip];
+                        sourceBytes = _layout.GetMipSize(_mip);
                         EncodeComplete(bytes.Span[..sourceBytes], Math.Max(1, _layout.Meta.Width >> _mip),
                             Math.Max(1, _layout.Meta.Height >> _mip), _mip);
                         bytes = bytes[sourceBytes..];
                         _mip++;
                     }
-                    while (_mip < _layout.MipCount && bytes.Length >= _layout.MipSizes[_mip]);
+                    while (_mip < _layout.MipCount && bytes.Length >= _layout.GetMipSize(_mip));
                     continue;
                 }
                 if (_work is null)
@@ -185,9 +185,8 @@ public sealed partial class TextureDownscaleService
             _outputOffsets = new int[_layout.MipCount + 1];
             for (int mip = 0; mip < _layout.MipCount; mip++)
                 _outputOffsets[mip + 1] = checked(_outputOffsets[mip]
-                    + Math.Max(1, ((_layout.Meta.Width >> mip) + 3) / 4)
-                    * Math.Max(1, ((_layout.Meta.Height >> mip) + 3) / 4) * 16);
-            _sourceBytes = remaining == rawSize - _header.Length ? 0 : _layout.MipSizes[0];
+                    + TexFileHelper.GetBc7MipSize(_layout.Meta.Width, _layout.Meta.Height, mip));
+            _sourceBytes = remaining == rawSize - _header.Length ? 0 : _layout.GetMipSize(0);
             long bytes = _sourceBytes + (long)_outputOffsets[^1];
             long qualityBytes = ((_outputOffsets[1] + 1023L) / 1024) * sizeof(ulong);
             long reservedBytes = bytes + qualityBytes + 128 * 1024;
@@ -388,7 +387,7 @@ public sealed partial class TextureDownscaleService
             }
         }
 
-        internal void Schedule(string hash, string path, string gamePath, TextureMapKind kind,
+        internal AssetOptimizationJob? Schedule(string hash, string path, string gamePath, TextureMapKind kind,
             AssetProcessingPriority priority, CancellationToken token)
             => _owner.ScheduleDownscaleCore(hash, path, gamePath, new(kind),
                 _owner._playerPerformanceConfigService.Current.KeepOriginalTextureFiles, token, priority, this);

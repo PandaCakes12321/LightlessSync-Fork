@@ -1,5 +1,5 @@
 using LightlessSync.API.Dto.Files;
-using LightlessSync.API.Routes;
+using LightlessSync.Services.TextureCompression;
 using LightlessSync.WebAPI.Files.Models;
 
 namespace LightlessSync.WebAPI.Files
@@ -22,7 +22,7 @@ namespace LightlessSync.WebAPI.Files
                 derivedProfile is null ? 0 : StringComparer.OrdinalIgnoreCase.GetHashCode(derivedProfile), requestMipRanges);
 
             internal string Hash => _hash;
-            internal bool RequestedPreservedTexture => string.Equals(_derivedProfile, LightlessFiles.DerivedXubc7PreservedProfile, StringComparison.OrdinalIgnoreCase);
+            internal bool RequestedPreservedTexture => Xubc7TextureOutputPolicy.IsPreservedProfile(_derivedProfile);
             internal bool RequestedMipRanges => _requestMipRanges;
 
             public bool Equals(Key other)
@@ -67,20 +67,7 @@ namespace LightlessSync.WebAPI.Files
                 viewer?.ThrowIfCancellationRequested();
                 long now = _time.GetTimestamp();
                 if (_time.GetElapsedTime(_lastCleanup, now) >= Lifetime)
-                {
-                    foreach (KeyValuePair<string, RegionCache> region in _regions)
-                    {
-                        foreach (KeyValuePair<Key, CachedMetadata> entry in region.Value.Cached)
-                        {
-                            if (!entry.Value.Metadata.CanReuse || _time.GetElapsedTime(entry.Value.Timestamp, now) >= Lifetime)
-                                region.Value.Cached.Remove(entry.Key);
-                        }
-                        if (region.Value.Cached.Count == 0 && region.Value.Pending.Count == 0
-                            && !string.Equals(region.Key, regionKey, StringComparison.Ordinal))
-                            _regions.Remove(region.Key);
-                    }
-                    _lastCleanup = now;
-                }
+                    PruneExpired(now, regionKey);
 
                 if (!_regions.TryGetValue(regionKey, out RegionCache? regionCache))
                 {
@@ -108,6 +95,20 @@ namespace LightlessSync.WebAPI.Files
                 regionCache.Pending.Add(cacheKey, request);
                 return new(null, request, null);
             }
+        }
+
+        private void PruneExpired(long now, string activeRegionKey)
+        {
+            foreach (var (regionKey, region) in _regions)
+            {
+                foreach (var (key, entry) in region.Cached)
+                    if (!entry.Metadata.CanReuse || _time.GetElapsedTime(entry.Timestamp, now) >= Lifetime)
+                        region.Cached.Remove(key);
+                if (region.Cached.Count == 0 && region.Pending.Count == 0
+                    && !string.Equals(regionKey, activeRegionKey, StringComparison.Ordinal))
+                    _regions.Remove(regionKey);
+            }
+            _lastCleanup = now;
         }
 
         public void Reset()
@@ -171,12 +172,8 @@ namespace LightlessSync.WebAPI.Files
             internal bool Observe(CancellationToken? viewer)
                 => Interest?.TryObserve(viewer ?? CancellationToken.None) != false;
 
-            public DownloadMetadata? Complete(DownloadFileDto? dto, DownloadRoutingContext? routing = null,
+            internal DownloadMetadata? Complete(DownloadFileDto? dto, DownloadRoutingContext? routing = null,
                 Task<DownloadDerivedRoute?>? pendingRoute = null)
-                => CompleteOwned(dto is null ? null : DownloadFileTransfer.CloneDto(dto), routing, pendingRoute);
-
-            internal DownloadMetadata? CompleteOwned(DownloadFileDto? dto, DownloadRoutingContext? routing,
-                Task<DownloadDerivedRoute?>? pendingRoute)
                 => _cache.Complete(this, dto is null ? null : new(this, dto, routing, pendingRoute));
 
             public void Dispose()

@@ -4,8 +4,10 @@ using LightlessSync.Utils;
 using Lumina.Data.Files;
 using Microsoft.Win32.SafeHandles;
 using OtterTex;
+using System.Buffers;
 using System.Buffers.Binary;
 using System.Runtime.InteropServices;
+using static LightlessSync.Services.TextureCompression.TextureMipSelection;
 
 namespace LightlessSync.Services.TextureCompression;
 
@@ -17,20 +19,22 @@ internal static class TexFileHelper
 
     internal readonly struct TexLayout
     {
-        public TexLayout(TexFile.TexHeader header, TexMeta meta, int mipCount, uint[] mipOffsets, int[] mipSizes)
+        private readonly uint[] _mipBounds;
+
+        public TexLayout(TexFile.TexHeader header, TexMeta meta, uint[] mipBounds)
         {
             Header = header;
             Meta = meta;
-            MipCount = mipCount;
-            MipOffsets = mipOffsets;
-            MipSizes = mipSizes;
+            _mipBounds = mipBounds;
         }
 
         public TexFile.TexHeader Header { get; }
         public TexMeta Meta { get; }
-        public int MipCount { get; }
-        public uint[] MipOffsets { get; }
-        public int[] MipSizes { get; }
+        public int MipCount => Meta.MipLevels;
+
+        public uint GetMipOffset(int mip) => _mipBounds[mip];
+        public int GetMipSize(int mip) => GetMipRangeSize(mip, mip);
+        public int GetMipRangeSize(int firstMip, int lastMip) => (int)(_mipBounds[lastMip + 1] - _mipBounds[firstMip]);
     }
 
     public static ScratchImage Load(string path, bool topMipOnly = false)
@@ -112,8 +116,7 @@ internal static class TexFileHelper
         header = default;
         try
         {
-            stream.Position = 0;
-            return ValidateHeader(ReadHeader(stream), stream.Length, out header);
+            return TryReadHeader(stream, out var parsed) && ValidateHeader(parsed, stream.Length, out header);
         }
         catch
         {
@@ -124,31 +127,15 @@ internal static class TexFileHelper
     private static bool ValidateHeader(in TexFile.TexHeader parsed, long length, out TexFile.TexHeader header)
     {
         header = default;
-        if (!TryReadHeaderMetadata(parsed, out var meta) || meta.Width <= 0 || meta.Height <= 0)
+        if (parsed.Width == 0 || parsed.Height == 0 || !TryGetLayoutFormat(parsed, out var format)
+            || (format.IsBlockCompressed && !TextureCompressionCapabilities.SupportsBlockCompressedDimensions(parsed.Width, parsed.Height)))
             return false;
 
-        Span<uint> offsets = stackalloc uint[MaxSupportedMipLevels];
-        Span<int> sizes = stackalloc int[MaxSupportedMipLevels];
-        int count = ComputeMipLayout(length, parsed, meta, offsets, sizes, out bool compressed);
-        if ((compressed && !TextureCompressionCapabilities.SupportsBlockCompressedDimensions(meta.Width, meta.Height))
-            || !HasCompleteMipChain(length, parsed.MipCount, count, offsets, sizes))
+        ComputeMipLayout(length, parsed, format, Span<uint>.Empty, out bool complete);
+        if (!complete)
             return false;
-
         header = parsed;
         return true;
-    }
-
-    private static bool HasCompleteMipChain(long totalLength, int declaredMipCount, int mipCount,
-        ReadOnlySpan<uint> mipOffsets, ReadOnlySpan<int> mipSizes)
-    {
-        if (declaredMipCount is <= 0 or > MaxSupportedMipLevels
-            || mipCount != declaredMipCount)
-        {
-            return false;
-        }
-
-        var lastMip = mipCount - 1;
-        return (long)mipOffsets[lastMip] + mipSizes[lastMip] == totalLength;
     }
 
     internal static bool TryCopyMipChain(
@@ -171,32 +158,37 @@ internal static class TexFileHelper
 
         sourceMeta = layout.Meta;
         var header = CreateCappedHeader(layout, firstMip, out int payloadSize);
-        cancellationToken.ThrowIfCancellationRequested();
-
-        source.Position = layout.MipOffsets[firstMip];
-        using var output = new FileStream(stagingPath, FileMode.CreateNew, FileAccess.Write, FileShare.Read);
-        WriteHeader(output, header);
-        var buffer = System.Buffers.ArrayPool<byte>.Shared.Rent(Math.Min(payloadSize, 1024 * 1024));
+        long outputSize = HeaderSize + (long)payloadSize;
+        var buffer = ArrayPool<byte>.Shared.Rent((int)Math.Min(outputSize, 1024 * 1024));
         try
         {
-            var remaining = payloadSize;
-            while (remaining > 0)
+            Span<byte> headerBytes = buffer.AsSpan(0, HeaderSize);
+            WriteHeader(headerBytes, header);
+            if (!ValidateHeader(MemoryMarshal.Read<TexFile.TexHeader>(headerBytes), outputSize, out _))
+                throw new InvalidDataException("Invalid TEX retained mip layout.");
+
+            cancellationToken.ThrowIfCancellationRequested();
+            source.Position = layout.GetMipOffset(firstMip);
+            using var output = new FileStream(stagingPath, FileMode.CreateNew, FileAccess.Write, FileShare.Read, bufferSize: 1);
+            int headerLength = HeaderSize;
+            for (int remaining = payloadSize; remaining > 0;)
             {
                 cancellationToken.ThrowIfCancellationRequested();
-                var count = Math.Min(remaining, buffer.Length);
-                var read = source.ReadAtLeast(buffer.AsSpan(0, count), count, throwOnEndOfStream: false);
+                var count = Math.Min(remaining, buffer.Length - headerLength);
+                var read = source.ReadAtLeast(buffer.AsSpan(headerLength, count), count, throwOnEndOfStream: false);
                 if (read != count)
                 {
                     throw new InvalidDataException("TEX retained mip payload is truncated.");
                 }
-                output.Write(buffer.AsSpan(0, count));
+                output.Write(buffer.AsSpan(0, headerLength + count));
+                headerLength = 0;
                 remaining -= count;
             }
             cancellationToken.ThrowIfCancellationRequested();
         }
         finally
         {
-            System.Buffers.ArrayPool<byte>.Shared.Return(buffer);
+            ArrayPool<byte>.Shared.Return(buffer);
         }
         return true;
     }
@@ -207,7 +199,7 @@ internal static class TexFileHelper
             return null;
 
         var header = CreateCappedHeader(layout, firstMip, out int payloadSize);
-        return WriteTexture(output, header, texture.Slice((int)layout.MipOffsets[firstMip], payloadSize), Crypto.HashAlgo.Blake3);
+        return WriteTexture(output, header, texture.Slice((int)layout.GetMipOffset(firstMip), payloadSize), Crypto.HashAlgo.Blake3);
     }
 
     private static unsafe TexFile.TexHeader CreateCappedHeader(in TexLayout layout, int firstMip, out int payloadSize)
@@ -216,12 +208,12 @@ internal static class TexFileHelper
         header.Width = (ushort)ReduceDimension(layout.Meta.Width, firstMip);
         header.Height = (ushort)ReduceDimension(layout.Meta.Height, firstMip);
         header.MipCount = (byte)(layout.MipCount - firstMip);
-        payloadSize = 0;
+        uint sourceOffset = layout.GetMipOffset(firstMip);
         for (int mip = firstMip; mip < layout.MipCount; ++mip)
         {
-            header.OffsetToSurface[mip - firstMip] = checked((uint)(HeaderSize + payloadSize));
-            payloadSize = checked(payloadSize + layout.MipSizes[mip]);
+            header.OffsetToSurface[mip - firstMip] = HeaderSize + (layout.GetMipOffset(mip) - sourceOffset);
         }
+        payloadSize = layout.GetMipRangeSize(firstMip, layout.MipCount - 1);
         for (int mip = header.MipCount; mip < MaxSupportedMipLevels; ++mip)
             header.OffsetToSurface[mip] = 0;
         SetLodOffsets(ref header);
@@ -286,9 +278,7 @@ internal static class TexFileHelper
         adjustedMeta.Width = ReduceDimension(layout.Meta.Width, firstMip);
         adjustedMeta.Height = ReduceDimension(layout.Meta.Height, firstMip);
 
-        uint offset = layout.MipOffsets[firstMip];
-        int expectedBytes = checked((int)(layout.MipOffsets[lastMip] - offset) + layout.MipSizes[lastMip]);
-        return ReadImage(stream, adjustedMeta, offset, expectedBytes);
+        return ReadImage(stream, adjustedMeta, layout.GetMipOffset(firstMip), layout.GetMipRangeSize(firstMip, lastMip));
     }
 
     internal static bool TryReadLayout(Stream stream, out TexLayout layout)
@@ -297,8 +287,8 @@ internal static class TexFileHelper
 
         try
         {
-            stream.Position = 0;
-            return TryBuildLayout(ReadHeader(stream), stream.Length, requireCompleteChain: false, out layout);
+            return TryReadHeader(stream, out var header)
+                && TryBuildLayout(header, stream.Length, requireCompleteChain: false, out layout);
         }
         catch
         {
@@ -311,30 +301,31 @@ internal static class TexFileHelper
         layout = default;
         if (bytes.Length < HeaderSize)
             return false;
-        try
-        {
-            return TryBuildLayout(MemoryMarshal.Read<TexFile.TexHeader>(bytes), length, requireCompleteChain: true, out layout);
-        }
-        catch (Exception ex) when (ex is OverflowException or InvalidOperationException)
-        {
-            return false;
-        }
+        return TryBuildLayout(MemoryMarshal.Read<TexFile.TexHeader>(bytes), length, requireCompleteChain: true, out layout);
     }
 
     private static bool TryBuildLayout(in TexFile.TexHeader header, long length, bool requireCompleteChain, out TexLayout layout)
     {
         layout = default;
-        if ((requireCompleteChain && (header.Width == 0 || header.Height == 0)) || !TryReadHeaderMetadata(header, out var meta))
+        if ((requireCompleteChain && (header.Width == 0 || header.Height == 0)) || !TryGetLayoutFormat(header, out var format))
             return false;
 
-        var offsets = new uint[MaxSupportedMipLevels];
-        var sizes = new int[MaxSupportedMipLevels];
-        int count = ComputeMipLayout(length, header, meta, offsets, sizes, out _);
-        if (count <= 0 || (requireCompleteChain && !HasCompleteMipChain(length, header.MipCount, count, offsets, sizes)))
+        var bounds = new uint[MaxSupportedMipLevels + 1];
+        int count = ComputeMipLayout(length, header, format, bounds, out bool complete);
+        if (count == 0 || (requireCompleteChain && !complete))
             return false;
 
-        meta.MipLevels = count;
-        layout = new TexLayout(header, meta, count, offsets, sizes);
+        var meta = new TexMeta
+        {
+            Width = header.Width,
+            Height = header.Height,
+            Depth = 1,
+            ArraySize = 1,
+            MipLevels = count,
+            Format = format.DxgiFormat,
+            Dimension = TexDimension.Tex2D,
+        };
+        layout = new TexLayout(header, meta, bounds);
         return true;
     }
 
@@ -352,8 +343,7 @@ internal static class TexFileHelper
         for (int mip = 0; mip < output.MipLevels; mip++)
         {
             header.OffsetToSurface[mip] = checked((uint)(HeaderSize + size));
-            size = checked(size + Math.Max(1, ((output.Width >> mip) + 3) / 4)
-                * Math.Max(1, ((output.Height >> mip) + 3) / 4) * 16);
+            size = checked(size + GetBc7MipSize(output.Width, output.Height, mip));
         }
         if (size != pixels.Length)
             throw new InvalidDataException("BC7 payload does not match its mip layout.");
@@ -364,15 +354,15 @@ internal static class TexFileHelper
     private static string? WriteTexture(Stream stream, in TexFile.TexHeader header, ReadOnlySpan<byte> pixels,
         Crypto.HashAlgo? algorithm)
     {
+        Span<byte> headerBytes = stackalloc byte[HeaderSize];
+        WriteHeader(headerBytes, header);
         if (!algorithm.HasValue)
         {
-            WriteHeader(stream, header);
+            stream.Write(headerBytes);
             stream.Write(pixels);
             return null;
         }
 
-        Span<byte> headerBytes = stackalloc byte[HeaderSize];
-        WriteHeader(headerBytes, header);
         var rawAlgorithm = ClientAscfOptions.GetRawHashAlgorithm(algorithm.Value);
         using var hasher = new AscfRawContentHasher(rawAlgorithm, preferNativeBlake3: true);
         stream.Write(headerBytes);
@@ -388,120 +378,82 @@ internal static class TexFileHelper
         return Crypto.GetHashHex(hasher, rawAlgorithm);
     }
 
-    private static bool TryReadHeaderMetadata(in TexFile.TexHeader header, out TexMeta meta)
+    private static bool TryGetLayoutFormat(in TexFile.TexHeader header, out TexFormatLayout format)
     {
-        meta = default;
+        format = default;
         if (header.MipCount is <= 0 or > MaxSupportedMipLevels
             || !IsSupported2DLayout(header.Type, header.Depth, header.ArraySize))
         {
             return false;
         }
 
-        meta = CreateMeta(header);
+        format = GetFormatLayout(header.Format);
+        return format.DxgiFormat != DXGIFormat.Unknown;
+    }
+
+    private static bool TryReadHeader(Stream stream, out TexFile.TexHeader header)
+    {
+        header = default;
+        stream.Position = 0;
+        Span<byte> buffer = stackalloc byte[HeaderSize];
+        if (stream.ReadAtLeast(buffer, buffer.Length, throwOnEndOfStream: false) != HeaderSize)
+            return false;
+
+        header = MemoryMarshal.Read<TexFile.TexHeader>(buffer);
         return true;
     }
 
-    private static TexFile.TexHeader ReadHeader(Stream stream)
-    {
-        Span<byte> buffer = stackalloc byte[HeaderSize];
-        var read = stream.ReadAtLeast(buffer, buffer.Length, throwOnEndOfStream: false);
-        if (read != HeaderSize)
-        {
-            throw new EndOfStreamException($"Incomplete TEX header: expected {HeaderSize} bytes, read {read} bytes.");
-        }
-
-        return MemoryMarshal.Read<TexFile.TexHeader>(buffer);
-    }
-
-    private static TexMeta CreateMeta(in TexFile.TexHeader header)
-    {
-        var meta = new TexMeta
-        {
-            Width = header.Width,
-            Height = header.Height,
-            Depth = Math.Max(header.Depth, (ushort)1),
-            ArraySize = 1,
-            MipLevels = header.MipCount,
-            Format = header.Format.ToDxgi(),
-            Dimension = header.Type.ToDimension(),
-            MiscFlags = header.Type.HasFlag(TexFile.Attribute.TextureTypeCube) ? D3DResourceMiscFlags.TextureCube : 0,
-            MiscFlags2 = 0,
-        };
-
-        if (meta.Format == DXGIFormat.Unknown)
-        {
-            throw new InvalidOperationException($"TEX format {header.Format} cannot be mapped to DXGI.");
-        }
-
-        if (meta.Dimension == TexDimension.Unknown)
-        {
-            throw new InvalidOperationException($"Unrecognised TEX dimension attribute {header.Type}.");
-        }
-
-        return meta;
-    }
+    internal static int GetBc7MipSize(int width, int height, int mip)
+        => checked(Math.Max(1, ((width >> mip) + 3) / 4) * Math.Max(1, ((height >> mip) + 3) / 4) * 16);
 
     private static unsafe int ComputeMipLayout(
         long totalLength,
         in TexFile.TexHeader header,
-        in TexMeta meta,
-        Span<uint> mipOffsets,
-        Span<int> mipSizes,
-        out bool isCompressed)
+        TexFormatLayout format,
+        Span<uint> bounds,
+        out bool complete)
     {
-        var width = Math.Max(meta.Width, 1);
-        var height = Math.Max(meta.Height, 1);
-        // BC7 uses 16 bytes per 4x4 block.
-        var isBc7 = meta.Format == DXGIFormat.BC7UNorm;
-        isCompressed = isBc7 || meta.Format.IsCompressed();
-        var bitsPerPixel = isBc7 ? 8 : meta.Format.BitsPerPixel();
-        var bytesPerBlock = isCompressed ? bitsPerPixel * 16 / 8 : 0;
+        var width = Math.Max((int)header.Width, 1);
+        var height = Math.Max((int)header.Height, 1);
+        // Compressed mips still occupy at least one 4x4 block.
+        int unitMask = (1 << format.UnitShift) - 1;
+        bool captureBounds = !bounds.IsEmpty;
+        if (captureBounds)
+            bounds[0] = HeaderSize;
 
         long expectedOffset = HeaderSize;
-        var remaining = totalLength - HeaderSize;
-
-        for (var level = 0; level < MaxSupportedMipLevels; level++)
+        complete = false;
+        int count = 0;
+        while (count < MaxSupportedMipLevels)
         {
-            var declaredOffset = header.OffsetToSurface[level];
-            if (declaredOffset == 0)
-            {
-                return level;
-            }
+            if (header.OffsetToSurface[count] != expectedOffset || expectedOffset >= totalLength)
+                break;
 
-            if (declaredOffset != expectedOffset || remaining <= 0)
-            {
-                return level;
-            }
-
-            var mipSize = isCompressed
-                ? checked(Math.Max(1, (width + 3) / 4) * Math.Max(1, (height + 3) / 4) * bytesPerBlock)
-                : checked((int)((long)width * height * bitsPerPixel / 8));
-            if (mipSize > remaining)
-            {
-                return level;
-            }
-
-            if (expectedOffset - HeaderSize + mipSize > int.MaxValue)
-            {
+            long mipSize = (long)((width + unitMask) >> format.UnitShift)
+                * ((height + unitMask) >> format.UnitShift) * format.BytesPerUnit;
+            if (mipSize > int.MaxValue)
                 return 0;
-            }
 
-            mipOffsets[level] = declaredOffset;
-            mipSizes[level] = mipSize;
+            long endOffset = expectedOffset + mipSize;
+            if (endOffset > totalLength)
+                break;
+            if (endOffset - HeaderSize > int.MaxValue)
+                return 0;
 
-            expectedOffset += mipSize;
-            remaining -= mipSize;
+            expectedOffset = endOffset;
+            ++count;
+            if (captureBounds)
+                bounds[count] = (uint)expectedOffset;
 
             if (width == 1 && height == 1)
-            {
-                return level + 1;
-            }
+                break;
 
             width = Math.Max(width / 2, 1);
             height = Math.Max(height / 2, 1);
         }
 
-        return MaxSupportedMipLevels;
+        complete = count == header.MipCount && expectedOffset == totalLength;
+        return count;
     }
 
     internal static bool IsSupported2DLayout(TexFile.Attribute type, int depth, int arraySize)
@@ -516,20 +468,6 @@ internal static class TexFileHelper
 
     private static bool CanLoadTopMipPartially(in TexMeta meta)
         => meta.MipLevels > 0 && TextureCompressionCapabilities.IsSingleTexture2D(meta);
-
-    private static int ReduceDimension(int value, int iterations)
-    {
-        var result = value;
-        for (var i = 0; i < iterations; i++)
-        {
-            result = ReduceDimension(result);
-        }
-
-        return result;
-    }
-
-    private static int ReduceDimension(int value)
-        => value <= 1 ? 1 : Math.Max(1, value / 2);
 
     private static unsafe ScratchImage? ReadImage(Stream stream, TexMeta meta, uint offset, int? expectedBytes = null)
     {
@@ -639,13 +577,6 @@ internal static class TexFileHelper
         header.LodOffset[2] = (byte)Math.Min(header.MipCount - 1, 2);
     }
 
-    private static void WriteHeader(Stream stream, in TexFile.TexHeader header)
-    {
-        Span<byte> bytes = stackalloc byte[HeaderSize];
-        WriteHeader(bytes, header);
-        stream.Write(bytes);
-    }
-
     private static unsafe void WriteHeader(Span<byte> bytes, in TexFile.TexHeader header)
     {
         BinaryPrimitives.WriteUInt32LittleEndian(bytes, (uint)header.Type);
@@ -661,41 +592,36 @@ internal static class TexFileHelper
             BinaryPrimitives.WriteUInt32LittleEndian(bytes[(28 + i * sizeof(uint))..], header.OffsetToSurface[i]);
     }
 
-    private static TexDimension ToDimension(this TexFile.Attribute attribute)
-        => (attribute & TexFile.Attribute.TextureTypeMask) switch
-        {
-            TexFile.Attribute.TextureType1D => TexDimension.Tex1D,
-            TexFile.Attribute.TextureType2D => TexDimension.Tex2D,
-            TexFile.Attribute.TextureType3D => TexDimension.Tex3D,
-            _ => TexDimension.Unknown,
-        };
+    private readonly record struct TexFormatLayout(DXGIFormat DxgiFormat, int BytesPerUnit, int UnitShift = 0)
+    {
+        public bool IsBlockCompressed => UnitShift != 0;
+    }
 
-    private static DXGIFormat ToDxgi(this TexFile.TextureFormat format)
+    private static TexFormatLayout GetFormatLayout(TexFile.TextureFormat format)
         => format switch
         {
-            TexFile.TextureFormat.L8 => DXGIFormat.R8UNorm,
-            TexFile.TextureFormat.A8 => DXGIFormat.A8UNorm,
-            TexFile.TextureFormat.B4G4R4A4 => DXGIFormat.B4G4R4A4UNorm,
-            TexFile.TextureFormat.B5G5R5A1 => DXGIFormat.B5G5R5A1UNorm,
-            TexFile.TextureFormat.B8G8R8A8 => DXGIFormat.B8G8R8A8UNorm,
-            TexFile.TextureFormat.B8G8R8X8 => DXGIFormat.B8G8R8X8UNorm,
-            TexFile.TextureFormat.R32F => DXGIFormat.R32Float,
-            TexFile.TextureFormat.R16G16F => DXGIFormat.R16G16Float,
-            TexFile.TextureFormat.R32G32F => DXGIFormat.R32G32Float,
-            TexFile.TextureFormat.R16G16B16A16F => DXGIFormat.R16G16B16A16Float,
-            TexFile.TextureFormat.R32G32B32A32F => DXGIFormat.R32G32B32A32Float,
-            TexFile.TextureFormat.BC1 => DXGIFormat.BC1UNorm,
-            TexFile.TextureFormat.BC2 => DXGIFormat.BC2UNorm,
-            TexFile.TextureFormat.BC3 => DXGIFormat.BC3UNorm,
-            (TexFile.TextureFormat)0x6120 => DXGIFormat.BC4UNorm,
-            TexFile.TextureFormat.BC5 => DXGIFormat.BC5UNorm,
-            (TexFile.TextureFormat)0x6330 => DXGIFormat.BC6HSF16,
-            TexFile.TextureFormat.BC7 => DXGIFormat.BC7UNorm,
-            TexFile.TextureFormat.D16 => DXGIFormat.R16G16B16A16Typeless,
-            TexFile.TextureFormat.D24S8 => DXGIFormat.R24G8Typeless,
-            TexFile.TextureFormat.Shadow16 => DXGIFormat.R16Typeless,
-            TexFile.TextureFormat.Shadow24 => DXGIFormat.R24G8Typeless,
-            _ => DXGIFormat.Unknown,
+            TexFile.TextureFormat.L8 => new(DXGIFormat.R8UNorm, 1),
+            TexFile.TextureFormat.A8 => new(DXGIFormat.A8UNorm, 1),
+            TexFile.TextureFormat.B4G4R4A4 => new(DXGIFormat.B4G4R4A4UNorm, 2),
+            TexFile.TextureFormat.B5G5R5A1 => new(DXGIFormat.B5G5R5A1UNorm, 2),
+            TexFile.TextureFormat.B8G8R8A8 => new(DXGIFormat.B8G8R8A8UNorm, 4),
+            TexFile.TextureFormat.B8G8R8X8 => new(DXGIFormat.B8G8R8X8UNorm, 4),
+            TexFile.TextureFormat.R32F => new(DXGIFormat.R32Float, 4),
+            TexFile.TextureFormat.R16G16F => new(DXGIFormat.R16G16Float, 4),
+            TexFile.TextureFormat.R32G32F => new(DXGIFormat.R32G32Float, 8),
+            TexFile.TextureFormat.R16G16B16A16F => new(DXGIFormat.R16G16B16A16Float, 8),
+            TexFile.TextureFormat.R32G32B32A32F => new(DXGIFormat.R32G32B32A32Float, 16),
+            TexFile.TextureFormat.BC1 => new(DXGIFormat.BC1UNorm, 8, 2),
+            TexFile.TextureFormat.BC2 => new(DXGIFormat.BC2UNorm, 16, 2),
+            TexFile.TextureFormat.BC3 => new(DXGIFormat.BC3UNorm, 16, 2),
+            (TexFile.TextureFormat)0x6120 => new(DXGIFormat.BC4UNorm, 8, 2),
+            TexFile.TextureFormat.BC5 => new(DXGIFormat.BC5UNorm, 16, 2),
+            (TexFile.TextureFormat)0x6330 => new(DXGIFormat.BC6HSF16, 16, 2),
+            TexFile.TextureFormat.BC7 => new(DXGIFormat.BC7UNorm, 16, 2),
+            TexFile.TextureFormat.D16 => new(DXGIFormat.R16G16B16A16Typeless, 8),
+            TexFile.TextureFormat.D24S8 or TexFile.TextureFormat.Shadow24 => new(DXGIFormat.R24G8Typeless, 4),
+            TexFile.TextureFormat.Shadow16 => new(DXGIFormat.R16Typeless, 2),
+            _ => default,
         };
 
     private static TexFile.TextureFormat ToTex(this DXGIFormat format)

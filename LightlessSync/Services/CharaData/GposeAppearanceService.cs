@@ -1,4 +1,3 @@
-using LightlessSync.API.Dto.CharaData;
 using LightlessSync.Services.CharaData.Models;
 using Microsoft.Extensions.Logging;
 
@@ -28,8 +27,7 @@ internal sealed class GposeAppearanceService
             if (!session.TryGetApplyRequest(user, out var request))
                 return;
 
-            var appearance = await ApplyCoreAsync(request.Data, request.Actor).ConfigureAwait(false);
-            await CommitAsync(appearance, lease =>
+            await CommitAsync(_charaDataManager.ApplyCharaData(request.Data, request.Actor), lease =>
             {
                 var accepted = session.TryCommitAppliedAppearance(user, lease, request, out var replaced);
                 return new AppearanceCommit(accepted, replaced);
@@ -47,8 +45,7 @@ internal sealed class GposeAppearanceService
             if (!session.TryGetSpawnRequest(user, out var request))
                 return;
 
-            var appearance = await SpawnCoreAsync(request.Data).ConfigureAwait(false);
-            await CommitAsync(appearance, lease =>
+            await CommitAsync(_charaDataManager.SpawnAndApplyData(request.Data), lease =>
             {
                 var accepted = session.TryCommitSpawnedAppearance(user, lease, request, out var replaced);
                 return new AppearanceCommit(accepted, replaced);
@@ -93,12 +90,13 @@ internal sealed class GposeAppearanceService
         }
     }
 
-    private async Task CommitAsync(GposeAppearanceLease? appearance,
+    private async Task CommitAsync(Task<HandledCharaDataEntry?> application,
         Func<GposeAppearanceLease, AppearanceCommit> commit)
     {
-        if (appearance == null)
+        if (await application.ConfigureAwait(false) is not { } handled)
             return;
 
+        var appearance = new GposeAppearanceLease(handled, _charaDataManager.ReleaseCharaAsync);
         var retained = false;
         try
         {
@@ -115,23 +113,6 @@ internal sealed class GposeAppearanceService
                 await ReleaseAsync(appearance).ConfigureAwait(false);
         }
     }
-
-    private async Task<GposeAppearanceLease?> ApplyCoreAsync(CharaDataDownloadDto data, ActorIdentity actor)
-    {
-        var previous = _charaDataManager.GetHandledChara(actor);
-        await _charaDataManager.ApplyCharaData(data, actor).ConfigureAwait(false);
-        var handled = _charaDataManager.GetHandledChara(actor);
-        return handled == null || ReferenceEquals(handled, previous) ? null : CreateLease(handled);
-    }
-
-    private async Task<GposeAppearanceLease?> SpawnCoreAsync(CharaDataDownloadDto data)
-    {
-        var handled = await _charaDataManager.SpawnAndApplyData(data).ConfigureAwait(false);
-        return handled == null ? null : CreateLease(handled);
-    }
-
-    private GposeAppearanceLease CreateLease(HandledCharaDataEntry handled)
-        => new(handled, _charaDataManager.ReleaseCharaAsync);
 
     private async Task ReleaseAsync(GposeAppearanceLease appearance)
     {

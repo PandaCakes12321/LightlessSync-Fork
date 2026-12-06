@@ -104,6 +104,9 @@ public sealed class PenumbraCollections(
         return collectionId;
     }
 
+    internal static bool IsRemovalAcknowledged(PenumbraApiEc? result)
+        => result is PenumbraApiEc.Success or PenumbraApiEc.CollectionMissing;
+
     public async Task<PenumbraApiEc?> RemoveTemporaryCollectionAsync(
         ILogger logger,
         Guid applicationId, Guid collectionId, CancellationToken cancellationToken = default)

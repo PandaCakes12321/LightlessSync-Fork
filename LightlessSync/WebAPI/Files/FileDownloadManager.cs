@@ -735,7 +735,7 @@ public partial class FileDownloadManager : DisposableMediatorSubscriberBase, IHo
     private readonly record struct OwnedDownload(string Key, string? Extension, DownloadClaim Claim);
     private readonly record struct PendingDerivedDownload(DownloadFileTransfer File, Task<DownloadDerivedRoute?> Route,
         Xubc7TextureOutputPolicy Policy);
-    private readonly record struct RetiringDownload(SessionDownload File, DirectDownload Item,
+    private readonly record struct RetiringDownload(long ExpectedRawSize, DirectDownload Item,
         PendingDerivedDownload? PendingRoute, string ClaimKey, DownloadClaim Claim);
 
     private readonly struct DownloadStorageReservation(DownloadSession session, long bytes, IDisposable reservation) : IDisposable
@@ -1830,7 +1830,7 @@ public partial class FileDownloadManager : DisposableMediatorSubscriberBase, IHo
                 continue;
 
             var pendingRoute = fetchedResponse.PendingRoutes?.GetValueOrDefault(dto.Hash)?.Task;
-            request.CompleteOwned(dto, fetchedResponse.Routing, pendingRoute);
+            request.Complete(dto, fetchedResponse.Routing, pendingRoute);
         }
 
         foreach (var request in unresolved.Values)
@@ -1893,8 +1893,7 @@ public partial class FileDownloadManager : DisposableMediatorSubscriberBase, IHo
                 var route = download.GetCompletedDerivedRoute(out var pendingRoute);
                 if (pendingRoute is not null && policy.PreserveFormat == download.RequestedPreservedTexture)
                     pending = new(download, pendingRoute, policy);
-                else if (SelectXubc7Route(download, session.Connection, policy, route)
-                         is ({ } source, var routing))
+                else if (SelectXubc7Route(download, session.Connection, policy, route) is ({ } source, var routing))
                     derived = (source, routing, GetXubc7OutputPolicy(policy, source));
             }
 
@@ -1909,7 +1908,7 @@ public partial class FileDownloadManager : DisposableMediatorSubscriberBase, IHo
             var item = new DirectDownload(download, derived is { } selected ? new(selected.File, selected.Policy, selected.Routing) : null);
             if (claim.IsRetiring)
             {
-                (retiringDownloads ??= []).Add(new(file, item, pending, claimKey, claim));
+                (retiringDownloads ??= []).Add(new(file.ExpectedRawSize, item, pending, claimKey, claim));
                 continue;
             }
 
@@ -1921,7 +1920,7 @@ public partial class FileDownloadManager : DisposableMediatorSubscriberBase, IHo
 
             if (pending is { } update)
                 (pendingDownloads ??= []).Add(update);
-            else if (allowDirectDownloads && (item.Derived is not null || HasCanonicalDirectDownloadCandidate(download)))
+            else if (CanDownloadDirectly(item))
                 (directDownloads ??= []).Add(item);
             else if (HasQueuedDownloadRoute(download))
                 (batchDownloads ??= []).Add(download);
@@ -1990,6 +1989,9 @@ public partial class FileDownloadManager : DisposableMediatorSubscriberBase, IHo
         ct.ThrowIfCancellationRequested();
         CompleteUnfinishedDownloads(session, DownloadExecutionResult.TransferFailed);
         return waitTasks;
+
+        bool CanDownloadDirectly(DirectDownload item)
+            => allowDirectDownloads && (item.Derived is not null || HasCanonicalDirectDownloadCandidate(item.File));
 
         bool TrackOwnedDownload(string hash, string key, DownloadClaim claim, DownloadAssetRequest? asset)
         {
@@ -2089,14 +2091,14 @@ public partial class FileDownloadManager : DisposableMediatorSubscriberBase, IHo
                 item = resolved;
             }
 
-            bool direct = allowDirectDownloads && (item.Derived is not null || HasCanonicalDirectDownloadCandidate(download));
+            bool direct = CanDownloadDirectly(item);
             if (!direct && !HasQueuedDownloadRoute(download))
             {
                 CompleteOwnedDownload(session, hash, DownloadExecutionResult.TransferFailed);
                 return null;
             }
 
-            var bytes = StorageCapacityPolicy.AddDownloadWorkingSet(0, download.Total, plan.File.ExpectedRawSize);
+            var bytes = StorageCapacityPolicy.AddDownloadWorkingSet(0, download.Total, plan.ExpectedRawSize);
             await RunRecoveredDownloadAsync(item, direct, bytes, claim.WorkToken, dispatch).ConfigureAwait(false);
             return null;
         }
@@ -2520,7 +2522,7 @@ public partial class FileDownloadManager : DisposableMediatorSubscriberBase, IHo
             || HasCanonicalDirectDownloadCandidate(transfer) || HasQueuedDownloadRoute(transfer);
 
     private static Xubc7TextureOutputPolicy GetXubc7OutputPolicy(Xubc7TextureOutputPolicy policy, DownloadFileDerivedDto? file)
-        => string.Equals(file?.Profile, LightlessFiles.DerivedXubc7PreservedProfile, StringComparison.OrdinalIgnoreCase)
+        => Xubc7TextureOutputPolicy.IsPreservedProfile(file?.Profile)
             ? policy.Preserved : policy;
 
     private static bool HasQueuedDownloadRoute(DownloadFileTransfer download)
@@ -2545,8 +2547,7 @@ public partial class FileDownloadManager : DisposableMediatorSubscriberBase, IHo
         DownloadFileTransfer transfer, string profile, DownloadDerivedRoute? completed,
         Xubc7DecoderCapabilities capabilities = Xubc7DecoderCapabilities.None)
     {
-        bool allowUnprofiled = !string.IsNullOrWhiteSpace(profile)
-            && !string.Equals(profile, LightlessFiles.DerivedXubc7PreservedProfile, StringComparison.OrdinalIgnoreCase);
+        bool allowUnprofiled = !string.IsNullOrWhiteSpace(profile) && !Xubc7TextureOutputPolicy.IsPreservedProfile(profile);
         var file = transfer.FindDerivedFile(LightlessFiles.Derived_Xubc7, profile, completed?.File, capabilities, allowUnprofiled);
         return file is { Size: > 0, DirectUrls.Count: > 0 }
             ? (file, completed?.File is null ? transfer.DerivedRouting : completed.Routing) : default;

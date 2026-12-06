@@ -349,6 +349,83 @@ public static partial class CachePathUtils
         }
     }
 
+    internal static async Task ReplaceStagedFileAsync(string stagingPath, string destinationPath,
+        int attempts, TimeSpan retryDelay, CancellationToken token, bool clearReadOnly = false)
+    {
+        bool retryAfterProbe = true;
+        while (true)
+        {
+            token.ThrowIfCancellationRequested();
+            try
+            {
+                File.Move(stagingPath, destinationPath, overwrite: true);
+                return;
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                int error = ex.HResult & 0xFFFF;
+                if (error == ErrorAccessDenied && OperatingSystem.IsWindows())
+                {
+                    token.ThrowIfCancellationRequested();
+                    if (clearReadOnly)
+                    {
+                        clearReadOnly = false;
+                        if (TryClearReadOnly(destinationPath))
+                            continue;
+                    }
+
+                    int destinationError = ProbeExclusiveDelete(destinationPath);
+                    if (destinationError is not (0 or ErrorFileNotFound or ErrorPathNotFound or ErrorSharingViolation or ErrorLockViolation))
+                        throw;
+                    int sourceError = ProbeExclusiveDelete(stagingPath);
+                    if (sourceError is not (0 or ErrorSharingViolation or ErrorLockViolation))
+                        throw;
+
+                    if (sourceError == 0 && destinationError is 0 or ErrorFileNotFound or ErrorPathNotFound)
+                    {
+                        if (!retryAfterProbe)
+                            throw;
+                        retryAfterProbe = false;
+                        continue;
+                    }
+                }
+                else if (error is not (ErrorSharingViolation or ErrorLockViolation))
+                {
+                    throw;
+                }
+
+                if (--attempts <= 0)
+                    throw;
+
+                await Task.Delay(retryDelay, token).ConfigureAwait(false);
+            }
+        }
+    }
+
+    private static int ProbeExclusiveDelete(string path)
+    {
+        const uint deleteAccess = 0x00010000;
+        var fullPath = WindowsFilePath.EnsureExtendedPrefix(Path.GetFullPath(path));
+        using var handle = CreateFileW(fullPath, deleteAccess, FileShare.None, 0, FileMode.Open, SecuritySqosPresent, 0);
+        return handle.IsInvalid ? Marshal.GetLastPInvokeError() : 0;
+    }
+
+    private static bool TryClearReadOnly(string path)
+    {
+        try
+        {
+            var attributes = File.GetAttributes(path);
+            if ((attributes & (FileAttributes.ReadOnly | FileAttributes.Directory)) != FileAttributes.ReadOnly)
+                return false;
+            File.SetAttributes(path, attributes & ~FileAttributes.ReadOnly);
+            return true;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            return false;
+        }
+    }
+
     internal static SafeFileHandle? OpenExistingForRead(string path)
         => OpenExistingForRead(path, out _);
 
@@ -370,9 +447,8 @@ public static partial class CachePathUtils
         }
 
         const uint genericRead = 0x80000000;
-        const uint securitySqosPresent = 0x00100000;
         var fullPath = WindowsFilePath.EnsureExtendedPrefix(Path.GetFullPath(path));
-        var handle = CreateFileW(fullPath, genericRead, SharedFileAccess, 0, FileMode.Open, securitySqosPresent, 0);
+        var handle = CreateFileW(fullPath, genericRead, SharedFileAccess, 0, FileMode.Open, SecuritySqosPresent, 0);
         if (!handle.IsInvalid)
         {
             missing = false;
@@ -387,8 +463,12 @@ public static partial class CachePathUtils
     private const uint FileReadAttributes = 0x0080;
     private const int ErrorFileNotFound = 2;
     private const int ErrorPathNotFound = 3;
+    private const int ErrorAccessDenied = 5;
+    private const int ErrorSharingViolation = 32;
+    private const int ErrorLockViolation = 33;
     private const FileShare SharedFileAccess = FileShare.ReadWrite | FileShare.Delete;
     private const uint FileFlagBackupSemantics = 0x02000000;
+    private const uint SecuritySqosPresent = 0x00100000;
 
     [LibraryImport("kernel32.dll", SetLastError = true, StringMarshalling = StringMarshalling.Utf16)]
     private static partial uint GetFileAttributesW(string path);

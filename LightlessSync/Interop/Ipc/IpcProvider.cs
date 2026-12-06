@@ -72,11 +72,7 @@ public class IpcProvider : IHostedService, IMediatorSubscriber
     }
 
     private async Task<bool> LoadMcdfAsync(string path, IGameObject target)
-    {
-        await ApplyFileAsync(path, target.Address).ConfigureAwait(false);
-
-        return true;
-    }
+        => await _charaDataManager.LoadAndApplyMcdfToTargetAsync(path, target.Address).ConfigureAwait(false);
 
     private bool LoadMcdf(string path, IGameObject target)
     {
@@ -90,17 +86,12 @@ public class IpcProvider : IHostedService, IMediatorSubscriber
     {
         try
         {
-            await ApplyFileAsync(path, address).ConfigureAwait(false);
+            await _charaDataManager.LoadAndApplyMcdfToTargetAsync(path, address).ConfigureAwait(false);
         }
         catch (Exception ex)
         {
             _logger.LogWarning(ex, "Failed to apply MCDF from synchronous IPC for actor {Address:X}", address);
         }
-    }
-
-    private async Task ApplyFileAsync(string path, nint address)
-    {
-        await _charaDataManager.LoadAndApplyMcdfToTargetAsync(path, address).ConfigureAwait(false);
     }
 
     private List<nint> GetHandledAddresses()

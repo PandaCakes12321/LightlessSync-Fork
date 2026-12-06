@@ -183,10 +183,8 @@ public sealed class PairOptimizationService : IHostedService, IDisposable
                 }
                 else
                 {
-                    foreach (var work in scheduled.TextureWork)
-                        accumulator.TextureHashes.Add(work.Hash);
-                    foreach (var work in scheduled.ModelWork)
-                        accumulator.ModelHashes.Add(work.Hash);
+                    foreach (var work in scheduled.TextureWork.Concat(scheduled.ModelWork))
+                        accumulator.Jobs.Add(work.Completion);
 
                     shouldQueue = !accumulator.IsQueued && !accumulator.IsProcessing;
                     if (shouldQueue)
@@ -306,23 +304,20 @@ public sealed class PairOptimizationService : IHostedService, IDisposable
                     return;
                 }
 
-                List<string> textureHashes;
-                List<string> modelHashes;
+                Task[] jobs;
                 lock (accumulator.SyncRoot)
                 {
                     accumulator.IsQueued = false;
                     accumulator.IsProcessing = true;
-                    textureHashes = [.. accumulator.TextureHashes];
-                    modelHashes = [.. accumulator.ModelHashes];
-                    accumulator.TextureHashes.Clear();
-                    accumulator.ModelHashes.Clear();
+                    jobs = [.. accumulator.Jobs];
+                    accumulator.Jobs.Clear();
                 }
 
-                if (textureHashes.Count == 0 && modelHashes.Count == 0)
+                if (jobs.Length == 0)
                 {
                     lock (accumulator.SyncRoot)
                     {
-                        if (accumulator.TextureHashes.Count == 0 && accumulator.ModelHashes.Count == 0)
+                        if (accumulator.Jobs.Count == 0)
                         {
                             accumulator.IsProcessing = false;
                             TryRetireAccumulator(pairIdent, accumulator);
@@ -340,9 +335,7 @@ public sealed class PairOptimizationService : IHostedService, IDisposable
 
                 try
                 {
-                    await _assetOptimizationScheduler.WaitForJobsAsync(
-                        textureHashes.Count == 0 ? null : textureHashes,
-                        modelHashes.Count == 0 ? null : modelHashes, optimizationToken).ConfigureAwait(false);
+                    await AssetOptimizationJob.WaitForPendingAsync(jobs, optimizationToken).ConfigureAwait(false);
                 }
                 catch (OperationCanceledException) when (optimizationToken.IsCancellationRequested && !queueToken.IsCancellationRequested)
                 {
@@ -368,7 +361,7 @@ public sealed class PairOptimizationService : IHostedService, IDisposable
 
                 lock (accumulator.SyncRoot)
                 {
-                    if (accumulator.TextureHashes.Count == 0 && accumulator.ModelHashes.Count == 0)
+                    if (accumulator.Jobs.Count == 0)
                     {
                         accumulator.IsProcessing = false;
                         TryRetireAccumulator(pairIdent, accumulator);
@@ -411,8 +404,7 @@ public sealed class PairOptimizationService : IHostedService, IDisposable
         {
             if (!accumulator.IsQueued
                 && !accumulator.IsProcessing
-                && accumulator.TextureHashes.Count == 0
-                && accumulator.ModelHashes.Count == 0)
+                && accumulator.Jobs.Count == 0)
             {
                 accumulator.IsRetired = true;
                 canRetire = true;
@@ -442,8 +434,7 @@ public sealed class PairOptimizationService : IHostedService, IDisposable
     {
         lock (accumulator.SyncRoot)
         {
-            accumulator.TextureHashes.Clear();
-            accumulator.ModelHashes.Clear();
+            accumulator.Jobs.Clear();
             accumulator.IsQueued = false;
             accumulator.IsProcessing = false;
             accumulator.IsRetired = true;
@@ -772,8 +763,7 @@ public sealed class PairOptimizationService : IHostedService, IDisposable
     private sealed class PairOptimizationAccumulator
     {
         public object SyncRoot { get; } = new();
-        public HashSet<string> TextureHashes { get; } = new(StringComparer.OrdinalIgnoreCase);
-        public HashSet<string> ModelHashes { get; } = new(StringComparer.OrdinalIgnoreCase);
+        public HashSet<Task> Jobs { get; } = [];
         public bool IsQueued { get; set; }
         public bool IsProcessing { get; set; }
         public bool IsRetired { get; set; }

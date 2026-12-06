@@ -1,6 +1,5 @@
 using ASCF;
 using LightlessSync.API.Dto.Files;
-using LightlessSync.API.Routes;
 using LightlessSync.FileFormats.Ascf;
 using LightlessSync.WebAPI.Files;
 using Microsoft.Extensions.Logging;
@@ -70,7 +69,7 @@ public sealed class Xubc7TextureDecodePipeline
                 return await DecodeReadyTextureAsync(source, outputTexPath, profile, maxDimension, token, expectedSourceHash).ConfigureAwait(false);
 
             Stream encodedAscf = source.EncodedStream!;
-            if (maxDimension == 0 || expectedSourceHash is not null)
+            if (!source.NeedsKtx2Staging(maxDimension, expectedSourceHash))
             {
                 byte[] ktx2;
                 await using (await _decodeLimiter.AcquireAsync(token).ConfigureAwait(false))
@@ -248,7 +247,7 @@ public sealed class Xubc7TextureDecodePipeline
                     throw new InvalidDataException("Unsupported KTX2 texture size.");
 
                 memoryLease = await _memory.AcquireAsync(bytes, cancellation).ConfigureAwait(false);
-                if (IsPreservedProfile(profile))
+                if (Xubc7TextureOutputPolicy.IsPreservedProfile(profile))
                     preserved = ArrayPool<byte>.Shared.Rent(prefixLength ?? checked((int)rawSize));
                 else
                     decoder = new Xubc7NativeModule.StreamingDecoder(checked((int)rawSize), firstMip, prefixLength);
@@ -284,14 +283,14 @@ public sealed class Xubc7TextureDecodePipeline
         => TryEstimateWorkingSet(header, inputBytes, 0, out _, out workingSetBytes);
 
     internal static bool TryEstimateWorkingSet(ReadOnlySpan<byte> header, long inputBytes, int maxDimension,
-        out int firstMip, out long workingSetBytes, int? prefixLength = null)
+        out int firstMip, out long workingSetBytes)
     {
         firstMip = 0;
         workingSetBytes = 0;
         if (!TryReadKtx2Layout(header, inputBytes, out var layout))
             return false;
         firstMip = layout.SelectFirstMip(maxDimension);
-        return layout.TryEstimateWorkingSet(prefixLength ?? inputBytes, firstMip, out workingSetBytes);
+        return layout.TryEstimateWorkingSet(inputBytes, firstMip, out workingSetBytes);
     }
 
     private static bool TryReadKtx2Layout(ReadOnlySpan<byte> header, long inputBytes, out Ktx2Layout layout)
@@ -364,13 +363,10 @@ public sealed class Xubc7TextureDecodePipeline
         }
     }
 
-    private static bool IsPreservedProfile(string profile)
-        => string.Equals(profile, LightlessFiles.DerivedXubc7PreservedProfile, StringComparison.OrdinalIgnoreCase);
-
     private static Xubc7TextureDecodeResult TranscodeToFile(ReadOnlySpan<byte> ktx2, string outputTexPath, string profile, int firstMip,
         int? fullSize = null, string? expectedSourceHash = null)
     {
-        if (IsPreservedProfile(profile))
+        if (Xubc7TextureOutputPolicy.IsPreservedProfile(profile))
         {
             int archiveSize = fullSize ?? ktx2.Length;
             int inputSize = ktx2.Length;
@@ -416,6 +412,9 @@ internal readonly struct Xubc7TextureInput
     internal string? PrefixPath { get; }
     internal ReadOnlyMemory<byte> BufferedPrefix { get; }
     internal IAsyncDisposable? BufferOwner { get; }
+
+    internal bool NeedsKtx2Staging(int maxDimension, string? expectedSourceHash)
+        => Prefix is null && Scheduler is null && maxDimension != 0 && expectedSourceHash is null;
 
     internal Xubc7TextureInput(Stream stream, IAscfStreamDecodeScheduler? scheduler, long? encodedLength)
     {

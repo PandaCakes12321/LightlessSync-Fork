@@ -1,11 +1,13 @@
 using LightlessSync.API.Data.Enum;
 using LightlessSync.Interop.Ipc;
+using LightlessSync.Interop.Ipc.Penumbra;
 using LightlessSync.PlayerData.Factories;
 using LightlessSync.PlayerData.Handlers;
 using LightlessSync.Services.CharaData;
 using LightlessSync.Services.CharaData.Models;
 using LightlessSync.Services.Mediator;
 using Microsoft.Extensions.Logging;
+using Penumbra.Api.Enums;
 
 namespace LightlessSync.Services;
 
@@ -17,12 +19,13 @@ internal sealed class CharaDataCharacterHandler : DisposableMediatorSubscriberBa
     private readonly PenumbraTempCollectionJanitor _tempCollectionJanitor;
     private readonly Lock _handledCharaLock = new();
     private readonly Dictionary<int, HandledCharaDataEntry> _handledCharaData = [];
+    private readonly Dictionary<int, SemaphoreSlim> _appearanceSlots = [];
 
     internal IReadOnlyList<HandledCharaDataEntry> GetHandledCharaData()
     {
         lock (_handledCharaLock)
         {
-            return _handledCharaData.Values.ToList();
+            return _handledCharaData.Values.ToArray();
         }
     }
 
@@ -35,60 +38,109 @@ internal sealed class CharaDataCharacterHandler : DisposableMediatorSubscriberBa
         _gposeActors = gposeActors;
         _ipcManager = ipcManager;
         _tempCollectionJanitor = tempCollectionJanitor;
-        mediator.Subscribe<GposeEndMessage>(this, (_) =>
-        {
-            foreach (var chara in GetHandledCharaData())
-            {
-                FireAndForgetRevertHandledChara(chara);
-            }
-        });
-
+        mediator.Subscribe<GposeEndMessage>(this, _ => RevertAllInBackground());
     }
 
     protected override void Dispose(bool disposing)
     {
         base.Dispose(disposing);
-        foreach (var chara in GetHandledCharaData())
+        RevertAllInBackground();
+    }
+
+    internal async ValueTask<AppearanceSlot> AcquireAppearanceSlotAsync(int tableIndex, CancellationToken token)
+    {
+        SemaphoreSlim slot;
+        lock (_handledCharaLock)
         {
-            FireAndForgetRevertHandledChara(chara);
+            if (!_appearanceSlots.TryGetValue(tableIndex, out slot!))
+            {
+                slot = new(1, 1);
+                _appearanceSlots.Add(tableIndex, slot);
+            }
         }
+
+        await slot.WaitAsync(token).ConfigureAwait(false);
+        return new(slot);
+    }
+
+    internal readonly struct AppearanceSlot(SemaphoreSlim semaphore) : IDisposable
+    {
+        public void Dispose() => semaphore?.Release();
     }
 
     public async Task RevertChara(ActorIdentity actor, Guid? cPlusId, Guid penumbraCollection, bool revertGlamourer = true)
     {
         Guid applicationId = Guid.NewGuid();
-        using var handler = await TryCreateGameObjectHandler(actor).ConfigureAwait(false);
-        if (handler != null && revertGlamourer)
+        try
         {
-            await _ipcManager.Glamourer.RevertAsync(
-                Logger, handler, applicationId, CancellationToken.None).ConfigureAwait(false);
+            using var handler = await TryCreateGameObjectHandler(actor).ConfigureAwait(false);
+            if (handler != null && revertGlamourer)
+            {
+                await _ipcManager.Glamourer.RevertAsync(
+                    Logger, handler, applicationId, CancellationToken.None).ConfigureAwait(false);
+            }
+            if (cPlusId != null)
+            {
+                await _ipcManager.CustomizePlus.RevertByIdAsync(cPlusId).ConfigureAwait(false);
+            }
+            if ((await TryRemoveCollectionAsync(applicationId, penumbraCollection).ConfigureAwait(false)).Removed)
+            {
+                penumbraCollection = Guid.Empty;
+            }
+            if (handler != null)
+            {
+                await _ipcManager.Penumbra.RedrawAsync(Logger, handler, CancellationToken.None).ConfigureAwait(false);
+            }
         }
-        if (cPlusId != null)
+        finally
         {
-            await _ipcManager.CustomizePlus.RevertByIdAsync(cPlusId).ConfigureAwait(false);
-        }
-        _tempCollectionJanitor.Unregister(penumbraCollection);
-        await _ipcManager.Penumbra.RemoveTemporaryCollectionAsync(
-            Logger, applicationId, penumbraCollection).ConfigureAwait(false);
-        if (handler != null)
-        {
-            await _ipcManager.Penumbra.RedrawAsync(Logger, handler, CancellationToken.None).ConfigureAwait(false);
+            _tempCollectionJanitor.RelinquishCollectionForCleanupRetry(penumbraCollection);
         }
     }
 
-    public async Task<bool> RevertHandledChara(ActorIdentity actor)
+    internal void TrackTemporaryCollection(Guid id, McdfExtractionDirectory? extraction)
     {
-        var handled = TakeHandledChara(actor);
-        if (handled == null) return false;
-        await RevertChara(handled.Actor, handled.CustomizePlus, handled.PenumbraCollection).ConfigureAwait(false);
-        return true;
+        if (id == Guid.Empty) return;
+
+        _tempCollectionJanitor.Register(id, extraction?.DirectoryPath);
+        extraction?.TransferToCollection();
     }
 
-    public async Task<bool> RevertHandledChara(HandledCharaDataEntry? handled)
+    internal async Task<(bool Removed, PenumbraApiEc? Status)> TryRemoveCollectionAsync(Guid applicationId,
+        Guid collection, CancellationToken token = default)
     {
-        if (handled == null || !TakeHandledChara(handled)) return false;
+        var result = await _ipcManager.Penumbra.RemoveTemporaryCollectionAsync(Logger, applicationId, collection, token)
+            .ConfigureAwait(false);
+        bool removed = PenumbraCollections.IsRemovalAcknowledged(result);
+        if (removed)
+            await _tempCollectionJanitor.UnregisterCharaCollectionAsync(collection).ConfigureAwait(false);
+
+        return (removed, result);
+    }
+
+    internal async Task RevertPreviousAppearanceAsync(ActorIdentity actor)
+    {
+        if (TakeHandledChara(actor) is { } handled)
+            await RevertChara(handled.Actor, handled.CustomizePlus, handled.PenumbraCollection).ConfigureAwait(false);
+    }
+
+    internal async Task RevertHandledChara(HandledCharaDataEntry? handled, bool despawnActor = false)
+    {
+        if (handled == null) return;
+
+        using var slot = await AcquireAppearanceSlotAsync(handled.Actor.TableIndex, CancellationToken.None).ConfigureAwait(false);
+        if (!TakeHandledChara(handled)) return;
+
         await RevertChara(handled.Actor, handled.CustomizePlus, handled.PenumbraCollection).ConfigureAwait(false);
-        return true;
+        if (despawnActor && handled.SpawnedByLightless)
+            await _ipcManager.Brio.DespawnActorAsync(handled.Actor).ConfigureAwait(false);
+    }
+
+    internal async Task DespawnUnclaimedActorAsync(ActorIdentity actor)
+    {
+        using var slot = await AcquireAppearanceSlotAsync(actor.TableIndex, CancellationToken.None).ConfigureAwait(false);
+        if (GetHandledChara(actor) is null)
+            await _ipcManager.Brio.DespawnActorAsync(actor).ConfigureAwait(false);
     }
 
     internal void AddHandledChara(HandledCharaDataEntry handledCharaDataEntry)
@@ -97,7 +149,6 @@ internal sealed class CharaDataCharacterHandler : DisposableMediatorSubscriberBa
             || _gposeActors.ResolveAddress(handledCharaDataEntry.Actor) != handledCharaDataEntry.Actor.Address)
             throw new InvalidOperationException("The character changed during data application.");
 
-        _tempCollectionJanitor.Register(handledCharaDataEntry.PenumbraCollection);
         lock (_handledCharaLock)
         {
             _handledCharaData[handledCharaDataEntry.Actor.TableIndex] = handledCharaDataEntry;
@@ -134,8 +185,11 @@ internal sealed class CharaDataCharacterHandler : DisposableMediatorSubscriberBa
     {
         lock (_handledCharaLock)
         {
-            var handled = _handledCharaData.GetValueOrDefault(actor.TableIndex);
-            return handled?.Actor.Address == actor.Address ? handled : null;
+            return actor.Descriptor.Lifetime is { } lifetime
+                && _handledCharaData.TryGetValue(actor.TableIndex, out var handled)
+                && ReferenceEquals(lifetime, handled.Actor.Descriptor.Lifetime)
+                ? handled
+                : null;
         }
     }
 
@@ -143,12 +197,10 @@ internal sealed class CharaDataCharacterHandler : DisposableMediatorSubscriberBa
     {
         lock (_handledCharaLock)
         {
-            var handled = _handledCharaData.GetValueOrDefault(actor.TableIndex);
-            if (handled?.Actor.Address != actor.Address)
-                return null;
-
-            _handledCharaData.Remove(actor.TableIndex);
-            return handled;
+            // Only the current actor can replace the appearance owned by this slot.
+            return _gposeActors.IsCurrentLifetime(actor) && _handledCharaData.Remove(actor.TableIndex, out var handled)
+                ? handled
+                : null;
         }
     }
 
@@ -167,12 +219,13 @@ internal sealed class CharaDataCharacterHandler : DisposableMediatorSubscriberBa
         }
     }
 
-    private void FireAndForgetRevertHandledChara(HandledCharaDataEntry? handled)
+    private void RevertAllInBackground()
     {
-        _ = FireAndForgetRevertHandledCharaAsync(handled);
+        foreach (var chara in GetHandledCharaData())
+            _ = RevertInBackgroundAsync(chara);
     }
 
-    private async Task FireAndForgetRevertHandledCharaAsync(HandledCharaDataEntry? handled)
+    private async Task RevertInBackgroundAsync(HandledCharaDataEntry handled)
     {
         try
         {

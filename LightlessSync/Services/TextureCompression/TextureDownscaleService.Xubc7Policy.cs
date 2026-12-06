@@ -101,7 +101,7 @@ namespace LightlessSync.Services.TextureCompression
                 int maxDimension = capturedOutput?.MaxDimension ?? ResolveTargetMaxDimension();
                 if (mapKind == TextureMapKind.Index)
                 {
-                    (width, height) = CalculateTargetSize(width, height, maxDimension);
+                    (width, height) = TextureMipSelection.CalculateTargetSize(width, height, maxDimension);
                 }
                 else
                 {

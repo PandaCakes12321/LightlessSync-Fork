@@ -24,6 +24,9 @@ internal sealed class GposeActorService
     public Task<ActorIdentity?> GetLocalActorAsync()
         => _dalamudUtil.RunOnFrameworkThread(GetLocalActor);
 
+    internal bool IsCurrentLifetime(ActorIdentity actor)
+        => _actors.IsCurrentLifetime(actor.Descriptor);
+
     private unsafe ActorIdentity? GetLocalActor()
     {
         _dalamudUtil.EnsureIsOnFramework();

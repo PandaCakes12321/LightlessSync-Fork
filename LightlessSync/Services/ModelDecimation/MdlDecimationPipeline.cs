@@ -1,6 +1,7 @@
 using LightlessSync.FileCache;
 using LightlessSync.FileFormats;
 using LightlessSync.Services.ModelDecimation.Engine;
+using LightlessSync.Utils;
 using Microsoft.Extensions.Logging;
 using System.Diagnostics;
 using MdlFile = Penumbra.GameData.Files.Models.MdlFile;
@@ -23,7 +24,7 @@ public sealed class MdlDecimationPipeline(
         var stopwatch = Stopwatch.StartNew();
         try
         {
-            var (mdl, metadata, sourceBytes, reason) = await TryReadModelAsync(sourcePath, cancellationToken).ConfigureAwait(false);
+            var (mdl, metadata, sourceBytes, reason) = await ReadModelAsync(sourcePath, cancellationToken).ConfigureAwait(false);
             if (mdl == null || metadata == null)
             {
                 return MdlDecimationResult.Skipped(reason);
@@ -161,7 +162,7 @@ public sealed class MdlDecimationPipeline(
                 sourceBytes,
                 outputData.Length,
                 stopwatch.Elapsed.TotalMilliseconds);
-            return new MdlDecimationResult(true, decimatedMeshes, sourceTriangles, outputTriangles, null, originalTriangles);
+            return new MdlDecimationResult(MdlDecimationOutcome.Written, decimatedMeshes, sourceTriangles, outputTriangles, null, originalTriangles);
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
         {
@@ -170,11 +171,11 @@ public sealed class MdlDecimationPipeline(
         catch (Exception ex)
         {
             logger.LogWarning(ex, "Failed to decimate model {Path}", sourcePath);
-            return MdlDecimationResult.Skipped(ex.Message);
+            return MdlDecimationResult.Failed(ex.Message);
         }
     }
 
-    private async Task<(MdlFile? Model, MdlPreservedMetadata? Metadata, int SourceBytes, string? Reason)> TryReadModelAsync(
+    private async Task<(MdlFile? Model, MdlPreservedMetadata? Metadata, int SourceBytes, string? Reason)> ReadModelAsync(
         string sourcePath, CancellationToken cancellationToken)
     {
         Exception? lastError = null;
@@ -201,7 +202,7 @@ public sealed class MdlDecimationPipeline(
                     ? (model, metadata, data.Length, null)
                     : (null, null, data.Length, reason);
             }
-            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            catch (IOException ex)
             {
                 lastError = ex;
             }
@@ -212,8 +213,7 @@ public sealed class MdlDecimationPipeline(
             }
         }
 
-        logger.LogDebug(lastError, "Failed to read model after {Attempts} attempts: {Path}", ReadAttempts, sourcePath);
-        return (null, null, 0, "source file remained unavailable");
+        throw new IOException($"Source model remained unavailable after {ReadAttempts} attempts.", lastError);
     }
 
     private async Task WriteAtomicAsync(string destinationPath, byte[] data, CancellationToken cancellationToken)
@@ -246,34 +246,31 @@ public sealed class MdlDecimationPipeline(
         }
     }
 
-    internal static async Task MovePreparedOutputAsync(string temporaryPath, string destinationPath, CancellationToken cancellationToken)
-    {
-        for (int attempt = 0; attempt < ReadAttempts; ++attempt)
-        {
-            cancellationToken.ThrowIfCancellationRequested();
-            try
-            {
-                File.Move(temporaryPath, destinationPath, overwrite: true);
-                return;
-            }
-            catch (Exception ex) when (attempt + 1 < ReadAttempts
-                && ex is IOException or UnauthorizedAccessException
-                && (ex.HResult & 0xffff) is 5 or 32 or 33)
-            {
-                await Task.Delay(ReadRetryDelayMs, cancellationToken).ConfigureAwait(false);
-            }
-        }
-    }
+    internal static Task MovePreparedOutputAsync(string temporaryPath, string destinationPath, CancellationToken cancellationToken)
+        => CachePathUtils.ReplaceStagedFileAsync(temporaryPath, destinationPath, ReadAttempts,
+            TimeSpan.FromMilliseconds(ReadRetryDelayMs), cancellationToken);
+}
+
+internal enum MdlDecimationOutcome
+{
+    Failed,
+    Rejected,
+    Written,
 }
 
 internal readonly record struct MdlDecimationResult(
-    bool Written,
+    MdlDecimationOutcome Outcome,
     int DecimatedMeshes,
     int SourceTriangles,
     int OutputTriangles,
     string? Reason,
     ModelTriangleData? OriginalTriangles)
 {
+    public bool Written => Outcome == MdlDecimationOutcome.Written;
+
     public static MdlDecimationResult Skipped(string? reason)
-        => new(false, 0, 0, 0, reason, null);
+        => new(MdlDecimationOutcome.Rejected, 0, 0, 0, reason, null);
+
+    public static MdlDecimationResult Failed(string? reason)
+        => new(MdlDecimationOutcome.Failed, 0, 0, 0, reason, null);
 }

@@ -189,14 +189,9 @@ public sealed partial class TextureDownscaleService
         _downscaledPaths.Track(key, destination);
         _sizeCache.InvalidateHash(hash);
         if (outputChanged)
-        {
-            _outputVersions.AddOrUpdate(hash, 1, static (_, version) => version + 1);
             _logger.LogDebug("Downscaled texture {Hash} -> {Path}", hash, destination);
-        }
         else
-        {
             _logger.LogTrace("Reusing optimized texture {Hash} -> {Path}", hash, destination);
-        }
 
         _fileCacheManager.RegisterOptimizedFile(hash, sourcePath, destination,
             preserveOriginal || _playerPerformanceConfigService.Current.KeepOriginalTextureFiles);

@@ -26,8 +26,8 @@ public sealed class PairAssetOptimizationScheduler(
         CancellationToken cancellationToken,
         Func<string, DownloadAssetSource?>? resolveSource = null)
     {
-        List<PairAssetOptimizationWork>? scheduledTextures = null;
-        List<PairAssetOptimizationWork>? scheduledModels = null;
+        List<AssetOptimizationJob>? scheduledTextures = null;
+        List<AssetOptimizationJob>? scheduledModels = null;
         var missingTextures = 0;
         var missingModels = 0;
 
@@ -40,7 +40,7 @@ public sealed class PairAssetOptimizationScheduler(
                     continue;
 
                 var outputPolicy = resolveSource?.Invoke(target.Hash) is { } source ? source.Xubc7 : resolveXubc7Policy(target.GamePaths);
-                if (!textureOptimizationService.TryResolveTextureSourcePath(target.Hash, outputPolicy, out var sourcePath))
+                if (textureOptimizationService.FindTextureSourcePath(target.Hash, outputPolicy) is not { } sourcePath)
                 {
                     missingTextures++;
                     continue;
@@ -53,17 +53,17 @@ public sealed class PairAssetOptimizationScheduler(
                 if (forceRebuild)
                     textureDownscaleService.TryClearDownscaledTexture(target.Hash, deleteFile: true);
 
-                var outputVersion = textureDownscaleService.GetOutputVersion(target.Hash);
-                if (textureOptimizationService.ScheduleTexture(
-                        target.Hash,
-                        sourcePath,
-                        target.GamePaths,
-                        preserveOriginal: forceRebuild,
-                        priority,
-                        cancellationToken,
-                        forceRebuild ? "manual pair reprocess" : "pair realization"))
+                var job = textureOptimizationService.ScheduleTexture(
+                    target.Hash,
+                    sourcePath,
+                    target.GamePaths,
+                    preserveOriginal: forceRebuild,
+                    priority,
+                    cancellationToken,
+                    forceRebuild ? "manual pair reprocess" : "pair realization");
+                if (job is { } scheduled)
                 {
-                    (scheduledTextures ??= []).Add(new PairAssetOptimizationWork(target.Hash, outputVersion));
+                    (scheduledTextures ??= []).Add(scheduled);
                 }
             }
         }
@@ -88,14 +88,10 @@ public sealed class PairAssetOptimizationScheduler(
             if (forceRebuild)
                 modelDecimationService.TryClearDecimatedModel(target.Hash, deleteFile: true);
 
-            var outputVersion = modelDecimationService.GetOutputVersion(target.Hash);
-            var wasScheduled = forceRebuild
-                ? modelDecimationService.TryScheduleDecimationPreserveOriginal(
-                    target.Hash, sourcePath, gamePath, cancellationToken, priority)
-                : modelDecimationService.TryScheduleDecimation(
-                    target.Hash, sourcePath, gamePath, cancellationToken, priority);
-            if (wasScheduled)
-                (scheduledModels ??= []).Add(new PairAssetOptimizationWork(target.Hash, outputVersion));
+            var job = modelDecimationService.ScheduleDecimationJob(
+                target.Hash, sourcePath, gamePath, preserveOriginal: forceRebuild, cancellationToken, priority);
+            if (job is { } scheduled)
+                (scheduledModels ??= []).Add(scheduled);
         }
 
         if (scheduledTextures is null && scheduledModels is null && missingTextures == 0 && missingModels == 0)
@@ -108,25 +104,6 @@ public sealed class PairAssetOptimizationScheduler(
             missingModels);
     }
 
-    internal Task WaitForJobsAsync(IEnumerable<string>? textures, IEnumerable<string>? models, CancellationToken token)
-    {
-        var textureJobs = textureDownscaleService.WaitForPendingJobsAsync(textures, CancellationToken.None);
-        var modelJobs = modelDecimationService.WaitForPendingJobsAsync(models, CancellationToken.None);
-        var jobs = textureJobs.IsCompletedSuccessfully ? modelJobs
-            : modelJobs.IsCompletedSuccessfully ? textureJobs : Task.WhenAll(textureJobs, modelJobs);
-        return jobs.WaitAsync(token);
-    }
-
-    internal async Task<(bool TexturesChanged, bool ModelsChanged)> WaitForChangesAsync(
-        IReadOnlyList<PairAssetOptimizationWork> textures, IReadOnlyList<PairAssetOptimizationWork> models, CancellationToken token)
-    {
-        await WaitForJobsAsync(textures.Count == 0 ? null : textures.Select(static work => work.Hash),
-            models.Count == 0 ? null : models.Select(static work => work.Hash), token).ConfigureAwait(false);
-        token.ThrowIfCancellationRequested();
-        return (textures.Any(work => work.HasNewOutput(textureDownscaleService.GetOutputVersion(work.Hash))),
-            models.Any(work => work.HasNewOutput(modelDecimationService.GetOutputVersion(work.Hash))));
-    }
-
     private static bool AlternateOutputExists(string sourcePath, string preferredPath)
         => !CachePathUtils.LocalPathComparer.Equals(preferredPath, sourcePath) && File.Exists(preferredPath);
 
@@ -136,23 +113,17 @@ public sealed class PairAssetOptimizationScheduler(
             ?? string.Empty;
 }
 
-/// <summary> one scheduled optimization and the output version observed before it started </summary>
-public readonly record struct PairAssetOptimizationWork(string Hash, long OutputVersion)
-{
-    internal bool HasNewOutput(long currentVersion) => currentVersion > OutputVersion;
-}
-
 /// <summary> optimization work scheduled from a complete pair asset set </summary>
-public sealed class PairAssetOptimizationScheduleResult(
-    IReadOnlyList<PairAssetOptimizationWork> textureWork,
-    IReadOnlyList<PairAssetOptimizationWork> modelWork,
+internal sealed class PairAssetOptimizationScheduleResult(
+    IReadOnlyList<AssetOptimizationJob> textureWork,
+    IReadOnlyList<AssetOptimizationJob> modelWork,
     int missingTextureSources,
     int missingModelSources)
 {
     public static PairAssetOptimizationScheduleResult Empty { get; } = new([], [], 0, 0);
 
-    public IReadOnlyList<PairAssetOptimizationWork> TextureWork { get; } = textureWork;
-    public IReadOnlyList<PairAssetOptimizationWork> ModelWork { get; } = modelWork;
+    public IReadOnlyList<AssetOptimizationJob> TextureWork { get; } = textureWork;
+    public IReadOnlyList<AssetOptimizationJob> ModelWork { get; } = modelWork;
     public int MissingTextureSources { get; } = missingTextureSources;
     public int MissingModelSources { get; } = missingModelSources;
 }

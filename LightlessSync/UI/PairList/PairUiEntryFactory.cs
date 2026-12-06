@@ -71,7 +71,7 @@ public sealed class PairUiEntryFactory
     {
         try
         {
-            return BuildEntries(snapshot, options, include);
+            return BuildEntriesCore(snapshot, options, include);
         }
         catch (Exception ex)
         {
@@ -79,12 +79,6 @@ public sealed class PairUiEntryFactory
             return Array.Empty<PairUiEntry>();
         }
     }
-
-    internal IReadOnlyList<PairUiEntry> BuildEntries(
-        PairCollectionView snapshot,
-        PairUiEntryBuildOptions options,
-        Func<Pair, bool>? include)
-        => BuildEntriesCore(snapshot, options, include);
 
     internal IReadOnlyList<PairUiEntry> BuildCachedEntries(
         PairCollectionView snapshot, PairUiEntryBuildOptions options, PairUiEntryCache cache)
@@ -148,7 +142,6 @@ public sealed class PairUiEntryFactory
         var ownPaused = ownPermissions.IsPaused();
         var otherPaused = otherPermissions.IsPaused();
         var maskAsOffline = otherPaused && !ownPaused;
-        var isPaused = ownPaused;
         var isOnline = pair.IsOnline && !maskAsOffline;
         var isVisible = runtimeState.IsVisible && !maskAsOffline;
 
@@ -163,7 +156,7 @@ public sealed class PairUiEntryFactory
             pair.IsTemporaryOnly,
             pair.IsOneSidedPair,
             pair.HasAnyConnection(),
-            isPaused,
+            ownPaused,
             ownPermissions,
             otherPermissions,
             userPair.IndividualPairStatus,

@@ -24,10 +24,9 @@ public sealed class ModelDecimationService
     private readonly MdlCachedOutputValidator          _cachedOutputValidator;
     private readonly Func<string, bool>                _isUsableCachedOutput;
 
-    private readonly TaskRegistry<string> _decimationDeduplicator = new();
+    private readonly TaskRegistry<string> _decimationDeduplicator = new(StringComparer.OrdinalIgnoreCase);
     private readonly ProcessedAssetPathTracker _decimatedPaths;
-    private readonly ConcurrentDictionary<string, byte> _failedHashes = new(StringComparer.OrdinalIgnoreCase);
-    private readonly ConcurrentDictionary<string, long> _outputVersions = new(StringComparer.OrdinalIgnoreCase);
+    private readonly ConcurrentDictionary<string, ModelDecimationSettings?> _failures = new(StringComparer.OrdinalIgnoreCase);
     private readonly ConcurrentDictionary<string, byte> _suppressedHashes = new(StringComparer.OrdinalIgnoreCase);
     private readonly ConcurrentDictionary<string, MdlDecimationSupport> _decimationSupportByHash = new(StringComparer.OrdinalIgnoreCase);
     private readonly ConcurrentDictionary<string, byte> _unsafeOutputCleanupHashes = new(StringComparer.OrdinalIgnoreCase);
@@ -63,13 +62,7 @@ public sealed class ModelDecimationService
         string? gamePath = null,
         CancellationToken cancellationToken = default,
         AssetProcessingPriority priority = AssetProcessingPriority.Background)
-        => ScheduleDecimationInternal(
-            hash,
-            filePath,
-            gamePath,
-            preserveOriginal: _performanceConfigService.Current.KeepOriginalModelFiles,
-            priority,
-            cancellationToken);
+        => ScheduleDecimationJob(hash, filePath, gamePath, preserveOriginal: false, cancellationToken, priority) is not null;
 
     public bool TryScheduleDecimationPreserveOriginal(
         string hash,
@@ -77,52 +70,53 @@ public sealed class ModelDecimationService
         string? gamePath = null,
         CancellationToken cancellationToken = default,
         AssetProcessingPriority priority = AssetProcessingPriority.Background)
-        => ScheduleDecimationInternal(hash, filePath, gamePath, preserveOriginal: true, priority, cancellationToken);
+        => ScheduleDecimationJob(hash, filePath, gamePath, preserveOriginal: true, cancellationToken, priority) is not null;
 
-    private bool ScheduleDecimationInternal(
+    internal AssetOptimizationJob? ScheduleDecimationJob(
         string hash,
         string filePath,
         string? gamePath,
         bool preserveOriginal,
-        AssetProcessingPriority priority,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        AssetProcessingPriority priority)
     {
         if (!ManagedAssetPathUtils.IsCacheManagedAssetPath(filePath, _configService.Current.CacheFolder, "mdl"))
         {
             _logger.LogDebug("Skipping model decimation for {Hash}, source path is outside cache folder: {Path}", hash, filePath);
-            return false;
+            return null;
         }
 
         if (_suppressedHashes.ContainsKey(hash) || cancellationToken.IsCancellationRequested)
         {
-            return false;
+            return null;
         }
 
-        if (_decimationDeduplicator.TryGetExisting(hash, out _))
+        if (_decimationDeduplicator.TryGetExisting(hash, out var existing))
         {
-            return true;
+            return new(hash, (Task<bool>)existing);
         }
 
-        if (_decimatedPaths.TryGetLiveTrackedPath(hash, out _, _isUsableCachedOutput) || _failedHashes.ContainsKey(hash))
+        if (_decimatedPaths.TryGetLiveTrackedPath(hash, out _, _isUsableCachedOutput))
         {
-            return false;
+            return null;
         }
 
         if (!ShouldScheduleDecimationCore(hash, filePath, gamePath))
         {
-            return false;
+            return null;
         }
 
         _logger.LogDebug("Queued model decimation for {Hash}", hash);
 
-        _decimationDeduplicator.GetOrStart(hash, () => StartScheduledDecimationAsync(
+        bool keepSource = preserveOriginal || _performanceConfigService.Current.KeepOriginalModelFiles;
+        var job = _decimationDeduplicator.GetOrStart(hash, () => StartScheduledDecimationAsync(
             hash,
             "Model decimation",
-            ct => DecimateInternalAsync(hash, filePath, preserveOriginal: preserveOriginal, cancellationToken: ct),
+            ct => DecimateInternalAsync(hash, filePath, ct, keepSource),
             cancellationToken,
             $"Decimate {hash}",
             priority));
-        return true;
+        return new(hash, job);
     }
 
     public void ScheduleBatchDecimation(
@@ -132,7 +126,8 @@ public sealed class ModelDecimationService
         bool allowPenumbraMutation = false,
         CancellationToken cancellationToken = default)
     {
-        if (!ShouldScheduleBatchDecimation(hash, filePath, settings, allowPenumbraMutation))
+        if (!TryNormalizeSettings(settings, out ModelDecimationSettings normalized)
+            || !ShouldScheduleBatchDecimation(hash, filePath, allowPenumbraMutation))
         {
             return;
         }
@@ -147,7 +142,7 @@ public sealed class ModelDecimationService
             return;
         }
 
-        _failedHashes.TryRemove(hash, out _);
+        _failures.TryRemove(hash, out _);
         _decimatedPaths.Remove(hash);
 
         _logger.LogInformation("Queued batch model decimation for {Hash}", hash);
@@ -158,22 +153,18 @@ public sealed class ModelDecimationService
             ct => DecimateInternalAsync(
                 hash,
                 filePath,
-                settings,
-                allowExisting: false,
-                preserveOriginal: false,
-                destinationOverride: filePath,
-                registerDecimatedPath: false,
-                allowPenumbraMutation: allowPenumbraMutation,
-                cancellationToken: ct),
+                ct,
+                batchSettings: normalized,
+                allowPenumbraMutation: allowPenumbraMutation),
             cancellationToken,
             $"BatchDecimate {hash}",
             AssetProcessingPriority.Background));
     }
 
-    private async Task StartScheduledDecimationAsync(
+    private async Task<bool> StartScheduledDecimationAsync(
         string hash,
         string operation,
-        Func<CancellationToken, Task> work,
+        Func<CancellationToken, Task<bool>> work,
         CancellationToken token,
         string queueLabel,
         AssetProcessingPriority priority)
@@ -185,46 +176,41 @@ public sealed class ModelDecimationService
             _logger.LogDebug("{Operation} readiness completed with failed ownership for {Hash}; continuing with current file state.", operation, hash);
         }
 
-        await _processingQueue.Enqueue(
-            queuedToken => ExecuteScheduledDecimationAsync(hash, operation, work, queuedToken),
-            token,
-            queueLabel,
-            priority).ConfigureAwait(false);
-    }
+        bool outputChanged = false;
+        await _processingQueue.Enqueue(ExecuteAsync, token, queueLabel, priority).ConfigureAwait(false);
+        return outputChanged;
 
-    private async Task ExecuteScheduledDecimationAsync(
-        string hash,
-        string operation,
-        Func<CancellationToken, Task> work,
-        CancellationToken token)
-    {
-        try
+        async Task ExecuteAsync(CancellationToken queuedToken)
         {
-            token.ThrowIfCancellationRequested();
-            await using var mutationLease = await _assetReadinessService
-                .AcquireMutationLeaseAsync(hash, "mdl", token)
-                .ConfigureAwait(false);
-            await work(token).ConfigureAwait(false);
-        }
-        catch (OperationCanceledException) when (token.IsCancellationRequested)
-        {
-            throw;
-        }
-        catch (Exception ex)
-        {
-            _failedHashes[hash] = 1;
-            _logger.LogWarning(ex, "{Operation} failed for {Hash}", operation, hash);
+            try
+            {
+                queuedToken.ThrowIfCancellationRequested();
+                await using var mutationLease = await _assetReadinessService
+                    .AcquireMutationLeaseAsync(hash, "mdl", queuedToken)
+                    .ConfigureAwait(false);
+                outputChanged = await work(queuedToken).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException) when (queuedToken.IsCancellationRequested)
+            {
+                throw;
+            }
+            catch (Exception ex)
+            {
+                outputChanged = false;
+                _failures[hash] = null;
+                _logger.LogWarning(ex, "{Operation} failed for {Hash}", operation, hash);
+            }
         }
     }
 
     private bool ShouldScheduleDecimationCore(string hash, string filePath, string? gamePath)
     {
-        var threshold = Math.Max(0, _performanceConfigService.Current.ModelDecimationTriangleThreshold);
-        return IsDecimationEnabled()
+        return TryGetDecimationSettings(out ModelDecimationSettings settings)
+            && (!_failures.TryGetValue(hash, out var rejectedSettings) || rejectedSettings != settings)
             && !ModelDecimationCache.IsCachedOutput(filePath, _configService.Current.CacheFolder)
             && IsDecimationAllowed(gamePath)
             && GetDecimationSupport(hash, filePath) == MdlDecimationSupport.Supported
-            && !ShouldSkipByTriangleCache(hash, threshold);
+            && !ShouldSkipByTriangleCache(hash, settings.TriangleThreshold);
     }
 
     public void SetDecimationSuppressed(IEnumerable<string> hashes, bool suppressed)
@@ -293,9 +279,6 @@ public sealed class ModelDecimationService
     public string GetPreferredPath(string hash, string originalPath, string? gamePath)
         => GetPreferredPathCore(hash, originalPath, gamePath);
 
-    internal long GetOutputVersion(string hash)
-        => _outputVersions.TryGetValue(hash, out var version) ? version : 0;
-
     public bool IsDecimationAllowedForPath(string? gamePath)
         => IsDecimationAllowed(gamePath);
 
@@ -306,7 +289,7 @@ public sealed class ModelDecimationService
             return false;
         }
 
-        _failedHashes.TryRemove(hash, out _);
+        _failures.TryRemove(hash, out _);
         string candidate = ModelDecimationCache.GetPath(_configService.Current.CacheFolder, hash);
         return _decimatedPaths.TryClear(hash, deleteFile, path =>
         {
@@ -347,7 +330,7 @@ public sealed class ModelDecimationService
     }
 
     public bool HasFailed(string hash)
-        => !string.IsNullOrWhiteSpace(hash) && _failedHashes.ContainsKey(hash);
+        => !string.IsNullOrWhiteSpace(hash) && _failures.ContainsKey(hash);
 
     private MdlDecimationSupport GetDecimationSupport(string hash, string sourcePath)
     {
@@ -385,103 +368,52 @@ public sealed class ModelDecimationService
         TryClearDecimatedModel(hash);
     }
 
-    private async Task DecimateInternalAsync(
+    private async Task<bool> DecimateInternalAsync(
         string hash,
-        string sourcePath,
-        bool preserveOriginal,
-        bool allowPenumbraMutation = false,
-        CancellationToken cancellationToken = default)
+        string filePath,
+        CancellationToken cancellationToken,
+        bool preserveOriginal = false,
+        ModelDecimationSettings? batchSettings = null,
+        bool allowPenumbraMutation = false)
     {
         cancellationToken.ThrowIfCancellationRequested();
 
-        if (!TryGetDecimationSettings(out var settings))
+        if (batchSettings is not { } settings && !TryGetDecimationSettings(out settings))
         {
             _logger.LogDebug("Model decimation disabled or invalid settings for {Hash}", hash);
-            return;
+            return false;
         }
 
-        await DecimateInternalAsync(
-                hash,
-                sourcePath,
-                settings,
-                allowExisting: true,
-                preserveOriginal: preserveOriginal,
-                allowPenumbraMutation: allowPenumbraMutation,
-                cancellationToken: cancellationToken)
-            .ConfigureAwait(false);
-    }
-
-    private async Task DecimateInternalAsync(
-        string hash,
-        string sourcePath,
-        ModelDecimationSettings settings,
-        bool allowExisting,
-        bool preserveOriginal,
-        string? destinationOverride = null,
-        bool registerDecimatedPath = true,
-        bool allowPenumbraMutation = false,
-        CancellationToken cancellationToken = default)
-    {
         cancellationToken.ThrowIfCancellationRequested();
-
-        var mutableSourcePath = await ManagedAssetPathUtils.ResolveMutableManagedPathAsync(
-                _fileCacheManager,
-                hash,
-                sourcePath,
-                "mdl",
-                cancellationToken,
-                allowPenumbraMutation: allowPenumbraMutation,
-                attempts: 1)
-            .ConfigureAwait(false);
-        if (string.IsNullOrWhiteSpace(mutableSourcePath))
+        var sourcePath = _fileCacheManager.ResolveMutableManagedPath(hash, filePath, ".mdl", allowPenumbraMutation);
+        if (sourcePath is null && File.Exists(filePath))
         {
-            if (!File.Exists(sourcePath))
-            {
-                _failedHashes[hash] = 1;
-                _logger.LogWarning("Cannot decimate model {Hash}; source path missing: {Path}", hash, sourcePath);
-                return;
-            }
-
-            _logger.LogDebug("Skipping model decimation for {Hash}; no mutable cache path resolved from: {Path}", hash, sourcePath);
-            return;
+            _logger.LogDebug("Skipping model decimation for {Hash}; no mutable cache path resolved from: {Path}", hash, filePath);
+            return false;
         }
 
-        sourcePath = mutableSourcePath;
-
-        if (!File.Exists(sourcePath))
+        if (sourcePath is null || !File.Exists(sourcePath))
         {
-            _failedHashes[hash] = 1;
-            _logger.LogWarning("Cannot decimate model {Hash}; source path missing: {Path}", hash, sourcePath);
-            return;
-        }
-
-        if (!TryNormalizeSettings(settings, out var normalized))
-        {
-            _logger.LogDebug("Model decimation skipped for {Hash}; invalid settings.", hash);
-            return;
+            _failures[hash] = null;
+            _logger.LogWarning("Cannot decimate model {Hash}; source path missing: {Path}", hash, sourcePath ?? filePath);
+            return false;
         }
 
         _logger.LogDebug(
             "Starting model decimation for {Hash} (threshold {Threshold}, ratio {Ratio:0.##}, avoid body intersection {AvoidBodyIntersection})",
             hash,
-            normalized.TriangleThreshold,
-            normalized.TargetRatio,
-            normalized.AvoidBodyIntersection);
+            settings.TriangleThreshold,
+            settings.TargetRatio,
+            settings.AvoidBodyIntersection);
 
-        var destination = destinationOverride ?? ModelDecimationCache.GetPath(_configService.Current.CacheFolder, hash);
-        var inPlace = string.Equals(destination, sourcePath, StringComparison.OrdinalIgnoreCase);
-        if (!inPlace && File.Exists(destination))
+        bool registerCachedOutput = batchSettings is null;
+        string destination = registerCachedOutput ? ModelDecimationCache.GetPath(_configService.Current.CacheFolder, hash) : filePath;
+        if (registerCachedOutput && !string.Equals(destination, sourcePath, StringComparison.OrdinalIgnoreCase)
+            && File.Exists(destination) && _cachedOutputValidator.IsUsable(destination))
         {
-            if (allowExisting && _cachedOutputValidator.IsUsable(destination))
-            {
-                if (registerDecimatedPath)
-                {
-                    await _xivDataAnalyzer.GetOriginalTrianglesAsync(hash).WaitAsync(cancellationToken).ConfigureAwait(false);
-                    RegisterDecimatedModel(hash, sourcePath, destination, preserveOriginal);
-                }
-                return;
-            }
-
+            await _xivDataAnalyzer.GetOriginalTrianglesAsync(hash).WaitAsync(cancellationToken).ConfigureAwait(false);
+            RegisterDecimatedModel(hash, sourcePath, destination, preserveOriginal);
+            return true;
         }
 
         cancellationToken.ThrowIfCancellationRequested();
@@ -492,31 +424,32 @@ public sealed class ModelDecimationService
         var result = await _pipeline.DecimateAsync(
                 sourcePath,
                 destination,
-                normalized,
+                settings,
                 cancellationToken).ConfigureAwait(false);
         if (!result.Written)
         {
-            _failedHashes[hash] = 1;
+            _failures[hash] = result.Outcome == MdlDecimationOutcome.Rejected ? settings : null;
             _logger.LogDebug("Model decimation skipped for {Hash}: {Reason}", hash, result.Reason);
-            return;
+            return false;
         }
 
         if (sourceIsOriginal)
         {
             _xivDataAnalyzer.StoreOriginalTriangles(hash, result.OriginalTriangles);
         }
-        if (registerDecimatedPath)
+        if (registerCachedOutput)
         {
             RegisterDecimatedModel(hash, sourcePath, destination, preserveOriginal);
         }
         _logger.LogDebug("Decimated model {Hash} -> {Path}", hash, destination);
         _mediator.Publish(new ModelDecimationCompletedMessage(hash, sourcePath));
+        return registerCachedOutput;
     }
 
     private void RegisterDecimatedModel(string hash, string sourcePath, string destination, bool preserveOriginal)
     {
+        _failures.TryRemove(hash, out _);
         _decimatedPaths.Track(hash, destination);
-        _outputVersions.AddOrUpdate(hash, 1, static (_, version) => version + 1);
         if (_fileCacheManager.RegisterOptimizedFile(hash, sourcePath, destination,
                 preserveOriginal || _performanceConfigService.Current.KeepOriginalModelFiles))
             _cachedOutputValidator.Forget(sourcePath);
@@ -591,7 +524,7 @@ public sealed class ModelDecimationService
         }
 
         settings = new ModelDecimationSettings(
-            Math.Max(0, config.ModelDecimationTriangleThreshold),
+            config.ModelDecimationTriangleThreshold,
             config.ModelDecimationTargetRatio,
             config.ModelDecimationAvoidBodyIntersection);
 
@@ -615,7 +548,7 @@ public sealed class ModelDecimationService
         return true;
     }
 
-    private bool ShouldScheduleBatchDecimation(string hash, string filePath, ModelDecimationSettings settings, bool allowPenumbraMutation)
+    private bool ShouldScheduleBatchDecimation(string hash, string filePath, bool allowPenumbraMutation)
     {
         if (string.IsNullOrWhiteSpace(filePath) || !filePath.EndsWith(".mdl", StringComparison.OrdinalIgnoreCase))
         {
@@ -628,8 +561,7 @@ public sealed class ModelDecimationService
         }
 
         return !ModelDecimationCache.IsCachedOutput(filePath, _configService.Current.CacheFolder)
-            && GetDecimationSupport(hash, filePath) == MdlDecimationSupport.Supported
-            && TryNormalizeSettings(settings, out _);
+            && GetDecimationSupport(hash, filePath) == MdlDecimationSupport.Supported;
     }
 
     private string? GetExistingDecimatedPath(string hash)

@@ -373,3 +373,11 @@ public readonly record struct AssetProcessingQueueMetrics(
     int PendingCount,
     int ActiveCount,
     int WorkerCount);
+
+internal readonly record struct AssetOptimizationJob(string Hash, Task<bool> Completion)
+{
+    internal bool HasNewOutput => Completion.IsCompletedSuccessfully && Completion.Result;
+
+    internal static Task WaitForPendingAsync(IEnumerable<Task> jobs, CancellationToken token)
+        => Task.WhenAll(jobs.Where(static job => !job.IsCompleted)).WaitAsync(token);
+}

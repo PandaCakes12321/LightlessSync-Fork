@@ -10,4 +10,5 @@ public interface IConfigService<out T> : IDisposable where T : ILightlessConfigu
     public event EventHandler? ConfigSave;
     public event EventHandler? ConfigReload;
     void UpdateLastWriteTime();
+    internal T? GetForSave() => Current;
 }

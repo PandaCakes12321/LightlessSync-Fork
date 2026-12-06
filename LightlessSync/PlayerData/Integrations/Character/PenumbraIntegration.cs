@@ -319,7 +319,7 @@ internal sealed class PenumbraIntegration(IPenumbraCapture capture, IPenumbraRea
         }
 
         var result = runtimeResult.Value;
-        if (result is not (PenumbraApiEc.Success or PenumbraApiEc.CollectionMissing))
+        if (!PenumbraCollections.IsRemovalAcknowledged(result))
         {
             return PairCleanupStepResult.Retry(result.HasValue
                 ? $"Penumbra rejected collection release: {result.Value}"
@@ -467,7 +467,7 @@ internal sealed class PenumbraIntegration(IPenumbraCapture capture, IPenumbraRea
         {
             var runtimeResult = await realization.ReleaseAsync(handle, applicationId).ConfigureAwait(false);
             if (runtimeResult.Status == PenumbraRuntimeOperationStatus.SessionEnded ||
-                runtimeResult is { Completed: true, Value: PenumbraApiEc.Success or PenumbraApiEc.CollectionMissing })
+                (runtimeResult.Completed && PenumbraCollections.IsRemovalAcknowledged(runtimeResult.Value)))
             {
                 realization.UnregisterJanitor(collectionId);
                 return;

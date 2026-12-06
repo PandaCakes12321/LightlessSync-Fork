@@ -397,54 +397,22 @@ public partial class FileTransferOrchestrator : DisposableMediatorSubscriberBase
     /// <param name="ct">Cancellation Token</param>
     /// <param name="httpCompletionOption">Enum of HttpCollectionOption</param>
     /// <param name="connection">connection that owns the request</param>
-    /// <param name="configure">optional request configuration</param>
-    /// <param name="allowRetry">false when the caller owns retries and download slots</param>
     /// <returns>HTTP response</returns>
     internal Task<HttpResponseMessage> SendRequestAsync(
         FileTransferConnection connection,
         HttpMethod method,
         Uri uri,
-        CancellationToken? ct = null,
-        HttpCompletionOption httpCompletionOption = HttpCompletionOption.ResponseContentRead,
-        Action<HttpRequestMessage>? configure = null,
-        bool allowRetry = true)
-        => SendRequestInternalAsync(
-            () =>
-            {
-                var requestMessage = new HttpRequestMessage(method, uri);
-                configure?.Invoke(requestMessage);
-                return requestMessage;
-            },
-            ct,
-            httpCompletionOption,
-            connection,
-            allowRetry: allowRetry);
+        CancellationToken ct = default,
+        HttpCompletionOption httpCompletionOption = HttpCompletionOption.ResponseContentRead)
+        => SendRequestInternalAsync(() => new HttpRequestMessage(method, uri),
+            ct, httpCompletionOption, connection, allowRetry: true);
 
-    internal Task<HttpResponseMessage> SendDownloadRequestAsync(
-        FileTransferConnection connection,
-        HttpMethod method,
-        Uri uri,
-        CancellationToken? ct = null,
-        HttpCompletionOption httpCompletionOption = HttpCompletionOption.ResponseContentRead,
-        Action<HttpRequestMessage>? configure = null,
-        bool allowRetry = true)
-    {
-        if (method != HttpMethod.Get && method != HttpMethod.Head)
-            throw new ArgumentException("Download requests must use GET or HEAD", nameof(method));
-
-        return SendRequestInternalAsync(
-            () =>
-            {
-                var requestMessage = new HttpRequestMessage(method, uri);
-                configure?.Invoke(requestMessage);
-                return requestMessage;
-            },
-            ct,
-            httpCompletionOption,
-            connection,
-            allowRetry: allowRetry,
-            isDownload: true);
-    }
+    /// <summary> Opens a streaming GET. The caller owns retries and download slots. </summary>
+    internal Task<HttpResponseMessage> OpenDownloadBodyAsync(FileTransferConnection connection, Uri uri,
+        bool queued, CancellationToken token, Action<HttpRequestMessage>? configure = null)
+        // Legacy queue requests use service authentication. Direct archives can be served by a CDN.
+        => SendRequestInternalAsync(() => new HttpRequestMessage(HttpMethod.Get, uri), token,
+            HttpCompletionOption.ResponseHeadersRead, connection, allowRetry: false, isDownload: !queued, configure: configure);
 
     /// <summary>
     /// Sends an HTTP request with JSON content serialization
@@ -495,14 +463,16 @@ public partial class FileTransferOrchestrator : DisposableMediatorSubscriberBase
     /// <param name="connection">connection that owns the request and its network route</param>
     /// <param name="allowRetry">whether transient failures may be retried</param>
     /// <param name="isDownload">whether to validate the content destination and omit service credentials</param>
+    /// <param name="configure">optional configuration for each request before applying redirect and route rules</param>
     /// <returns>HTTP response</returns>
     private async Task<HttpResponseMessage> SendRequestInternalAsync(
         Func<HttpRequestMessage> requestFactory,
-        CancellationToken? ct,
+        CancellationToken ct,
         HttpCompletionOption httpCompletionOption,
         FileTransferConnection connection,
         bool allowRetry,
-        bool isDownload = false)
+        bool isDownload = false,
+        Action<HttpRequestMessage>? configure = null)
     {
         const int maxAttempts = 2;
         var attempt = 0;
@@ -510,8 +480,7 @@ public partial class FileTransferOrchestrator : DisposableMediatorSubscriberBase
         Uri? redirectedUri = null;
         ApiConnectionSession session = connection.Session;
 
-        CancellationToken cancellationToken = ct ?? CancellationToken.None;
-        using CancellationTokenSource requestCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, session.Lifetime);
+        using CancellationTokenSource requestCts = CancellationTokenSource.CreateLinkedTokenSource(ct, session.Lifetime);
         CancellationToken requestToken = requestCts.Token;
 
         while (true)
@@ -521,6 +490,7 @@ public partial class FileTransferOrchestrator : DisposableMediatorSubscriberBase
 
             attempt++;
             using var requestMessage = requestFactory();
+            configure?.Invoke(requestMessage);
             if (redirectedUri is not null)
                 requestMessage.RequestUri = redirectedUri;
             if (requestMessage.RequestUri is { } requestUri)

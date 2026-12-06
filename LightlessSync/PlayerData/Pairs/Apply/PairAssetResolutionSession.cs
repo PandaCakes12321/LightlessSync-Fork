@@ -1,5 +1,6 @@
 using LightlessSync.API.Data;
 using LightlessSync.FileCache;
+using LightlessSync.Services;
 using LightlessSync.Services.TextureCompression;
 using LightlessSync.Utils;
 using LightlessSync.WebAPI.Files;
@@ -384,17 +385,24 @@ internal sealed class PairAssetResolutionSession
         return new PairAssetResolutionProgress(missing, missing.Count, 0, forbiddenCount, invalidCount);
     }
 
-    public void RefreshHashes(IReadOnlyCollection<string> hashes)
+    public async Task<bool> WaitForTextureOutputsAsync(IReadOnlyList<AssetOptimizationJob> textures, CancellationToken token)
     {
-        foreach (var hash in hashes)
-        {
-            if (string.IsNullOrWhiteSpace(hash) || !_groups.TryGetValue(hash, out var group))
-            {
-                continue;
-            }
+        await AssetOptimizationJob.WaitForPendingAsync(textures.Select(static work => work.Completion), token).ConfigureAwait(false);
+        token.ThrowIfCancellationRequested();
 
-            foreach (var workItem in group.Items)
-                group.SetItemState(workItem, PairAssetResolutionStatus.Missing, string.Empty);
+        bool hasNewOutput = false;
+        foreach (var work in textures)
+        {
+            if (!work.HasNewOutput)
+                continue;
+
+            hasNewOutput = true;
+            if (!string.IsNullOrWhiteSpace(work.Hash) && _groups.TryGetValue(work.Hash, out var group))
+            {
+                foreach (var workItem in group.Items)
+                    group.SetItemState(workItem, PairAssetResolutionStatus.Missing, string.Empty);
+            }
         }
+        return hasNewOutput;
     }
 }

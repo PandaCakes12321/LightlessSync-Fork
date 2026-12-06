@@ -44,12 +44,7 @@ public sealed partial class TextureCompressionService
                     token)
                 .ConfigureAwait(false);
 
-            if (!IsValidConversionResult(stagingPath))
-            {
-                throw new InvalidOperationException($"CPU scratch conversion produced no output for {stagingPath}.");
-            }
-
-            await CommitStagedOutputAsync(stagingPath, outputPath, token).ConfigureAwait(false);
+            await CommitConversionOutputAsync(stagingPath, outputPath, token).ConfigureAwait(false);
             TextureProcessingTelemetry.Log(_logger, LogLevel.Debug, "compress scratch", telemetry, outputPath);
             return true;
         }
@@ -286,56 +281,6 @@ public sealed partial class TextureCompressionService
         return format != DXGIFormat.Unknown;
     }
 
-    private const int MaxAccessRetries = 10;
-    private static readonly TimeSpan AccessRetryDelay = TimeSpan.FromMilliseconds(200);
-
-    private static async Task WaitForAccessAsync(string filePath, CancellationToken token)
-    {
-        if (!File.Exists(filePath))
-        {
-            return;
-        }
-
-        try
-        {
-            File.SetAttributes(filePath, FileAttributes.Normal);
-        }
-        catch
-        {
-            // ignore attribute changes here
-        }
-
-        Exception? lastException = null;
-        for (var attempt = 0; attempt < MaxAccessRetries; attempt++)
-        {
-            try
-            {
-                using var stream = new FileStream(
-                    filePath,
-                    FileMode.Open,
-                    FileAccess.Read,
-                    FileShare.None);
-                return;
-            }
-            catch (IOException ex) when (IsSharingViolation(ex))
-            {
-                lastException = ex;
-            }
-
-            if (attempt >= MaxAccessRetries - 1)
-            {
-                continue;
-            }
-
-            await Task.Delay(AccessRetryDelay, token).ConfigureAwait(false);
-        }
-
-        if (lastException != null)
-        {
-            throw lastException;
-        }
-    }
-
     private static bool IsSharingViolation(IOException ex) =>
         ex.HResult == unchecked((int)0x80070020);
 
@@ -363,14 +308,9 @@ public sealed partial class TextureCompressionService
     {
         try
         {
-            var fileInfo = new FileInfo(path);
-            if (!fileInfo.Exists || fileInfo.Length <= 0)
-            {
-                return false;
-            }
-
-            return !string.Equals(fileInfo.Extension, ".tex", StringComparison.OrdinalIgnoreCase)
-                || TexFileHelper.IsValidTexFile(path);
+            return Path.GetExtension(path.AsSpan()).Equals(".tex", StringComparison.OrdinalIgnoreCase)
+                ? TexFileHelper.IsValidTexFile(path)
+                : new FileInfo(path).Length > 0;
         }
         catch
         {

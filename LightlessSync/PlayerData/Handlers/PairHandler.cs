@@ -46,7 +46,6 @@ internal sealed partial class PairHandler : DisposableMediatorSubscriberBase, IP
     private readonly PairProcessingLimiter _pairProcessingLimiter;
     private readonly ServerConfigurationManager _serverConfigManager;
     private readonly PluginWarningNotificationService _pluginWarningNotificationManager;
-    private readonly PairAssetOptimizationScheduler _assetOptimizationScheduler;
     private readonly PapAnimationService _papAnimationService;
     private readonly CharacterSyncAlgebra _characterSyncAlgebra;
     private readonly PenumbraIntegration _penumbraIntegration;
@@ -266,7 +265,6 @@ internal sealed partial class PairHandler : DisposableMediatorSubscriberBase, IP
         XivDataAnalyzer xivDataAnalyzer,
         PairProcessingLimiter pairProcessingLimiter,
         ServerConfigurationManager serverConfigManager,
-        PairAssetOptimizationScheduler assetOptimizationScheduler,
         PairModAssetPreparerFactory assetPreparerFactory,
         PapAnimationService papAnimationService,
         PapRebuildArtifactProcessScope papRebuildProcessScope,
@@ -301,7 +299,6 @@ internal sealed partial class PairHandler : DisposableMediatorSubscriberBase, IP
         _xivDataAnalyzer = xivDataAnalyzer;
         _pairProcessingLimiter = pairProcessingLimiter;
         _serverConfigManager = serverConfigManager;
-        _assetOptimizationScheduler = assetOptimizationScheduler;
         _papAnimationService = papAnimationService;
         _blacklist = blacklist;
         _soundActivityMonitor = soundActivityMonitor;

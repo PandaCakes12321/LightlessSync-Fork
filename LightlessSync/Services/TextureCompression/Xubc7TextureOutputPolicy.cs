@@ -1,3 +1,4 @@
+using LightlessSync.API.Routes;
 using LightlessSync.LightlessConfiguration.Configurations;
 using LightlessSync.Utils;
 
@@ -13,6 +14,9 @@ namespace LightlessSync.Services.TextureCompression
         public bool IsFull => MaxDimension == 0;
         public static Xubc7TextureOutputPolicy Full => default;
 
+        internal static bool IsPreservedProfile(string? profile)
+            => string.Equals(profile, LightlessFiles.DerivedXubc7PreservedProfile, StringComparison.OrdinalIgnoreCase);
+
         internal bool CanSatisfy(Xubc7TextureOutputPolicy requested)
             => PreserveFormat == requested.PreserveFormat && (IsFull || this == requested);
 
@@ -22,12 +26,6 @@ namespace LightlessSync.Services.TextureCompression
         internal Xubc7TextureOutputPolicy FullSize => new(0, PreserveFormat);
 
         internal Xubc7TextureOutputPolicy Preserved => new(MaxDimension, true);
-
-        internal string GetCacheKey(string hash)
-            => Xubc7TextureCacheKey.GetConvertedKey(hash, this);
-
-        internal static string GetVariantPrefix(string hash)
-            => Xubc7TextureCacheKey.GetConvertedVariantPrefix(hash);
     }
 
     internal readonly record struct Xubc7TextureOutputSettings(bool AllowPartial, int MaxDimension)

@@ -3088,7 +3088,10 @@ public class DataAnalysisUi : WindowMediatorSubscriberBase
                     {
                         using (ImRaii.PushStyle(ImGuiStyleVar.CellPadding, new Vector2(8f * scale, 4f * scale)))
                         {
-                            if (ImGui.BeginTable("textureCompressionSummaryTable", 4, ImGuiTableFlags.SizingFixedFit | ImGuiTableFlags.PadOuterX | ImGuiTableFlags.NoBordersInBody | ImGuiTableFlags.NoHostExtendX))
+                            using var summaryTable = ImRaii.Table("textureCompressionSummaryTable", 4,
+                                ImGuiTableFlags.SizingFixedFit | ImGuiTableFlags.PadOuterX
+                                | ImGuiTableFlags.NoBordersInBody | ImGuiTableFlags.NoHostExtendX);
+                            if (summaryTable)
                             {
                                 ImGui.TableNextRow();
                                 DrawSummaryStat(FontAwesomeIcon.Images, accent, $"{rows.Count:N0}", countLabel, infoColor);
@@ -3103,7 +3106,6 @@ public class DataAnalysisUi : WindowMediatorSubscriberBase
                                     diffPercent,
                                     diffColor);
 
-                                ImGui.EndTable();
                             }
                         }
                     }

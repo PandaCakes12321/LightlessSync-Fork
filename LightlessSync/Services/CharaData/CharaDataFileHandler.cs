@@ -179,35 +179,51 @@ internal sealed class CharaDataFileHandler
         });
     }
 
-    public Dictionary<string, string> McdfExtractFiles(LightlessCharaFileHeader? charaFileHeader, long expectedLength, List<string> extractedFiles)
+    internal (McdfExtractionDirectory? Extraction, Dictionary<string, string> ModPaths) ExtractMcdfFiles(
+        LightlessCharaFileHeader header, long expectedLength)
     {
-        if (charaFileHeader == null) return [];
-
-        using var sourceFile = File.OpenRead(charaFileHeader.FilePath);
-        using var lz4Stream = new LZ4Stream(sourceFile, LZ4StreamMode.Decompress, LZ4StreamFlags.HighCompression);
-        using var reader = new BinaryReader(lz4Stream);
-        LightlessCharaFileHeader.AdvanceReaderToData(reader);
-
-        long totalRead = 0;
-        Dictionary<string, string> gamePathToFilePath = new(StringComparer.Ordinal);
-        foreach (var fileData in charaFileHeader.CharaFileData.Files)
+        var data = header.CharaFileData;
+        McdfExtractionDirectory? extraction = data.Files.Count == 0 ? null : new(_fileCacheManager.CacheFolder, _logger);
+        try
         {
-            var fileName = CreateExtractionTempPath();
-            extractedFiles.Add(fileName);
-            var length = fileData.Length;
-            using var fs = new FileStream(fileName, FileMode.CreateNew, FileAccess.Write, FileShare.None, McdfCopyBufferSize, FileOptions.SequentialScan);
-            _logger.LogTrace("Reading {length} of {fileName}", length.ToByteString(), fileName);
-            CopyExact(reader.BaseStream, fs, length);
-            foreach (var path in fileData.GamePaths)
+            Dictionary<string, string> paths = new(StringComparer.Ordinal);
+            using (var source = File.OpenRead(header.FilePath))
+            using (var lz4 = new LZ4Stream(source, LZ4StreamMode.Decompress, LZ4StreamFlags.HighCompression))
+            using (var reader = new BinaryReader(lz4))
             {
-                gamePathToFilePath[path] = fileName;
-                _logger.LogTrace("{path} => {fileName} [{hash}]", path, fileName, fileData.Hash);
+                LightlessCharaFileHeader.AdvanceReaderToData(reader);
+                if (extraction is not null)
+                {
+                    long totalRead = 0;
+                    int fileIndex = 0;
+                    foreach (var file in data.Files)
+                    {
+                        string fileName = extraction.GetFilePath(fileIndex++);
+                        using var output = new FileStream(fileName, FileMode.CreateNew, FileAccess.Write, FileShare.None,
+                            McdfCopyBufferSize, FileOptions.SequentialScan);
+                        _logger.LogTrace("Reading {length} of {fileName}", file.Length.ToByteString(), fileName);
+                        CopyExact(reader.BaseStream, output, file.Length);
+                        foreach (var path in file.GamePaths)
+                        {
+                            paths[path] = fileName;
+                            _logger.LogTrace("{path} => {fileName} [{hash}]", path, fileName, file.Hash);
+                        }
+                        totalRead += file.Length;
+                        _logger.LogTrace("Read {read}/{expected} bytes", totalRead.ToByteString(), expectedLength.ToByteString());
+                    }
+                }
             }
-            totalRead += length;
-            _logger.LogTrace("Read {read}/{expected} bytes", totalRead.ToByteString(), expectedLength.ToByteString());
-        }
 
-        return gamePathToFilePath;
+            foreach (var swap in data.FileSwaps)
+                foreach (var path in swap.GamePaths)
+                    paths[path] = swap.FileSwapPath;
+            return (extraction, paths);
+        }
+        catch
+        {
+            extraction?.Dispose();
+            throw;
+        }
     }
 
     public async Task UpdateCharaDataAsync(CharaDataExtendedUpdateDto updateDto)
@@ -279,20 +295,6 @@ internal sealed class CharaDataFileHandler
         {
             _notificationService.Mediator.Publish(new LightlessNotificationDismissMessage("chara_file_save_progress"));
         }
-    }
-
-    private string CreateExtractionTempPath()
-    {
-        for (var attempt = 0; attempt < 10; attempt++)
-        {
-            var path = Path.Combine(_fileCacheManager.CacheFolder, $"lightless_{Guid.NewGuid():N}.tmp");
-            if (!File.Exists(path))
-            {
-                return path;
-            }
-        }
-
-        throw new IOException("Could not allocate a temporary MCDF extraction file.");
     }
 
     private static void CopyExact(Stream source, Stream destination, int length)

@@ -691,10 +691,7 @@ internal sealed partial class PairHandler
             PairRedrawDecision redraw;
             try
             {
-                var (texturesChanged, modelsChanged) = await _host._assetOptimizationScheduler
-                    .WaitForChangesAsync(work.FollowUp.TextureWork, work.FollowUp.ModelWork, token)
-                    .ConfigureAwait(false);
-                redraw = PairPostApplyOptimization.GetReplayRedrawDecision(texturesChanged, modelsChanged);
+                redraw = await work.FollowUp.WaitForRedrawAsync(token).ConfigureAwait(false);
             }
             catch (OperationCanceledException) when (token.IsCancellationRequested)
             {

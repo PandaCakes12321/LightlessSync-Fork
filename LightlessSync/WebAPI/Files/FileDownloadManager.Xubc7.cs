@@ -188,10 +188,7 @@ public partial class FileDownloadManager
                         ct, session.Connection,
                         ascfConsumer: (encoded, scheduler, token) =>
                             PersistAsync(new(encoded, scheduler, scheduler.ExpectedEncodedLength), token),
-                        xubc7Range: prefixRange is { } selected ? selected with
-                        {
-                            ConsumeBufferedAsync = PersistAsync,
-                        } : null).ConfigureAwait(false);
+                        xubc7Prefix: prefixRange is null ? null : new(prefixRange, PersistAsync)).ConfigureAwait(false);
                     received = transfer;
                     var archiveBytes = Math.Max(transfer.BytesTransferred, prefixRange?.Prefix.EncodedSize ?? 0);
                     tryHandoff(Math.Max(archiveBytes, MinimumXubc7HandoffBytes));
