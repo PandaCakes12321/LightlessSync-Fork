@@ -64,20 +64,47 @@ public sealed partial class TextureCompressionService
     }
 
     private async Task<TextureTelemetryData> CompressAndSaveAsync(
-        string inputPath,
+        FileStream input,
         string outputPath,
         DXGIFormat targetFormat,
         bool includeMipMaps,
+        bool inPlace,
         CancellationToken token)
     {
         token.ThrowIfCancellationRequested();
 
         var loadStart = TextureProcessingTelemetry.BeginStage();
-        using var source = TexFileHelper.Load(inputPath);
-        var loadTicks = TextureProcessingTelemetry.GetElapsedTicks(loadStart);
-        var telemetry = await CompressAndSaveAsync(source, outputPath, targetFormat, includeMipMaps, token).ConfigureAwait(false);
-        TextureProcessingTelemetry.AddTicks(ref telemetry, TextureTelemetryStage.Load, loadTicks);
-        return telemetry;
+        ScratchImage source;
+        using (inPlace ? null : input)
+        {
+            var layout = TexFileHelper.ReadLayout(input);
+            if (targetFormat is DXGIFormat.BC7UNorm
+                && layout.MipCount > 1 && (!includeMipMaps || layout.MipCount == CalculateRequestedMipLevels(layout.Meta.Width, layout.Meta.Height))
+                && TextureCompressionCapabilities.SupportsBlockCompressedDimensions(layout.Meta.Width, layout.Meta.Height)
+                && TextureDirectColorHelper.TryGetDirect32BitLayout(layout.Meta.Format, out var sourceLayout))
+            {
+                var streamed = default(TextureTelemetryData);
+                TextureProcessingTelemetry.EndStage(ref streamed, TextureTelemetryStage.Load, loadStart);
+                bool written;
+                await using (await AcquireEncodingAsync(token).ConfigureAwait(false))
+                    written = _bc7fEncoder.TryWriteAuthoredMips(input, layout, sourceLayout, outputPath, token, ref streamed);
+                if (written)
+                {
+                    _logger.LogDebug("CPU BC7 compression for {Path} used bc7f.", outputPath);
+                    return streamed;
+                }
+            }
+
+            source = TexFileHelper.Load(input, layout);
+        }
+
+        using (source)
+        {
+            var loadTicks = TextureProcessingTelemetry.GetElapsedTicks(loadStart);
+            var telemetry = await CompressAndSaveAsync(source, outputPath, targetFormat, includeMipMaps, token).ConfigureAwait(false);
+            TextureProcessingTelemetry.AddTicks(ref telemetry, TextureTelemetryStage.Load, loadTicks);
+            return telemetry;
+        }
     }
 
     private async Task<TextureTelemetryData> CompressAndSaveAsync(

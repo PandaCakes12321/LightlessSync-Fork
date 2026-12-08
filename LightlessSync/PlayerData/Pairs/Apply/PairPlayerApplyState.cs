@@ -13,8 +13,8 @@ internal sealed class PairPlayerApplyState(CharacterSyncAlgebra algebra)
         PairRedrawDecision Redraw);
 
     private CharacterSyncPatch _acknowledged = CharacterSyncPatch.Empty;
+    private CharacterSyncPatch _deferred = CharacterSyncPatch.Empty;
     private PairChangeType _unsettledTypes;
-    private readonly Dictionary<PairChangeType, CharacterSyncSnapshot> _deferredDesiredSnapshots = [];
     private OptimizationReplay? _optimizationReplay;
 
     public PairChangeType InvalidatedTypes { get; private set; }
@@ -61,8 +61,8 @@ internal sealed class PairPlayerApplyState(CharacterSyncAlgebra algebra)
     public void ClearApplied()
     {
         _acknowledged = CharacterSyncPatch.Empty;
+        _deferred = CharacterSyncPatch.Empty;
         _unsettledTypes = PairChangeType.None;
-        _deferredDesiredSnapshots.Clear();
         _optimizationReplay = null;
     }
 
@@ -88,7 +88,7 @@ internal sealed class PairPlayerApplyState(CharacterSyncAlgebra algebra)
 
     private void ForgetFields(PairChangeType types)
     {
-        _acknowledged = _acknowledged.Remove(_acknowledged.Fields.Where(field => types.Has(field.Type)));
+        _acknowledged = RemoveFields(_acknowledged, types);
         ForgetDeferred(types);
     }
 
@@ -104,24 +104,15 @@ internal sealed class PairPlayerApplyState(CharacterSyncAlgebra algebra)
     {
         if (InvalidatedTypes.Has(type))
             return;
-        _deferredDesiredSnapshots[type] = desiredSnapshot;
+        _deferred = _deferred.Overlay(algebra.CreatePlayerRealizationPatch(desiredSnapshot, type));
     }
 
     public void ForgetDeferred(PairChangeType types)
-    {
-        if (types == PairChangeType.None || _deferredDesiredSnapshots.Count == 0)
-            return;
+        => _deferred = RemoveFields(_deferred, types);
 
-        foreach (var type in types.EnumerateInOrder())
-        {
-            _deferredDesiredSnapshots.Remove(type);
-        }
-    }
+    private static CharacterSyncPatch RemoveFields(CharacterSyncPatch patch, PairChangeType types)
+        => types == PairChangeType.None || patch.IsEmpty ? patch : patch.Remove(patch.Fields.Where(field => types.Has(field.Type)));
 
     public bool ShouldAttempt(PairChangeType type, CharacterSyncSnapshot desiredSnapshot, bool forceReplay = false)
-    {
-        return forceReplay ||
-               !_deferredDesiredSnapshots.TryGetValue(type, out var deferredDesired) ||
-               algebra.HasPlayerRealizationDifference(deferredDesired, desiredSnapshot, type);
-    }
+        => forceReplay || _deferred.IsEmpty || !algebra.IsPlayerFieldCurrent(_deferred, desiredSnapshot, type);
 }

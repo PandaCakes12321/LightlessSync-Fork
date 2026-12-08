@@ -111,17 +111,8 @@ internal static class FileCacheBinaryCodec
         };
 
         destination[0] = (byte)byteLength;
-        for (int index = 0; index < byteLength; index++)
-        {
-            int high = ParseHexCharacter(hash[index * 2]);
-            int low = ParseHexCharacter(hash[(index * 2) + 1]);
-            if (high < 0 || low < 0)
-            {
-                throw new InvalidDataException("File cache hash contains invalid hexadecimal data.");
-            }
-
-            destination[index + 1] = (byte)((high << 4) | low);
-        }
+        if (Convert.FromHexString(hash.AsSpan(), destination[1..], out _, out _) != OperationStatus.Done)
+            throw new InvalidDataException("File cache hash contains invalid hexadecimal data.");
 
         return byteLength + 1;
     }
@@ -252,15 +243,6 @@ internal static class FileCacheBinaryCodec
             ? generation
             : throw new InvalidDataException("File cache entry contains an invalid file generation identity.");
     }
-
-    private static int ParseHexCharacter(char character)
-        => character switch
-        {
-            >= '0' and <= '9' => character - '0',
-            >= 'A' and <= 'F' => character - 'A' + 10,
-            >= 'a' and <= 'f' => character - 'a' + 10,
-            _ => -1,
-        };
 
     private static void EnsureAvailable(Stream stream, long endPosition, int length)
     {

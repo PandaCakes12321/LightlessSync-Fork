@@ -5,25 +5,22 @@ using Microsoft.Extensions.Logging;
 namespace LightlessSync.PlayerData.Pairs;
 
 /// <summary> buffers inbound pair updates until the pair exists locally </summary>
-internal sealed class PendingInboundUpdateBuffer
+internal sealed class PendingInboundUpdateBuffer : IDisposable
 {
     private readonly ILogger _logger;
     private readonly CharacterSyncAlgebra _syncAlgebra;
     private readonly InboundDesiredStateReducer _reducer;
     private readonly TimeProvider _time;
     private readonly Lock _lock = new();
-    private readonly Dictionary<string, Entry> _entries = new(StringComparer.Ordinal);
-    private DateTimeOffset _nextPruneAt = DateTimeOffset.MinValue;
+    private Dictionary<string, Entry>? _entries;
+    private ITimer? _pruneTimer;
+    private bool _disposed;
 
     private static readonly TimeSpan DefaultTtl = TimeSpan.FromMinutes(5);
     private static readonly TimeSpan PruneCheckInterval = TimeSpan.FromMinutes(1);
+    private static readonly TimeSpan FirstPruneDelay = DefaultTtl + TimeSpan.FromMilliseconds(1);
 
-    private sealed class Entry(UserData user, InboundDesiredState state, DateTimeOffset lastTouchedAt)
-    {
-        public UserData User = user;
-        public InboundDesiredState State = state;
-        public DateTimeOffset LastTouchedAt = lastTouchedAt;
-    }
+    private readonly record struct Entry(UserData User, InboundDesiredState State, DateTimeOffset ExpiresAt);
 
     public PendingInboundUpdateBuffer(ILogger logger, CharacterSyncAlgebra syncAlgebra, TimeProvider? time = null)
     {
@@ -35,35 +32,36 @@ internal sealed class PendingInboundUpdateBuffer
 
     public void Buffer(PairReceivedUpdate update)
     {
-        if (string.IsNullOrWhiteSpace(update.User.UID) || (!update.IsFull && update.Patch.IsEmpty))
-        {
+        string uid = update.User.UID;
+        if (string.IsNullOrWhiteSpace(uid) || (!update.IsFull && update.Patch.IsEmpty))
             return;
-        }
 
         lock (_lock)
         {
-            var now = _time.GetUtcNow();
-            if (now >= _nextPruneAt)
+            if (_disposed)
+                return;
+
+            DateTimeOffset now = _time.GetUtcNow();
+            if (_entries is null)
             {
-                PruneExpiredLocked(now);
+                using AsyncFlowControl flow = ExecutionContext.IsFlowSuppressed() ? default : ExecutionContext.SuppressFlow();
+                _pruneTimer = _time.CreateTimer(static state => ((PendingInboundUpdateBuffer)state!).PruneExpired(), this,
+                    FirstPruneDelay, PruneCheckInterval);
+                _entries = new(StringComparer.Ordinal);
             }
 
-            if (!_entries.TryGetValue(update.User.UID, out var entry) || entry.LastTouchedAt < now - DefaultTtl)
-            {
-                entry = new Entry(update.User, _reducer.Clear(), now);
-                _entries[update.User.UID] = entry;
-            }
-
-            entry.User = update.User;
-            entry.LastTouchedAt = now;
-            entry.State = update.IsFull
-                ? _reducer.Replace(entry.State, update.Baseline!).State
-                : _reducer.Patch(entry.State, update.Patch).State;
+            InboundDesiredState previous = _entries.TryGetValue(uid, out var entry) && entry.ExpiresAt >= now
+                ? entry.State
+                : _reducer.Clear();
+            InboundDesiredTransition transition = update.IsFull
+                ? _reducer.Replace(previous, update.Baseline!)
+                : _reducer.Patch(previous, update.Patch);
+            _entries[uid] = new(update.User, transition.State, now + DefaultTtl);
 
             if (_logger.IsEnabled(LogLevel.Debug))
             {
                 _logger.LogDebug("Buffered inbound {type} for unknown pair {uid}", update.IsFull ? "full state" : "patch",
-                    update.User.UID);
+                    uid);
             }
         }
     }
@@ -72,70 +70,59 @@ internal sealed class PendingInboundUpdateBuffer
     {
         update = default;
         if (string.IsNullOrWhiteSpace(uid))
-        {
             return false;
-        }
 
         lock (_lock)
         {
-            if (!_entries.Remove(uid, out var entry) || entry.LastTouchedAt < _time.GetUtcNow() - DefaultTtl)
-            {
+            if (_entries is not { } entries || !entries.Remove(uid, out var entry))
                 return false;
-            }
+            if (entries.Count == 0)
+                ClearLocked();
+            if (entry.ExpiresAt < _time.GetUtcNow() || (!entry.State.HasBaseline && entry.State.PendingBeforeBaseline.IsEmpty))
+                return false;
 
-            if (entry.State.HasBaseline)
-            {
-                update = PairReceivedUpdate.Replace(entry.User,
-                    _syncAlgebra.ApplyPatch(CharacterSyncAlgebra.Empty, entry.State.Authority).Snapshot);
-                return true;
-            }
-
-            if (!entry.State.PendingBeforeBaseline.IsEmpty)
-            {
-                update = PairReceivedUpdate.ApplyPatch(entry.User, entry.State.PendingBeforeBaseline);
-                return true;
-            }
-
-            return false;
+            update = entry.State.HasBaseline
+                ? PairReceivedUpdate.Replace(entry.User, _syncAlgebra.ApplyPatch(CharacterSyncAlgebra.Empty, entry.State.Authority).Snapshot)
+                : PairReceivedUpdate.ApplyPatch(entry.User, entry.State.PendingBeforeBaseline);
+            return true;
         }
     }
 
     public void Clear()
     {
         lock (_lock)
+            ClearLocked();
+    }
+
+    public void Dispose()
+    {
+        lock (_lock)
         {
-            _entries.Clear();
-            _nextPruneAt = DateTimeOffset.MinValue;
+            _disposed = true;
+            ClearLocked();
         }
     }
 
-    private void PruneExpiredLocked(DateTimeOffset now)
+    private void PruneExpired()
     {
-        _nextPruneAt = now + PruneCheckInterval;
-        if (_entries.Count == 0)
+        lock (_lock)
         {
-            return;
-        }
+            if (_entries is not { } entries)
+                return;
 
-        var cutoff = now - DefaultTtl;
-        List<string>? expiredUids = null;
-        foreach (var (uid, entry) in _entries)
-        {
-            if (entry.LastTouchedAt < cutoff)
-            {
-                expiredUids ??= [];
-                expiredUids.Add(uid);
-            }
+            DateTimeOffset now = _time.GetUtcNow();
+            foreach (var (uid, entry) in entries)
+                if (entry.ExpiresAt < now)
+                    entries.Remove(uid);
+            if (entries.Count == 0)
+                ClearLocked();
         }
+    }
 
-        if (expiredUids is null)
-        {
-            return;
-        }
-
-        foreach (var uid in expiredUids)
-        {
-            _entries.Remove(uid);
-        }
+    private void ClearLocked()
+    {
+        _entries = null;
+        _pruneTimer?.Dispose();
+        _pruneTimer = null;
     }
 }

@@ -199,18 +199,15 @@ internal sealed class PairRedrawManager(
                     await ExecuteHardRedrawAsync(handler, context).ConfigureAwait(false);
                 break;
             case PairRedrawDecision.DeferredSoftReapply:
-                using (OperationTimingProfile.MeasureCurrent("redraw.deferred_wait"))
-                    await dalamudUtil.WaitForFrameworkFramesAsync(DeferredTextureReapplyFrames, context.CancellationToken)
-                        .ConfigureAwait(false);
-                goto case PairRedrawDecision.SoftReapply;
             case PairRedrawDecision.SoftReapply:
-                using (OperationTimingProfile.MeasureCurrent("redraw.glamourer_reapply"))
+                var delayTicks = redrawDecision == PairRedrawDecision.DeferredSoftReapply ? DeferredTextureReapplyFrames : 0;
+                using (OperationTimingProfile.MeasureCurrent(delayTicks == 0 ? "redraw.glamourer_reapply" : "redraw.deferred_reapply"))
                 {
                     var succeeded = await dalamudUtil.RunOnFrameworkAsync(() =>
                         context.ExecuteOnValidatedTarget(
                             target => ipcManager.Glamourer.TryReapplyByObjectIndexOnFrameworkThread(logger,
                                 target.ObjectIndex, context.ApplicationId), out var reapplied) && reapplied,
-                            context.CancellationToken)
+                            delayTicks, context.CancellationToken)
                         .ConfigureAwait(false);
                     if (!succeeded)
                         throw new InvalidOperationException("Glamourer could not reapply the pair actor.");

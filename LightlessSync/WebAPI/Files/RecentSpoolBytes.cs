@@ -1,3 +1,5 @@
+using LightlessSync.Utils;
+
 namespace LightlessSync.WebAPI.Files;
 
 internal sealed class RecentSpoolBytes : IDisposable
@@ -6,7 +8,7 @@ internal sealed class RecentSpoolBytes : IDisposable
     private const int MaxBuffers = 4;
     private const int BufferAlignment = 64 * 1024;
     private static readonly Lock BufferLock = new();
-    private static readonly BufferSlot[] Buffers = new BufferSlot[MaxBuffers];
+    private static readonly DownloadBufferSlot[] Buffers = new DownloadBufferSlot[MaxBuffers];
 
     private readonly Lock _sync = new();
     private readonly int _slot;
@@ -14,12 +16,6 @@ internal sealed class RecentSpoolBytes : IDisposable
     private byte[]? _buffer;
     private long _start;
     private long _end;
-
-    private struct BufferSlot
-    {
-        internal byte[]? Buffer;
-        internal bool InUse;
-    }
 
     private RecentSpoolBytes(int slot, byte[] buffer, long initialLength)
     {
@@ -39,7 +35,7 @@ internal sealed class RecentSpoolBytes : IDisposable
             index = FindBuffer(capacity);
             if (index < 0) return null;
             retained = Buffers[index].Buffer;
-            Buffers[index] = new BufferSlot { InUse = true };
+            Buffers[index] = DownloadBufferSlot.Reserved;
         }
 
         try
@@ -62,7 +58,7 @@ internal sealed class RecentSpoolBytes : IDisposable
         int bestFit = -1;
         for (int i = 0; i < Buffers.Length; ++i)
         {
-            ref BufferSlot entry = ref Buffers[i];
+            ref readonly DownloadBufferSlot entry = ref Buffers[i];
             if (entry.InUse) continue;
             int length = entry.Buffer?.Length ?? 0;
             if (length >= capacity)
@@ -81,7 +77,13 @@ internal sealed class RecentSpoolBytes : IDisposable
     private static void ReturnBuffer(int index, byte[]? data)
     {
         lock (BufferLock)
-            Buffers[index] = new BufferSlot { Buffer = data };
+            Buffers[index] = new(data, Environment.TickCount64);
+    }
+
+    internal static void TrimIdleBuffers(long expiredCutoff, long surplusCutoff)
+    {
+        lock (BufferLock)
+            DownloadBufferSlot.TrimIdle(Buffers, expiredCutoff, surplusCutoff, keepSecond: false);
     }
 
     internal void Remember(long end, ReadOnlySpan<byte> bytes)

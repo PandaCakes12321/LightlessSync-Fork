@@ -8,24 +8,28 @@ namespace LightlessSync.PlayerData.Integrations;
 
 /// <summary>Mod file mappings and a cache lease for the files on disk.</summary>
 internal sealed class PenumbraModState(
-    ImmutableDictionary<string, string> paths,
+    IReadOnlyDictionary<string, string> paths,
     CacheLeaseRegistry.CacheLease? cacheLease = null) : IDisposable
 {
-    public static PenumbraModState Empty { get; } = new(
-        ImmutableDictionary<string, string>.Empty.WithComparers(StringComparer.Ordinal));
+    public static PenumbraModState Empty { get; } = new(ImmutableDictionary<string, string>.Empty);
 
     private CacheLeaseRegistry.CacheLease? _cacheLease = cacheLease;
     private Lazy<Task<long>>? _fileSize;
     private int _disposed;
 
-    public ImmutableDictionary<string, string> Paths { get; } = paths;
+    public IReadOnlyDictionary<string, string> Paths { get; } = paths switch
+    {
+        ImmutableDictionary<string, string> immutable => immutable.WithComparers(StringComparer.Ordinal),
+        { Count: 0 } => ImmutableDictionary<string, string>.Empty,
+        _ => new Dictionary<string, string>(paths, StringComparer.Ordinal).AsReadOnly(),
+    };
 
     public ImmutableDictionary<string, string?> ModelHashes { get; init; } =
         ImmutableDictionary<string, string?>.Empty.WithComparers(StringComparer.OrdinalIgnoreCase);
 
     public ValueTask<long> GetFileBytesAsync()
     {
-        if (Paths.IsEmpty || Volatile.Read(ref _disposed) != 0)
+        if (Paths.Count == 0 || Volatile.Read(ref _disposed) != 0)
             return ValueTask.FromResult(-1L);
 
         var fileSize = Volatile.Read(ref _fileSize) ?? LazyInitializer.EnsureInitialized(ref _fileSize,
@@ -100,7 +104,7 @@ internal sealed record PairPenumbraSessionSnapshot(
 
     public Guid CollectionId => Handle.CollectionId;
 
-    public ImmutableDictionary<string, string> ModPaths => ModState.Paths;
+    public IReadOnlyDictionary<string, string> ModPaths => ModState.Paths;
 
     public bool IsQuiesced => CleanupId is not null;
 
@@ -208,8 +212,7 @@ internal sealed class PairPenumbraSession : IDisposable
     public bool TryAcknowledgeState(PairPenumbraSessionSnapshot expectedCollection,
         IReadOnlyDictionary<string, string> paths, string manipulation,
         PairTarget? assignment = null)
-        => TryAcknowledgeState(expectedCollection, new PenumbraModState(paths.ToImmutableDictionary(StringComparer.Ordinal)),
-            manipulation, assignment);
+        => TryAcknowledgeState(expectedCollection, new PenumbraModState(paths), manipulation, assignment);
 
     /// <summary>Takes ownership of the modState on success.</summary>
     public bool TryAcknowledgeState(PairPenumbraSessionSnapshot expectedCollection,

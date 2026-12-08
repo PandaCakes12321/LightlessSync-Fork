@@ -48,24 +48,20 @@ internal static class FileCacheSnapshot
         using var hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
         using (LightlessProfiler.Measure(ProfileZone.FileCacheSnapshotEncode))
         {
-            using var hashingStream = new SnapshotHashingStream(stream, hash);
-            using (var writer = new BinaryWriter(hashingStream, Encoding.UTF8, leaveOpen: true))
+            var bufferedStream = new BufferedStream(new SnapshotHashingStream(stream, hash), ChecksumBufferSize);
+            using var writer = new BinaryWriter(bufferedStream, Encoding.UTF8);
+            writer.Write(Magic);
+            writer.Write(Version);
+            writer.Write(entries.Count);
+
+            for (var index = 0; index < entries.Count; index++)
             {
-                writer.Write(Magic);
-                writer.Write(Version);
-                writer.Write(entries.Count);
-
-                for (var index = 0; index < entries.Count; index++)
+                if ((index & 1023) == 0)
                 {
-                    if ((index & 1023) == 0)
-                    {
-                        cancellationToken.ThrowIfCancellationRequested();
-                    }
-
-                    FileCacheBinaryCodec.WriteEntry(writer, entries[index]);
+                    cancellationToken.ThrowIfCancellationRequested();
                 }
 
-                writer.Flush();
+                FileCacheBinaryCodec.WriteEntry(writer, entries[index]);
             }
         }
 

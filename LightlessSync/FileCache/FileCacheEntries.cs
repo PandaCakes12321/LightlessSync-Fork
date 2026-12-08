@@ -27,35 +27,69 @@ internal readonly struct FileCacheEntries
     public static FileCacheEntries FromMultiple(FileCacheEntity[] entries)
         => new(null, entries);
 
-    public Enumerator GetEnumerator()
-        => new(_single, _multiple);
-
-    internal struct Enumerator
+    public int IndexOf(FileCacheEntity entry)
     {
-        private readonly FileCacheEntity? _single;
-        private readonly FileCacheEntity[]? _multiple;
-        private int _index;
+        if (_multiple is not { } current)
+            return ReferenceEquals(_single, entry) ? 0 : -1;
 
-        public Enumerator(FileCacheEntity? single, FileCacheEntity[]? multiple)
+        for (int index = 0; index < current.Length; index++)
         {
-            _single = single;
-            _multiple = multiple;
-            _index = -1;
+            if (ReferenceEquals(current[index], entry))
+                return index;
         }
 
+        return -1;
+    }
+
+    public FileCacheEntries Append(FileCacheEntity entry)
+    {
+        if (_multiple is not { } current)
+            return FromMultiple([_single!, entry]);
+
+        var entries = new FileCacheEntity[current.Length + 1];
+        current.CopyTo(entries, 0);
+        entries[^1] = entry;
+        return FromMultiple(entries);
+    }
+
+    public FileCacheEntries Replace(FileCacheEntity oldEntry, FileCacheEntity newEntry)
+    {
+        if (_multiple is not { } current)
+            return FromSingle(newEntry);
+
+        var entries = (FileCacheEntity[])current.Clone();
+        entries[IndexOf(oldEntry)] = newEntry;
+        return FromMultiple(entries);
+    }
+
+    public FileCacheEntries RemoveAt(int index)
+    {
+        if (_multiple is not { } current)
+            return default;
+        if (current.Length == 2)
+            return FromSingle(current[1 - index]);
+
+        var entries = new FileCacheEntity[current.Length - 1];
+        current.AsSpan(0, index).CopyTo(entries);
+        current.AsSpan(index + 1).CopyTo(entries.AsSpan(index));
+        return FromMultiple(entries);
+    }
+
+    public Enumerator GetEnumerator()
+        => new(this);
+
+    internal struct Enumerator(FileCacheEntries entries)
+    {
+        private int _index = -1;
+
         public readonly FileCacheEntity Current
-            => _multiple is null ? _single! : _multiple[_index];
+            => entries._multiple is { } multiple ? multiple[_index] : entries._single!;
 
         public bool MoveNext()
         {
-            var next = _index + 1;
-            var count = _multiple?.Length ?? (_single is null ? 0 : 1);
-            if (next >= count)
-            {
+            if (_index + 1 >= entries.Count)
                 return false;
-            }
-
-            _index = next;
+            _index++;
             return true;
         }
     }

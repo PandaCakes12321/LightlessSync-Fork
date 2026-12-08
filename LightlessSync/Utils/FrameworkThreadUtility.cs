@@ -48,10 +48,11 @@ internal static class FrameworkThreadUtility
         }, cancellationToken: cancellationToken).ConfigureAwait(false);
     }
 
-    public static async Task<T> RunAsync<T>(IFramework framework, Func<T> func, CancellationToken cancellationToken = default)
+    public static async Task<T> RunAsync<T>(IFramework framework, Func<T> func, CancellationToken cancellationToken = default,
+        int delayTicks = 0)
     {
         ThrowIfDispatchCanceled(cancellationToken);
-        if (framework.IsInFrameworkUpdateThread)
+        if (delayTicks == 0 && framework.IsInFrameworkUpdateThread)
         {
             return func();
         }
@@ -61,7 +62,7 @@ internal static class FrameworkThreadUtility
             ThrowIfDispatchCanceled(cancellationToken);
             EnsureFrameworkThread(framework);
             return func();
-        }, cancellationToken: cancellationToken).ConfigureAwait(false);
+        }, delayTicks: delayTicks, cancellationToken: cancellationToken).ConfigureAwait(false);
     }
 
     public static bool TryRun(IFramework framework, Action action)

@@ -6,7 +6,6 @@ using LightlessSync.PlayerData.Pairs;
 using LightlessSync.Services.ModelDecimation;
 using LightlessSync.Services.TextureCompression;
 using LightlessSync.Utils;
-using LightlessSync.WebAPI.Files.Models;
 using System.Runtime.InteropServices;
 
 namespace LightlessSync.Services;
@@ -24,7 +23,7 @@ public sealed class PairAssetOptimizationScheduler(
         PairOriginalAssetOverrides? originalAssets,
         AssetProcessingPriority priority,
         CancellationToken cancellationToken,
-        Func<string, DownloadAssetSource?>? resolveSource = null)
+        Func<string, Xubc7TextureOutputPolicy?>? resolveTexturePolicy = null)
     {
         List<AssetOptimizationJob>? scheduledTextures = null;
         List<AssetOptimizationJob>? scheduledModels = null;
@@ -39,7 +38,7 @@ public sealed class PairAssetOptimizationScheduler(
                 if (originalAssets?.Textures.Contains(target.Hash) == true)
                     continue;
 
-                var outputPolicy = resolveSource?.Invoke(target.Hash) is { } source ? source.Xubc7 : resolveXubc7Policy(target.GamePaths);
+                var outputPolicy = resolveTexturePolicy is not null ? resolveTexturePolicy(target.Hash) : resolveXubc7Policy(target.GamePaths);
                 if (textureOptimizationService.FindTextureSourcePath(target.Hash, outputPolicy) is not { } sourcePath)
                 {
                     missingTextures++;

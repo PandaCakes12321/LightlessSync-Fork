@@ -575,80 +575,31 @@ internal sealed partial class PairHandler : DisposableMediatorSubscriberBase, IP
     }
 
     private async Task<PairIntegrationApplyReport?> ApplyPlayerCustomizationBatchAsync(PairApplyTargetContext targetContext,
-        PairChangeType customizationChanges, PulsarPreparationResult pulsarPreparation)
+        PulsarPreparationResult pulsarPreparation)
     {
-        var handler = GetPlayerHandlerBoundTo(targetContext.Target);
-        if (handler is null)
+        if (GetPlayerHandlerBoundTo(targetContext.Target) is null)
         {
             return null;
         }
 
-        // Sync Pulsar first. It doesn't rely on chara appearance at all, so it's safe to do before Glamourer.
-        // This is to improve compatibility for people running multiple sync clients, synced with one person across
-        // multiple clients. (We bail out of realization if Glamourer rejects us with a conflict, which ends up stopping
-        // Pulsar from being applied too.)
-        var pulsar = PairIntegrationApplyReport.Empty;
-        if (customizationChanges.Has(PairChangeType.Pulsar))
+        var (pulsar, appearance) = await _integrationApplyRunner
+            .ApplyPlayerOpeningAsync(targetContext, pulsarPreparation, _dalamudUtil, Logger).ConfigureAwait(false);
+        var changes = targetContext.SelectedTypes;
+        if (!changes.Has(PairChangeType.Manipulation) || !appearance.AllowsCharacterCommit)
         {
-            try
-            {
-                pulsar = await _dalamudUtil.RunOnFrameworkAsync(() =>
-                        _integrationApplyRunner.ExecutePulsarOnFrameworkThread(targetContext, pulsarPreparation),
-                        targetContext.CancellationToken)
-                    .ConfigureAwait(false);
-            }
-            catch (Exception ex) when (ex is not OperationCanceledException)
-            {
-                // But don't let an error calling Pulsar stop Penumbra, Glamourer, etc. from being applied.
-                Logger.LogWarning(ex, "[{applicationId}] Pulsar apply failed for {handler}",
-                    targetContext.ApplicationId, GetLogIdentifier());
-                pulsar = new PairIntegrationApplyReport([new PairIntegrationApplyStepReport(PairChangeType.Pulsar,
-                    IntegrationApplyResult.Retry($"Pulsar apply failed: {ex.Message}"))]);
-            }
+            return pulsar.Steps.Count == 0 ? appearance : new PairIntegrationApplyReport([.. pulsar.Steps, .. appearance.Steps]);
         }
 
-        var gated = await ApplyGatedPlayerCustomizationAsync(targetContext, customizationChanges).ConfigureAwait(false);
-        return new PairIntegrationApplyReport([.. pulsar.Steps, .. gated.Steps]);
-    }
-
-    private async Task<PairIntegrationApplyReport> ApplyGatedPlayerCustomizationAsync(
-        PairApplyTargetContext targetContext, PairChangeType customizationChanges)
-    {
-        if (customizationChanges.Has(PairChangeType.Manipulation))
-        {
-            var beforeManipulation = _integrationApplyRunner.HasBeforePenumbraManipulationWork(customizationChanges)
-                ? await _dalamudUtil.RunOnFrameworkAsync(() =>
-                        _integrationApplyRunner.ExecuteBeforePenumbraManipulationOnFrameworkThread(targetContext),
-                        targetContext.CancellationToken)
-                    .ConfigureAwait(false)
-                : PairIntegrationApplyReport.Empty;
-            if (!beforeManipulation.AllowsCharacterCommit)
-            {
-                return beforeManipulation;
-            }
-
-            var manipulation = await _penumbraIntegration.ApplyManipulationAsync(targetContext, this.GetRuntimeOwnerKey())
-                .ConfigureAwait(false);
-            var manipulationStep = new PairIntegrationApplyStepReport(PairChangeType.Manipulation, manipulation);
-            if (!manipulation.AllowsCharacterCommit)
-            {
-                return new PairIntegrationApplyReport([.. beforeManipulation.Steps, manipulationStep]);
-            }
-
-            var afterManipulation = _integrationApplyRunner.HasAfterPenumbraManipulationWork(customizationChanges)
-                ? await _dalamudUtil.RunOnFrameworkAsync(() =>
-                        _integrationApplyRunner.ExecuteAfterPenumbraManipulationOnFrameworkThread(targetContext),
-                        targetContext.CancellationToken)
-                    .ConfigureAwait(false)
-                : PairIntegrationApplyReport.Empty;
-            return new PairIntegrationApplyReport(
-                [.. beforeManipulation.Steps, manipulationStep, .. afterManipulation.Steps]);
-        }
-
-        return await _dalamudUtil.RunOnFrameworkAsync(() =>
-                _integrationApplyRunner.ExecuteAllOnFrameworkThread(targetContext),
-                targetContext.CancellationToken)
+        var manipulation = await _penumbraIntegration.ApplyManipulationAsync(targetContext, this.GetRuntimeOwnerKey())
             .ConfigureAwait(false);
+        var manipulationStep = new PairIntegrationApplyStepReport(PairChangeType.Manipulation, manipulation);
+        var after = manipulation.AllowsCharacterCommit && _integrationApplyRunner.HasAfterPenumbraManipulationWork(changes)
+            ? await _dalamudUtil.RunOnFrameworkAsync(() =>
+                    _integrationApplyRunner.ExecuteAfterPenumbraManipulationOnFrameworkThread(targetContext),
+                    targetContext.CancellationToken)
+                .ConfigureAwait(false)
+            : PairIntegrationApplyReport.Empty;
+        return new PairIntegrationApplyReport([.. pulsar.Steps, .. appearance.Steps, manipulationStep, .. after.Steps]);
     }
 
     public Task RetireAsync(string reason)

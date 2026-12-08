@@ -1,5 +1,6 @@
 using Microsoft.Extensions.Logging;
 using OtterTex;
+using System.Runtime.InteropServices;
 
 namespace LightlessSync.Services.TextureCompression;
 
@@ -23,6 +24,54 @@ public sealed partial class TextureCompressionService
             if (encoder is null && failureReason is { Length: > 0 } && Interlocked.Exchange(ref _availabilityLogged, 1) == 0)
                 _logger.LogDebug("bc7f CPU BC7 backend unavailable: {Reason}", failureReason);
             return encoder;
+        }
+
+        [System.Diagnostics.CodeAnalysis.SuppressMessage("Code Smell", "S6640", Justification = "The encoder uses one reusable native buffer for the largest input and output mips.")]
+        public unsafe bool TryWriteAuthoredMips(Stream input, in TexFileHelper.TexLayout layout,
+            TextureDirectColorLayout sourceLayout, string outputPath, CancellationToken token, ref TextureTelemetryData telemetry)
+        {
+            using var encoder = TryAcquireEncoder();
+            if (encoder is null)
+                return false;
+
+            var meta = layout.Meta;
+            TextureProcessingTelemetry.SetDimensions(ref telemetry, meta.Width, meta.Height,
+                meta.Width, meta.Height, meta.MipLevels, DXGIFormat.BC7UNorm);
+            int rawCapacity = layout.GetMipSize(0);
+            int bc7Capacity = TexFileHelper.GetBc7MipLayout(meta.Width, meta.Height, 0).Size;
+            byte* buffer = (byte*)NativeMemory.Alloc(checked((nuint)rawCapacity + (nuint)bc7Capacity));
+            try
+            {
+                using var output = new FileStream(outputPath, FileMode.Create, FileAccess.Write, FileShare.Read);
+                TexFileHelper.WriteBc7Header(output, meta);
+                input.Position = layout.GetMipOffset(0);
+                for (int mip = 0; mip < meta.MipLevels; mip++)
+                {
+                    token.ThrowIfCancellationRequested();
+                    var (width, height, pitch, bc7Bytes) = TexFileHelper.GetBc7MipLayout(meta.Width, meta.Height, mip);
+                    long started = TextureProcessingTelemetry.BeginStage();
+                    input.ReadExactly(new Span<byte>(buffer, layout.GetMipSize(mip)));
+                    TextureProcessingTelemetry.EndStage(ref telemetry, TextureTelemetryStage.Load, started);
+
+                    started = TextureProcessingTelemetry.BeginStage();
+                    var work = new Bc7FEncodeScheduler.Mip((uint)width, (uint)height, (nint)buffer, (uint)width * 4, sourceLayout,
+                        (nint)(buffer + rawCapacity), (uint)pitch, (uint)bc7Bytes);
+                    if (!_scheduler.Encode(encoder.Bindings, work, mip == 0, token))
+                        throw new InvalidOperationException("bc7f could not encode the BC7 texture.");
+                    TextureProcessingTelemetry.EndStage(ref telemetry, TextureTelemetryStage.Compress, started);
+
+                    started = TextureProcessingTelemetry.BeginStage();
+                    output.Write(new ReadOnlySpan<byte>(buffer + rawCapacity, bc7Bytes));
+                    TextureProcessingTelemetry.EndStage(ref telemetry, TextureTelemetryStage.Save, started);
+                }
+
+                token.ThrowIfCancellationRequested();
+                return true;
+            }
+            finally
+            {
+                NativeMemory.Free(buffer);
+            }
         }
 
         public ScratchImage? TryEncode(

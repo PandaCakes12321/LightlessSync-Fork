@@ -185,7 +185,7 @@ public sealed partial class TextureDownscaleService
             _outputOffsets = new int[_layout.MipCount + 1];
             for (int mip = 0; mip < _layout.MipCount; mip++)
                 _outputOffsets[mip + 1] = checked(_outputOffsets[mip]
-                    + TexFileHelper.GetBc7MipSize(_layout.Meta.Width, _layout.Meta.Height, mip));
+                    + TexFileHelper.GetBc7MipLayout(_layout.Meta.Width, _layout.Meta.Height, mip).Size);
             _sourceBytes = remaining == rawSize - _header.Length ? 0 : _layout.GetMipSize(0);
             long bytes = _sourceBytes + (long)_outputOffsets[^1];
             long qualityBytes = ((_outputOffsets[1] + 1023L) / 1024) * sizeof(ulong);

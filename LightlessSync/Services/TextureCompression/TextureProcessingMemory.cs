@@ -5,7 +5,7 @@ public sealed class TextureProcessingMemory
     internal const long BudgetBytes = 512L * 1024 * 1024;
     private readonly ByteBudgetLimiter _limiter = new(BudgetBytes);
 
-    internal ValueTask<IAsyncDisposable> AcquireAsync(long bytes, CancellationToken token)
+    internal ValueTask<ByteBudgetLimiter.Lease> AcquireAsync(long bytes, CancellationToken token)
         => _limiter.AcquireAsync(bytes, token);
 
     internal bool TryAcquire(long bytes, out IAsyncDisposable? lease)

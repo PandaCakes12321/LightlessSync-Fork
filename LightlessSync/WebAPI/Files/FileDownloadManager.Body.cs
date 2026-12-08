@@ -22,6 +22,9 @@ public partial class FileDownloadManager
 
     private enum DownloadBufferReservation { None, Ascf, Xubc7 }
 
+    private static ArrayPool<byte> GetBodyBufferPool(DownloadBufferReservation reservation)
+        => reservation == DownloadBufferReservation.Xubc7 ? AscfDownloadBufferPool.Xubc7Prefixes : ArrayPool<byte>.Shared;
+
     internal readonly record struct Xubc7PrefixDownload(Xubc7DownloadRange Range,
         Func<Xubc7TextureInput, CancellationToken, Task>? ConsumeBufferedAsync = null);
 
@@ -198,7 +201,9 @@ public partial class FileDownloadManager
                     if (deadlineArmed)
                         readCts.CancelAfter(readIdleTimeout);
 
-                    if (readPending && _pipeline is not null && readOffset > 0)
+                    // a direct decoder stops on failure. a queued reader can abandon its wait and drain the failed entry.
+                    if (readPending && readOffset > 0 && _pipeline is { } pipeline
+                        && (target.StreamConsumer is not null || !pipeline.IsWaitingBeyond(_spool!.Position + readOffset)))
                     {
                         try { await WritePendingAsync(transferToken).ConfigureAwait(false); }
                         catch
@@ -271,7 +276,7 @@ public partial class FileDownloadManager
             _responseTag = FileHttpResponseReader.HasStrongWireBlake3Tag(tag) ? tag : null;
             int bufferedLength = ReserveBuffer(checksFullResponsePrefix);
             _readCapacity = bufferedLength switch { 0 => DownloadReadSize, < DownloadReadSize => bufferedLength + 1, _ => bufferedLength };
-            _buffer = ArrayPool<byte>.Shared.Rent(_readCapacity);
+            _buffer = GetBodyBufferPool(_reservation).Rent(_readCapacity);
             if (_reservation != DownloadBufferReservation.None)
                 return;
 
@@ -288,7 +293,7 @@ public partial class FileDownloadManager
 
         private int ReserveBuffer(bool checksFullResponsePrefix)
         {
-            const int maxXubc7Buffer = Xubc7TextureDecodePipeline.MaximumBufferedPrefixBytes;
+            const int maxXubc7Buffer = AscfDownloadBufferPool.MaximumXubc7PrefixBytes;
             bool prefixOnly = checksFullResponsePrefix && _expectedBodyLength > maxXubc7Buffer;
             if (target.Xubc7Prefix is { ConsumeBufferedAsync: not null } prefix &&
                 (IsXubc7Prefix || (checksFullResponsePrefix && target.StreamConsumer is null && target.AscfConsumer is not null)) &&
@@ -459,7 +464,7 @@ public partial class FileDownloadManager
             if (_buffer is { } bytes)
             {
                 _buffer = null;
-                ArrayPool<byte>.Shared.Return(bytes);
+                GetBodyBufferPool(_reservation).Return(bytes);
             }
 
             if (_reservation != DownloadBufferReservation.None)
@@ -534,7 +539,7 @@ public partial class FileDownloadManager
             _stream?.Dispose();
             _stream = null;
             _body = null;
-            ArrayPool<byte>.Shared.Return(buffer);
+            GetBodyBufferPool(reservation).Return(buffer);
             owner.ReleaseBufferedDownload(reservation);
             var context = _context;
             _context = null;

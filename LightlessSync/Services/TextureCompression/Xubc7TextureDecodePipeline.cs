@@ -11,7 +11,6 @@ namespace LightlessSync.Services.TextureCompression;
 
 public sealed class Xubc7TextureDecodePipeline
 {
-    internal const int MaximumBufferedPrefixBytes = 6 * 1024 * 1024;
     private const int MinimumBufferedReplayBytes = 2 * 1024 * 1024;
 
     private static ReadOnlySpan<byte> Ktx2Magic =>
@@ -148,7 +147,7 @@ public sealed class Xubc7TextureDecodePipeline
         await using var spool = new FileStream(path, FileMode.Open, FileAccess.Read,
             FileShare.Read, bufferSize: 1, FileOptions.Asynchronous | FileOptions.SequentialScan);
         int length = prefix.EncodedBytes;
-        if (length is < MinimumBufferedReplayBytes or > MaximumBufferedPrefixBytes
+        if (length is < MinimumBufferedReplayBytes or > AscfDownloadBufferPool.MaximumXubc7PrefixBytes
             || Interlocked.CompareExchange(ref _replayingBufferedPrefix, 1, 0) != 0)
             return await DecodeReadyTextureAsync(new(spool, prefix), outputPath, profile, maxDimension, token).ConfigureAwait(false);
 
@@ -158,7 +157,7 @@ public sealed class Xubc7TextureDecodePipeline
             if (spool.Length != length)
                 throw new InvalidDataException("XUBC7 spool length does not match the selected mip cutoff.");
 
-            body = ArrayPool<byte>.Shared.Rent(length);
+            body = AscfDownloadBufferPool.Xubc7Prefixes.Rent(length);
             var bytes = body.AsMemory(0, length);
             await spool.ReadExactlyAsync(bytes, token).ConfigureAwait(false);
             if (spool.Position != spool.Length)
@@ -169,7 +168,7 @@ public sealed class Xubc7TextureDecodePipeline
         finally
         {
             if (body is not null)
-                ArrayPool<byte>.Shared.Return(body);
+                AscfDownloadBufferPool.Xubc7Prefixes.Return(body);
             Volatile.Write(ref _replayingBufferedPrefix, 0);
         }
     }
@@ -183,7 +182,7 @@ public sealed class Xubc7TextureDecodePipeline
         Xubc7NativeModule.StreamingDecoder? decoder = null;
         byte[]? preserved = null;
         int preservedLength = 0;
-        IAsyncDisposable? memoryLease = null;
+        ByteBudgetLimiter.Lease? memoryLease = null;
         int firstMip = 0;
         try
         {
@@ -235,6 +234,9 @@ public sealed class Xubc7TextureDecodePipeline
 
         async ValueTask DecodeChunkAsync(ReadOnlyMemory<byte> chunk, long rawSize, CancellationToken cancellation)
         {
+            if (decoder is { IsComplete: true })
+                return;
+
             if (decoder is null && preserved is null)
             {
                 int? prefixLength = range?.RawBytes;
@@ -267,7 +269,8 @@ public sealed class Xubc7TextureDecodePipeline
                 : await scheduler.AcquireAsync(cancellation).ConfigureAwait(false);
             cancellation.ThrowIfCancellationRequested();
             await using var helper = decoder!.CanAssist ? _decodeLimiter.TryAcquireHelper() : null;
-            decoder.Append(chunk.Span, assist: helper is not null);
+            if (decoder.Append(chunk.Span, assist: helper is not null) is { } retainedOutputBytes)
+                memoryLease!.ReduceTo(retainedOutputBytes);
         }
     }
 

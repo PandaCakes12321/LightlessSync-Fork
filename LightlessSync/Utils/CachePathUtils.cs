@@ -1,7 +1,9 @@
+using LightlessSync.FileCache;
 using LightlessSync.Platform;
 using Microsoft.Win32.SafeHandles;
 using System.Buffers;
 using System.Runtime.InteropServices;
+using System.Runtime.Versioning;
 
 namespace LightlessSync.Utils;
 
@@ -301,14 +303,7 @@ public static partial class CachePathUtils
         }
 
         finalPath = string.Empty;
-        using var handle = CreateFileW(
-            fullPath,
-            FileReadAttributes,
-            SharedFileAccess,
-            nint.Zero,
-            FileMode.Open,
-            FileFlagBackupSemantics,
-            nint.Zero);
+        using var handle = WindowsFilePath.OpenExisting(fullPath, FileReadAttributes, SharedFileAccess, FileFlagBackupSemantics);
         if (handle.IsInvalid)
         {
             return false;
@@ -349,35 +344,45 @@ public static partial class CachePathUtils
         }
     }
 
-    internal static async Task ReplaceStagedFileAsync(string stagingPath, string destinationPath,
-        int attempts, TimeSpan retryDelay, CancellationToken token, bool clearReadOnly = false)
+    internal static async Task<string?> ReplaceStagedFileAsync(string stagingPath, string destinationPath,
+        int attempts, TimeSpan retryDelay, CancellationToken token, bool clearReadOnly = false,
+        FileGenerationSnapshot? expectedDestination = null, Func<SafeFileHandle, bool>? validateStage = null)
     {
+        bool isWindows = OperatingSystem.IsWindows();
         bool retryAfterProbe = true;
         while (true)
         {
             token.ThrowIfCancellationRequested();
             try
             {
-                File.Move(stagingPath, destinationPath, overwrite: true);
-                return;
+                if (expectedDestination is not { } expected)
+                {
+                    File.Move(stagingPath, destinationPath, overwrite: true);
+                    return null;
+                }
+
+                if (!isWindows)
+                    throw new PlatformNotSupportedException("Verified file replacement requires Windows file handles.");
+                return ReplaceVerifiedStagedFile(stagingPath, destinationPath, expected, validateStage);
             }
             catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
             {
                 int error = ex.HResult & 0xFFFF;
-                if (error == ErrorAccessDenied && OperatingSystem.IsWindows())
+                if (error == ErrorAccessDenied && isWindows)
                 {
                     token.ThrowIfCancellationRequested();
-                    if (clearReadOnly)
+                    if (clearReadOnly && expectedDestination is null)
                     {
                         clearReadOnly = false;
                         if (TryClearReadOnly(destinationPath))
                             continue;
                     }
 
-                    int destinationError = ProbeExclusiveDelete(destinationPath);
+                    int destinationError = ProbeDeleteAccess(destinationPath,
+                        expectedDestination is null ? FileShare.None : FileShare.Read);
                     if (destinationError is not (0 or ErrorFileNotFound or ErrorPathNotFound or ErrorSharingViolation or ErrorLockViolation))
                         throw;
-                    int sourceError = ProbeExclusiveDelete(stagingPath);
+                    int sourceError = ProbeDeleteAccess(stagingPath);
                     if (sourceError is not (0 or ErrorSharingViolation or ErrorLockViolation))
                         throw;
 
@@ -402,11 +407,44 @@ public static partial class CachePathUtils
         }
     }
 
-    private static int ProbeExclusiveDelete(string path)
+    [SupportedOSPlatform("windows")]
+    private static string? ReplaceVerifiedStagedFile(string stagingPath, string destinationPath,
+        FileGenerationSnapshot expected, Func<SafeFileHandle, bool>? validateStage)
+    {
+        using var staged = WindowsFilePath.OpenForRename(stagingPath);
+        if ((File.GetAttributes(staged) & FileAttributes.ReparsePoint) != 0 || validateStage?.Invoke(staged) == false)
+            throw new IOException($"The staged file is invalid at '{stagingPath}'.");
+
+        using var original = WindowsFilePath.OpenForRename(destinationPath);
+        if ((File.GetAttributes(original) & FileAttributes.ReparsePoint) != 0 || !expected.IsCurrent(original))
+            throw new IOException("The source changed before the replacement was published.");
+
+        string backupPath = $"{destinationPath}.{Guid.NewGuid():N}.bak";
+        var destinationRename = WindowsFilePath.CreateRenameInfo(destinationPath);
+        int backupError = WindowsFilePath.RenameWithoutReplacing(original, WindowsFilePath.CreateRenameInfo(backupPath));
+        if (backupError != 0)
+            throw WindowsFilePath.CreateIOException(backupPath, backupError);
+
+        int publishError = WindowsFilePath.RenameWithoutReplacing(staged, destinationRename);
+        if (publishError != 0)
+        {
+            int restoreError = WindowsFilePath.RenameWithoutReplacing(original, destinationRename);
+            var failure = WindowsFilePath.CreateIOException(destinationPath, publishError);
+            if (restoreError == 0)
+                throw new IOException($"Could not publish '{destinationPath}'. The original was restored.", failure);
+
+            throw new IOException($"Could not publish '{destinationPath}'. The original is saved at '{backupPath}'.",
+                new AggregateException(failure, WindowsFilePath.CreateIOException(destinationPath, restoreError)));
+        }
+
+        return WindowsFilePath.TryDeleteRenamedFile(original) ? null : backupPath;
+    }
+
+    [SupportedOSPlatform("windows")]
+    private static int ProbeDeleteAccess(string path, FileShare share = FileShare.None)
     {
         const uint deleteAccess = 0x00010000;
-        var fullPath = WindowsFilePath.EnsureExtendedPrefix(Path.GetFullPath(path));
-        using var handle = CreateFileW(fullPath, deleteAccess, FileShare.None, 0, FileMode.Open, SecuritySqosPresent, 0);
+        using var handle = WindowsFilePath.OpenExisting(path, deleteAccess, share, SecuritySqosPresent);
         return handle.IsInvalid ? Marshal.GetLastPInvokeError() : 0;
     }
 
@@ -447,8 +485,7 @@ public static partial class CachePathUtils
         }
 
         const uint genericRead = 0x80000000;
-        var fullPath = WindowsFilePath.EnsureExtendedPrefix(Path.GetFullPath(path));
-        var handle = CreateFileW(fullPath, genericRead, SharedFileAccess, 0, FileMode.Open, SecuritySqosPresent, 0);
+        var handle = WindowsFilePath.OpenExisting(path, genericRead, SharedFileAccess, SecuritySqosPresent);
         if (!handle.IsInvalid)
         {
             missing = false;
@@ -472,16 +509,6 @@ public static partial class CachePathUtils
 
     [LibraryImport("kernel32.dll", SetLastError = true, StringMarshalling = StringMarshalling.Utf16)]
     private static partial uint GetFileAttributesW(string path);
-
-    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
-    private static extern SafeFileHandle CreateFileW(
-        string fileName,
-        uint desiredAccess,
-        FileShare shareMode,
-        nint securityAttributes,
-        FileMode creationDisposition,
-        uint flagsAndAttributes,
-        nint templateFile);
 
     [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
     private static extern unsafe uint GetFinalPathNameByHandleW(

@@ -119,13 +119,12 @@ internal sealed class CharacterSyncPatch(IEnumerable<KeyValuePair<CharacterField
 
     public CharacterSyncPatch Remove(IEnumerable<CharacterFieldKey> fields)
     {
-        var removed = fields.ToImmutableHashSet();
-        if (removed.Count == 0 || IsEmpty)
+        if (IsEmpty)
         {
             return this;
         }
 
-        var remaining = _values.RemoveRange(removed);
+        var remaining = _values.RemoveRange(fields);
         return remaining.Count == _values.Count ? this :
             remaining.Count == 0 ? Empty : new CharacterSyncPatch(remaining);
     }
@@ -151,11 +150,38 @@ internal sealed class CharacterSyncPatch(IEnumerable<KeyValuePair<CharacterField
     }
 
     /// <summary>
-    /// Compares which fields are present as well as their values. A missing
-    /// field differs from a present field whose value is empty.
+    /// Compares which fields are present as well as their values.
+    /// A missing field differs from a present field whose value is empty.
     /// </summary>
     public bool SemanticallyEquals(CharacterSyncPatch other)
         => _values.Count == other._values.Count && ContainsValuesOf(other);
+
+    /// <summary>Shares unchanged values and file replacements while keeping exactly the fields in this patch.</summary>
+    internal CharacterSyncPatch ReuseMatchingValuesFrom(CharacterSyncPatch previous)
+    {
+        var values = previous._values;
+        foreach (var (key, value) in _values)
+        {
+            var next = value;
+            if (values.TryGetValue(key, out var existing))
+            {
+                if (value.IsFile && existing.IsFile)
+                    next = CharacterFieldValue.From(NormalizedFileReplacement.ReuseUnchanged(value.Files, existing.Files));
+                else if (existing.SemanticallyEquals(value))
+                    continue;
+            }
+            values = values.SetItem(key, next);
+        }
+
+        if (values.Count != _values.Count)
+        {
+            foreach (var key in previous.Fields)
+                if (!_values.ContainsKey(key))
+                    values = values.Remove(key);
+        }
+
+        return ReferenceEquals(values, previous._values) ? previous : new CharacterSyncPatch(values);
+    }
 
     internal bool ContainsValuesOf(CharacterSyncPatch other)
     {

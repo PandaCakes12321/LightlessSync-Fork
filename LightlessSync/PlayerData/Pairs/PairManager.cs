@@ -1465,6 +1465,7 @@ public sealed class PairManager : DisposableMediatorSubscriberBase, IPairOutboun
     {
         base.Dispose(disposing);
 
+        _pendingInboundUpdates.Dispose();
         _runtimeActivationWork.Dispose();
         _lifetimeCts.Cancel();
         Task? snapshotRefreshTask;

@@ -257,6 +257,7 @@ public sealed partial class FileCacheManager :
         {
             while (await timer.WaitForNextTickAsync(cancellationToken).ConfigureAwait(false))
             {
+                PruneExpiredValidatedLookupHints(DateTime.UtcNow.Ticks);
                 await TryCheckpointAsync(cancellationToken, force: false).ConfigureAwait(false);
                 CheckpointCacheUsage(cancellationToken, force: false);
             }
@@ -1259,10 +1260,15 @@ public sealed partial class FileCacheManager :
         {
             if (_usageClosing)
                 return false;
-            if (CacheInventory.TryRecordKnownUse(path, DateTime.UtcNow))
+            root = RefreshCacheInventoryRootLocked();
+            if (_cacheInventory.TryRecordKnownUse(path, DateTime.UtcNow))
                 return true;
-            root = _inventoryConfiguredRoot!;
         }
+        return TouchUntrackedManagedCachePath(path, root);
+    }
+
+    private bool TouchUntrackedManagedCachePath(string path, string root)
+    {
         if (!CanMutateCacheFilePath(path))
             return false;
 
@@ -1279,7 +1285,8 @@ public sealed partial class FileCacheManager :
             {
                 if (_usageClosing || !string.Equals(root, _configService.Current.CacheFolder, StringComparison.Ordinal))
                     return false;
-                CacheInventory.RecordUse(path, usedAtUtc);
+                RefreshCacheInventoryRootLocked();
+                _cacheInventory.RecordUse(path, usedAtUtc);
             }
             NotifyCachePathUsed(path);
             return true;
@@ -1305,12 +1312,7 @@ public sealed partial class FileCacheManager :
 
     void IManagedCachePathIdentitySource.TouchManagedCachePaths(
         ImmutableArray<ManagedCachePathIdentity> identities)
-    {
-        foreach (var identity in identities)
-        {
-            TouchManagedCachePath(identity.Path);
-        }
-    }
+        => TouchManagedCachePaths(identities.Select(static identity => identity.Path));
 
     private bool TrySnapshotManagedCachePaths(
         IReadOnlyCollection<string> paths,
@@ -1450,16 +1452,30 @@ public sealed partial class FileCacheManager :
         if (!_fileCacheIndex.TryGetByHash(hash, out var entries))
             return default;
 
-        var result = GetPreferredFileCacheHint(hash, entries, cacheOnly);
+        bool hasAlternatives = entries.Count > 1;
+        var result = hasAlternatives ? GetPreferredFileCacheHint(hash, entries, cacheOnly) : default;
+        bool rememberPreferred = hasAlternatives && result.Entry is null;
         if (result.Entry is null)
-        {
             result = FindPreferredFileCache(entries, cacheOnly);
-            if (result.Entry is { } preferred)
-                SetPreferredFileCacheHint(hash, preferred, cacheOnly);
-        }
 
         if (result.Entry is { } validated)
-            SetValidatedLookupHint(hash, validated, cacheOnly);
+        {
+            string indexedHash = validated.Hash;
+            string key = string.Equals(indexedHash, hash, StringComparison.Ordinal) ? indexedHash : hash;
+            string path = FileCacheKey.NormalizePath(validated.PrefixedFilePath);
+            var validatedEntries = GetValidatedLookupHintDictionary(cacheOnly);
+            if (string.IsNullOrWhiteSpace(path))
+            {
+                validatedEntries.TryRemove(key, out _);
+                return result;
+            }
+
+            if (rememberPreferred)
+                GetPreferredEntryHintDictionary(cacheOnly)[key] = path;
+
+            validatedEntries[key] = new(path, DateTime.UtcNow.Add(ValidatedLookupCacheLifetime).Ticks);
+        }
+
         return result;
     }
 
@@ -1563,17 +1579,6 @@ public sealed partial class FileCacheManager :
         return null;
     }
 
-    private void SetPreferredFileCacheHint(string hash, FileCacheEntity entry, bool cacheOnly)
-    {
-        var preferredPath = FileCacheKey.NormalizePath(entry.PrefixedFilePath);
-        if (string.IsNullOrEmpty(preferredPath))
-        {
-            return;
-        }
-
-        GetPreferredEntryHintDictionary(cacheOnly)[hash] = preferredPath;
-    }
-
     private void InvalidatePreferredEntryHints(string hash)
     {
         hash = FileCacheKey.NormalizeHash(hash);
@@ -1643,17 +1648,19 @@ public sealed partial class FileCacheManager :
     private ConcurrentDictionary<string, ValidatedLookupCacheEntry> GetValidatedLookupHintDictionary(bool cacheOnly)
         => cacheOnly ? _validatedCacheEntriesByHash : _validatedGeneralEntriesByHash;
 
-    private void SetValidatedLookupHint(string hash, FileCacheEntity entry, bool cacheOnly)
+    internal void PruneExpiredValidatedLookupHints(long nowUtcTicks)
     {
-        var validatedEntries = GetValidatedLookupHintDictionary(cacheOnly);
-        var normalizedPath = FileCacheKey.NormalizePath(entry.PrefixedFilePath);
-        if (string.IsNullOrWhiteSpace(normalizedPath))
-        {
-            validatedEntries.TryRemove(hash, out _);
-            return;
-        }
+        Prune(_validatedCacheEntriesByHash);
+        Prune(_validatedGeneralEntriesByHash);
 
-        validatedEntries[hash] = new(normalizedPath, DateTime.UtcNow.Add(ValidatedLookupCacheLifetime).Ticks);
+        void Prune(ConcurrentDictionary<string, ValidatedLookupCacheEntry> entries)
+        {
+            foreach (var entry in entries)
+            {
+                if (entry.Value.ExpiresAtUtcTicks <= nowUtcTicks)
+                    entries.TryRemove(entry);
+            }
+        }
     }
 
     private static bool IsEligiblePreferredEntry(FileCacheEntity entry, bool cacheOnly)
@@ -2439,7 +2446,7 @@ public sealed partial class FileCacheManager :
                        FileMode.Create,
                        FileAccess.ReadWrite,
                        FileShare.Read,
-                       64 * 1024,
+                       bufferSize: 1,
                        FileOptions.SequentialScan))
             {
                 FileCacheSnapshot.Write(stream, entries, cancellationToken);

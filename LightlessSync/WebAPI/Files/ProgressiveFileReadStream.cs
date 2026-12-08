@@ -60,6 +60,9 @@ internal sealed class ProgressiveFileReadStream : Stream
         return !IsDisposed && waitingFor > Volatile.Read(ref _availableLength) && waitingFor <= availableLength;
     }
 
+    internal bool IsWaitingBeyond(long availableLength)
+        => Volatile.Read(ref _waitingForLength) > availableLength;
+
     public void AdvanceTo(long availableLength, ReadOnlySpan<byte> appended = default)
     {
         if (IsDisposed || Volatile.Read(ref _completed) != 0 || availableLength <= Volatile.Read(ref _availableLength))

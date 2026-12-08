@@ -8,6 +8,7 @@ internal static class FileCacheKey
 {
     private static readonly SearchValues<string> RepeatedSeparators = SearchValues.Create(
         ["\\\\", "//", "\\/", "/\\"], StringComparison.Ordinal);
+    private static readonly SearchValues<char> CanonicalHexDigits = SearchValues.Create("0123456789ABCDEF");
 
     internal static IEqualityComparer<string> LookupPathComparer { get; } = OperatingSystem.IsWindows()
         ? StringComparer.OrdinalIgnoreCase
@@ -61,13 +62,13 @@ internal static class FileCacheKey
             return normalized.ToUpperInvariant();
         }
 
-        int firstPossibleLower = normalized.AsSpan().IndexOfAnyInRange('a', char.MaxValue);
-        if (firstPossibleLower < 0)
+        int firstNonCanonical = normalized.AsSpan().IndexOfAnyExcept(CanonicalHexDigits);
+        if (firstNonCanonical < 0)
         {
             return normalized;
         }
 
-        foreach (var character in normalized.AsSpan(firstPossibleLower))
+        foreach (var character in normalized.AsSpan(firstNonCanonical))
         {
             if (char.IsLower(character))
             {
@@ -101,7 +102,7 @@ internal static class FileCacheKey
 
     private static string NormalizeValidHash(ReadOnlySpan<char> hash, string? original)
     {
-        if (!hash.ContainsAnyInRange('a', 'f'))
+        if (!hash.ContainsAnyExcept(CanonicalHexDigits))
             return original is not null && original.Length == hash.Length ? original : hash.ToString();
 
         Span<char> uppercase = stackalloc char[64];

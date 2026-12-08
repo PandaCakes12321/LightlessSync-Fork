@@ -4,11 +4,12 @@ using LightlessSync.WebAPI.Files.Models;
 
 namespace LightlessSync.WebAPI.Files
 {
-    internal sealed class DownloadMetadataCache
+    internal sealed class DownloadMetadataCache(TimeProvider time) : IDisposable
     {
         private static readonly TimeSpan Lifetime = TimeSpan.FromSeconds(20);
+        private static readonly TimeSpan MinimumSweepInterval = TimeSpan.FromSeconds(5);
         private readonly Lock _lock = new();
-        private readonly TimeProvider _time;
+        private readonly TimeProvider _time = time;
         private readonly Dictionary<string, RegionCache> _regions = new(StringComparer.Ordinal);
 
         internal readonly struct Key(string hash, Guid connectionId = default, string? derivedProfile = null,
@@ -40,15 +41,12 @@ namespace LightlessSync.WebAPI.Files
             internal string? Region { get; } = region;
             internal Dictionary<Key, CachedMetadata> Cached { get; } = new();
             internal Dictionary<Key, Request> Pending { get; } = new();
+            internal bool IsEmpty => Cached.Count == 0 && Pending.Count == 0;
         }
 
         private long _lastCleanup;
-
-        public DownloadMetadataCache(TimeProvider time)
-        {
-            _time = time;
-            _lastCleanup = time.GetTimestamp();
-        }
+        private ITimer? _expiryTimer;
+        private bool _disposed;
 
         public int Count
         {
@@ -64,10 +62,11 @@ namespace LightlessSync.WebAPI.Files
             string regionKey = preferredRegion ?? string.Empty;
             lock (_lock)
             {
+                ObjectDisposedException.ThrowIf(_disposed, this);
                 viewer?.ThrowIfCancellationRequested();
                 long now = _time.GetTimestamp();
-                if (_time.GetElapsedTime(_lastCleanup, now) >= Lifetime)
-                    PruneExpired(now, regionKey);
+                if (_expiryTimer is not null && _time.GetElapsedTime(_lastCleanup, now) >= Lifetime)
+                    PruneExpired(now);
 
                 if (!_regions.TryGetValue(regionKey, out RegionCache? regionCache))
                 {
@@ -97,34 +96,73 @@ namespace LightlessSync.WebAPI.Files
             }
         }
 
-        private void PruneExpired(long now, string activeRegionKey)
+        private void OnExpiry()
         {
+            lock (_lock)
+            {
+                if (_expiryTimer is not null)
+                    PruneExpired(_time.GetTimestamp());
+            }
+        }
+
+        private void PruneExpired(long now)
+        {
+            TimeSpan next = TimeSpan.MaxValue;
             foreach (var (regionKey, region) in _regions)
             {
                 foreach (var (key, entry) in region.Cached)
-                    if (!entry.Metadata.CanReuse || _time.GetElapsedTime(entry.Timestamp, now) >= Lifetime)
+                {
+                    TimeSpan remaining = Lifetime - _time.GetElapsedTime(entry.Timestamp, now);
+                    if (remaining <= TimeSpan.Zero || !entry.Metadata.CanReuse)
                         region.Cached.Remove(key);
-                if (region.Cached.Count == 0 && region.Pending.Count == 0
-                    && !string.Equals(regionKey, activeRegionKey, StringComparison.Ordinal))
+                    else if (remaining < next)
+                        next = remaining;
+                }
+
+                if (region.IsEmpty)
                     _regions.Remove(regionKey);
             }
             _lastCleanup = now;
+
+            if (next == TimeSpan.MaxValue)
+                StopExpiry();
+            else
+                // group nearby expiries so a burst does not trigger a scan per file
+                _expiryTimer?.Change(next < MinimumSweepInterval ? MinimumSweepInterval : next, Timeout.InfiniteTimeSpan);
+        }
+
+        private void StopExpiry()
+        {
+            _expiryTimer?.Dispose();
+            _expiryTimer = null;
         }
 
         public void Reset()
         {
             lock (_lock)
+                Clear();
+        }
+
+        public void Dispose()
+        {
+            lock (_lock)
             {
-                // Keep dictionary capacity for the next connection.
-                foreach (RegionCache region in _regions.Values)
-                {
-                    region.Cached.Clear();
-                    foreach (Request request in region.Pending.Values)
-                        request.Source.TrySetResult(null);
-                    region.Pending.Clear();
-                }
-                _lastCleanup = _time.GetTimestamp();
+                _disposed = true;
+                Clear();
             }
+        }
+
+        private void Clear()
+        {
+            StopExpiry();
+            foreach (RegionCache region in _regions.Values)
+            {
+                region.Cached.Clear();
+                foreach (Request request in region.Pending.Values)
+                    request.Source.TrySetResult(null);
+                region.Pending.Clear();
+            }
+            _regions.Clear();
         }
 
         private DownloadMetadata? Complete(Request request, DownloadMetadata? metadata)
@@ -136,8 +174,20 @@ namespace LightlessSync.WebAPI.Files
                     return null;
 
                 if (metadata is { IsForbidden: true } or { FileExists: true, Size: > 0 })
-                    region.Cached[request.CacheKey] = new(metadata, _time.GetTimestamp());
+                {
+                    long now = _time.GetTimestamp();
+                    region.Cached[request.CacheKey] = new(metadata, now);
+                    if (_expiryTimer is null)
+                    {
+                        _lastCleanup = now;
+                        using AsyncFlowControl flow = ExecutionContext.IsFlowSuppressed() ? default : ExecutionContext.SuppressFlow();
+                        _expiryTimer = _time.CreateTimer(static state => ((DownloadMetadataCache)state!).OnExpiry(), this,
+                            Lifetime, Timeout.InfiniteTimeSpan);
+                    }
+                }
                 region.Pending.Remove(request.CacheKey);
+                if (region.IsEmpty)
+                    _regions.Remove(region.Region ?? string.Empty);
                 request.Source.TrySetResult(metadata);
                 return metadata;
             }

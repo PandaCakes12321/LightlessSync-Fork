@@ -9,12 +9,6 @@ namespace LightlessSync.FileCache;
 /// </summary>
 public sealed class CacheLeaseRegistry
 {
-    private sealed class HashState
-    {
-        public int LeaseCount;
-        public TaskCompletionSource? EvictionCompletion;
-    }
-
     internal sealed class CacheLease : IDisposable, IAsyncDisposable
     {
         private CacheLeaseRegistry? _owner;
@@ -44,21 +38,16 @@ public sealed class CacheLeaseRegistry
     {
         private CacheLeaseRegistry? _owner;
         private readonly string _hash;
-        private readonly TaskCompletionSource _completion;
 
-        internal CacheEvictionReservation(
-            CacheLeaseRegistry owner,
-            string hash,
-            TaskCompletionSource completion)
+        internal CacheEvictionReservation(CacheLeaseRegistry owner, string hash)
         {
             _owner = owner;
             _hash = hash;
-            _completion = completion;
         }
 
         public void Dispose()
         {
-            Interlocked.Exchange(ref _owner, null)?.CompleteEviction(_hash, _completion);
+            Interlocked.Exchange(ref _owner, null)?.CompleteEviction(_hash);
         }
     }
 
@@ -125,7 +114,8 @@ public sealed class CacheLeaseRegistry
     }
 
     private readonly Lock _sync = new();
-    private readonly Dictionary<string, HashState> _states = new(StringComparer.Ordinal);
+    private readonly Dictionary<string, int> _leaseCounts = new(StringComparer.Ordinal);
+    private readonly Dictionary<string, TaskCompletionSource> _evictions = new(StringComparer.Ordinal);
 
     internal Task<CacheLease> AcquireAsync(
         IEnumerable<string> hashes,
@@ -145,11 +135,11 @@ public sealed class CacheLeaseRegistry
             List<Task>? blockers = null;
             lock (_sync)
             {
-                foreach (var hash in normalizedHashes)
+                if (_evictions.Count != 0)
                 {
-                    if (_states.TryGetValue(hash, out var state)
-                        && state.EvictionCompletion is { } completion)
-                        (blockers ??= []).Add(completion.Task);
+                    foreach (var hash in normalizedHashes)
+                        if (_evictions.TryGetValue(hash, out var completion))
+                            (blockers ??= []).Add(completion.Task);
                 }
 
                 if (blockers is null)
@@ -171,13 +161,11 @@ public sealed class CacheLeaseRegistry
 
         lock (_sync)
         {
-            foreach (var hash in normalizedHashes)
+            if (_evictions.Count != 0)
             {
-                if (_states.TryGetValue(hash, out var state)
-                    && state.EvictionCompletion is not null)
-                {
-                    return null;
-                }
+                foreach (var hash in normalizedHashes)
+                    if (_evictions.ContainsKey(hash))
+                        return null;
             }
 
             return LeaseHashes(normalizedHashes);
@@ -187,14 +175,8 @@ public sealed class CacheLeaseRegistry
     private CacheLease LeaseHashes(string[] hashes)
     {
         foreach (var hash in hashes)
-            GetOrAddHashState(hash).LeaseCount++;
+            CollectionsMarshal.GetValueRefOrAddDefault(_leaseCounts, hash, out _)++;
         return new CacheLease(this, hashes);
-    }
-
-    private HashState GetOrAddHashState(string hash)
-    {
-        ref var state = ref CollectionsMarshal.GetValueRefOrAddDefault(_states, hash, out _);
-        return state ??= new HashState();
     }
 
     internal CacheEvictionReservation? TryBeginEviction(string hash, bool ignoreLeases = false)
@@ -211,16 +193,11 @@ public sealed class CacheLeaseRegistry
     {
         lock (_sync)
         {
-            var state = GetOrAddHashState(hash);
-            if ((!ignoreLeases && state.LeaseCount != 0) || state.EvictionCompletion is not null)
-            {
+            if ((!ignoreLeases && _leaseCounts.ContainsKey(hash)) || _evictions.ContainsKey(hash))
                 return null;
-            }
 
-            var completion = new TaskCompletionSource(
-                TaskCreationOptions.RunContinuationsAsynchronously);
-            state.EvictionCompletion = completion;
-            return new CacheEvictionReservation(this, hash, completion);
+            _evictions.Add(hash, new(TaskCreationOptions.RunContinuationsAsynchronously));
+            return new CacheEvictionReservation(this, hash);
         }
     }
 
@@ -230,12 +207,7 @@ public sealed class CacheLeaseRegistry
     internal IReadOnlySet<string> GetLeasedHashesSnapshot()
     {
         lock (_sync)
-        {
-            return _states
-                .Where(static pair => pair.Value.LeaseCount > 0)
-                .Select(static pair => pair.Key)
-                .ToHashSet(StringComparer.Ordinal);
-        }
+            return _leaseCounts.Keys.ToHashSet(StringComparer.Ordinal);
     }
 
     private static string[] NormalizeHashes(IEnumerable<string?> hashes, bool skipInvalid = false)
@@ -262,29 +234,17 @@ public sealed class CacheLeaseRegistry
         lock (_sync)
         {
             foreach (var hash in hashes)
-            {
-                var state = _states[hash];
-                state.LeaseCount--;
-                if (state.LeaseCount == 0 && state.EvictionCompletion is null)
-                {
-                    _states.Remove(hash);
-                }
-            }
+                if (--CollectionsMarshal.GetValueRefOrNullRef(_leaseCounts, hash) == 0)
+                    _leaseCounts.Remove(hash);
         }
     }
 
-    private void CompleteEviction(string hash, TaskCompletionSource completion)
+    private void CompleteEviction(string hash)
     {
+        TaskCompletionSource? completion;
         lock (_sync)
-        {
-            var current = _states[hash];
-            current.EvictionCompletion = null;
-            if (current.LeaseCount == 0)
-            {
-                _states.Remove(hash);
-            }
-        }
+            _evictions.Remove(hash, out completion);
 
-        completion.SetResult();
+        completion!.SetResult();
     }
 }

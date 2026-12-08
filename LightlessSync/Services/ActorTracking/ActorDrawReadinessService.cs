@@ -371,11 +371,20 @@ public sealed class ActorDrawReadinessService(
                 waitToken.ThrowIfCancellationRequested();
             }
 
-            GameObjectHandler.ObjectIdentity CaptureIdentity()
+            ActorDrawQuery? CaptureAndPollOnFrameworkThread()
             {
                 CheckDeadline();
                 loggedIn = clientState.IsLoggedIn;
-                return loggedIn ? handler.CaptureIdentity() : default;
+                if (!loggedIn)
+                    return null;
+
+                var identity = handler.CaptureIdentity();
+                target = identity.IsPresent ? identity : null;
+                if (options.InitialDelayMs > 0)
+                    return null;
+
+                using var timing = profile?.Measure("draw.poll") ?? default;
+                return PollOnFrameworkThread();
             }
 
             void InvokeAction(ICharacter character, GameObjectHandler.ObjectIdentity readyTarget)
@@ -394,17 +403,23 @@ public sealed class ActorDrawReadinessService(
 
             try
             {
+                ActorDrawQuery? firstQuery = null;
                 if (attempt == 1)
                 {
-                    target = await FrameworkThreadUtility.RunAsync(framework, CaptureIdentity, waitToken).ConfigureAwait(false);
+                    firstQuery = await FrameworkThreadUtility.RunAsync(framework, CaptureAndPollOnFrameworkThread, waitToken)
+                        .ConfigureAwait(false);
                     if (!loggedIn)
                         return action is null;
-                    if (!target.Value.IsPresent)
-                        target = null;
 
-                    stage = "draw object link";
-                    using (profile?.Measure("draw.link_wait") ?? default)
-                        await WaitForDrawObjectLinkAsync(handler, options, waitToken).ConfigureAwait(false);
+                    if (firstQuery is null or { IsDrawing: true, TargetChanged: false, DrawObjectAddress: 0 })
+                    {
+                        stage = "draw object link";
+                        using (profile?.Measure("draw.link_wait") ?? default)
+                        {
+                            if (await WaitForDrawObjectLinkAsync(handler, options, waitToken).ConfigureAwait(false))
+                                firstQuery = null;
+                        }
+                    }
                 }
 
                 stage = "initial delay";
@@ -412,14 +427,15 @@ public sealed class ActorDrawReadinessService(
 
                 while (true)
                 {
-                    CheckDeadline();
-                    stage = "framework poll";
-                    ActorDrawQuery query;
-                    using (profile?.Measure("draw.poll") ?? default)
+                    if (firstQuery is not { } query)
                     {
+                        CheckDeadline();
+                        stage = "framework poll";
+                        using var timing = profile?.Measure("draw.poll") ?? default;
                         query = await FrameworkThreadUtility.RunAsync(framework, PollOnFrameworkThread, waitToken)
                             .ConfigureAwait(false);
                     }
+                    firstQuery = null;
                     lastQuery = query;
 
                     if (accelerateRedraw && query.IsDrawing && !query.TargetChanged && query.Address != nint.Zero
@@ -551,7 +567,7 @@ public sealed class ActorDrawReadinessService(
             drawing) { DrawObjectAddress = runtimeState.DrawObjectAddress };
     }
 
-    private async Task WaitForDrawObjectLinkAsync(GameObjectHandler handler, ActorDrawWaitOptions options, CancellationToken token)
+    private async Task<bool> WaitForDrawObjectLinkAsync(GameObjectHandler handler, ActorDrawWaitOptions options, CancellationToken token)
     {
         var address = handler.Address;
         if (!options.WaitForDrawObjectLink
@@ -559,12 +575,13 @@ public sealed class ActorDrawReadinessService(
             || address == nint.Zero
             || drawObjectTracking.HasDrawObjectLinked(address))
         {
-            return;
+            return false;
         }
 
         var minLinkTimeout = Math.Min(options.PollIntervalMs, 3000);
         var linkTimeout = Math.Clamp(options.TimeoutMs / 4, minLinkTimeout, 3000);
         await drawObjectTracking.WaitForDrawObjectLinkedAsync(address, linkTimeout, token).ConfigureAwait(false);
+        return true;
     }
 
     private unsafe void UpdateGlobalDrawBlockState()

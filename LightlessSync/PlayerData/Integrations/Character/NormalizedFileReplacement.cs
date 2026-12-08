@@ -13,12 +13,15 @@ namespace LightlessSync.PlayerData.Integrations;
 /// </summary>
 internal sealed class NormalizedFileReplacement(string hash, string fileSwapPath, ImmutableArray<string> gamePaths)
 {
+    private const ulong SwapOrder = 1UL << 48;
     private static readonly Comparer<NormalizedFileReplacement> _sourceOrder =
         Comparer<NormalizedFileReplacement>.Create(static (left, right) => left.CompareSourceTo(right));
     private static readonly SearchValues<char> NonCanonicalPathCharacters = SearchValues.Create("ABCDEFGHIJKLMNOPQRSTUVWXYZ\\");
 
-    public string Hash { get; } = hash;
-    public string FileSwapPath { get; } = fileSwapPath;
+    private readonly (ulong Order, string Value) _source = CreateSource(hash, fileSwapPath);
+
+    public string Hash => _source.Order < SwapOrder ? _source.Value : string.Empty;
+    public string FileSwapPath => _source.Order < SwapOrder ? string.Empty : _source.Value;
     public ImmutableArray<string> GamePaths { get; } = gamePaths;
 
     public static ImmutableArray<NormalizedFileReplacement> Normalize(IEnumerable<FileReplacementData> replacements)
@@ -75,6 +78,46 @@ internal sealed class NormalizedFileReplacement(string hash, string fileSwapPath
 
         Array.Sort(result, _sourceOrder);
         return ImmutableCollectionsMarshal.AsImmutableArray(result);
+    }
+
+    internal static ImmutableArray<NormalizedFileReplacement> ReuseUnchanged(
+        ImmutableArray<NormalizedFileReplacement> incoming, ImmutableArray<NormalizedFileReplacement> previous)
+    {
+        if (incoming.Equals(previous) || incoming.IsEmpty || previous.IsEmpty)
+            return incoming;
+
+        int index = 0;
+        int commonLength = Math.Min(incoming.Length, previous.Length);
+        while (index < commonLength && ReferenceEquals(incoming[index], previous[index]))
+            index++;
+        int firstUnshared = index;
+        while (index < commonLength && incoming[index].SemanticallyEquals(previous[index]))
+            index++;
+        if (index == incoming.Length && index == previous.Length)
+            return previous;
+
+        var shared = index > firstUnshared ? incoming.ToArray() : null;
+        if (shared is not null)
+            previous.AsSpan(firstUnshared, index - firstUnshared).CopyTo(shared.AsSpan(firstUnshared));
+
+        int priorIndex = index;
+        while (index < incoming.Length && priorIndex < previous.Length)
+        {
+            var next = incoming[index];
+            var prior = previous[priorIndex];
+            int order = prior.CompareSourceTo(next);
+            if (order <= 0)
+                priorIndex++;
+            if (order < 0)
+                continue;
+
+            if (order == 0 && !ReferenceEquals(next, prior)
+                && next.GamePaths.AsSpan().SequenceEqual(prior.GamePaths.AsSpan()))
+                (shared ??= incoming.ToArray())[index] = prior;
+            index++;
+        }
+
+        return shared is null ? incoming : ImmutableCollectionsMarshal.AsImmutableArray(shared);
     }
 
     public FileReplacementData Export()
@@ -137,13 +180,23 @@ internal sealed class NormalizedFileReplacement(string hash, string fileSwapPath
 
     public bool SemanticallyEquals(NormalizedFileReplacement other)
     {
-        return string.Equals(Hash, other.Hash, StringComparison.Ordinal) &&
-               string.Equals(FileSwapPath, other.FileSwapPath, StringComparison.Ordinal) &&
+        return _source == other._source &&
                GamePaths.AsSpan().SequenceEqual(other.GamePaths.AsSpan());
     }
 
     public int CompareSourceTo(NormalizedFileReplacement other)
-        => CompareSources((Hash, FileSwapPath), (other.Hash, other.FileSwapPath));
+        => _source.Order == other._source.Order ? string.CompareOrdinal(_source.Value, other._source.Value)
+            : _source.Order.CompareTo(other._source.Order);
+
+    private static (ulong Order, string Value) CreateSource(string hash, string swap)
+    {
+        bool isSwap = swap.Length != 0;
+        string source = isSwap ? swap : hash;
+        ulong order = isSwap ? SwapOrder : 0;
+        for (int i = 0, count = Math.Min(3, source.Length); i < count; i++)
+            order |= (ulong)source[i] << (32 - i * 16);
+        return (order, source);
+    }
 
     internal static NormalizedFileReplacement Create(string? hash, string? fileSwapPath, string[]? gamePaths)
     {
@@ -159,8 +212,7 @@ internal sealed class NormalizedFileReplacement(string hash, string fileSwapPath
         foreach (var replacement in replacements)
         {
             if (!HasCanonicalIdentity(replacement) ||
-                (previous is not null && CompareSources((previous.Hash, previous.FileSwapPath),
-                    (replacement.Hash, replacement.FileSwapPath)) >= 0))
+                (previous is not null && CompareCanonicalSources(previous, replacement) >= 0))
             {
                 canonical = default;
                 return false;
@@ -210,16 +262,12 @@ internal sealed class NormalizedFileReplacement(string hash, string fileSwapPath
         return [.. gamePaths];
     }
 
-    private static int CompareSources((string Hash, string FileSwapPath) left, (string Hash, string FileSwapPath) right)
+    private static int CompareCanonicalSources(FileReplacementData left, FileReplacementData right)
     {
-        var category = (left.FileSwapPath.Length == 0 ? 0 : 1).CompareTo(right.FileSwapPath.Length == 0 ? 0 : 1);
-        if (category != 0)
-        {
-            return category;
-        }
-
-        var hash = string.CompareOrdinal(left.Hash, right.Hash);
-        return hash != 0 ? hash : string.CompareOrdinal(left.FileSwapPath, right.FileSwapPath);
+        bool leftIsSwap = left.FileSwapPath.Length != 0;
+        if (leftIsSwap != (right.FileSwapPath.Length != 0))
+            return leftIsSwap ? 1 : -1;
+        return leftIsSwap ? string.CompareOrdinal(left.FileSwapPath, right.FileSwapPath) : string.CompareOrdinal(left.Hash, right.Hash);
     }
 
     private static bool IsNormalizedUpper(string value)

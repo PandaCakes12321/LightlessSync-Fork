@@ -103,8 +103,7 @@ namespace LightlessSync.PlayerData.Pairs
                 while (true)
                 {
                     cancellationToken.ThrowIfCancellationRequested();
-                    DownloadStateSignal.Observation? downloadState = preparationLease is null
-                        ? null : downloadManager.ObserveDownloadState(ownerKey);
+                    var downloadState = downloadManager.ObserveDownloadState(ownerKey);
                     using (OperationTimingProfile.MeasureCurrent("download.resolve"))
                     {
                         latestResolution = await assetResolver.RealizePendingAsync(resolutionSession, cancellationToken)
@@ -130,14 +129,16 @@ namespace LightlessSync.PlayerData.Pairs
 
                     if (preparationLease is null)
                     {
+                        bool waited;
                         using (OperationTimingProfile.MeasureCurrent("download.wait_pair_slot"))
                         {
-                            preparationLease = await pairProcessingLimiter
-                                .AcquirePreparationAsync(pendingReplacements.Count, cancellationToken)
-                                .ConfigureAwait(false);
+                            var admission = pairProcessingLimiter.AcquirePreparationAsync(pendingReplacements.Count, cancellationToken);
+                            waited = !admission.IsCompletedSuccessfully;
+                            preparationLease = await admission.ConfigureAwait(false);
                         }
 
-                        continue;
+                        if (waited || downloadState != downloadManager.ObserveDownloadState(ownerKey))
+                            continue;
                     }
 
                     DownloadPreparationResult preparation;
@@ -334,7 +335,7 @@ namespace LightlessSync.PlayerData.Pairs
 
             var targets = PairAssetOptimizationTargets.Collect(snapshot, policy.OptimizeTextures, policy.OptimizeModels);
             return assetOptimizationScheduler.Schedule(targets, forceRebuild: false, resolutionSession.OriginalAssets,
-                AssetProcessingPriority.Foreground, pairLifetimeToken, resolutionSession.GetDownloadAssetSource);
+                AssetProcessingPriority.Foreground, pairLifetimeToken, resolutionSession.GetTexturePolicy);
         }
 
         private AssetOptimizationPolicy CaptureOptimizationPolicy()

@@ -49,17 +49,14 @@ namespace LightlessSync.PlayerData.Pairs
                 : syncAlgebra.ApplyPatch(baseline, state.PendingBeforeBaseline).Snapshot;
             var authority = syncAlgebra.CreatePatch(snapshot, syncAlgebra.Fields);
             authority = MergePersistentPetFiles(state.Authority, authority, authoritativePetState);
-            var disposition = !state.HasBaseline || !state.Authority.SemanticallyEquals(authority)
-                ? InboundDesiredMutationDisposition.Changed
-                : InboundDesiredMutationDisposition.NoChange;
+            if (state.HasBaseline)
+                authority = authority.ReuseMatchingValuesFrom(state.Authority);
 
-            return new InboundDesiredTransition(
-                state with
-                {
-                    Authority = authority,
-                    PendingBeforeBaseline = CharacterSyncPatch.Empty,
-                    HasBaseline = true
-                }, disposition);
+            bool changed = !state.HasBaseline || !ReferenceEquals(state.Authority, authority);
+            return new InboundDesiredTransition(changed || !state.PendingBeforeBaseline.IsEmpty
+                    ? new InboundDesiredState(authority, CharacterSyncPatch.Empty, true)
+                    : state,
+                changed ? InboundDesiredMutationDisposition.Changed : InboundDesiredMutationDisposition.NoChange);
         }
 
         public InboundDesiredTransition Patch(InboundDesiredState state, CharacterSyncPatch patch)

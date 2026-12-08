@@ -45,19 +45,25 @@ internal static class TexFileHelper
 
     public static ScratchImage Load(Stream stream, bool topMipOnly = false)
     {
-        if (!TryReadLayout(stream, out var layout))
-        {
-            throw new InvalidOperationException("TEX file does not contain a valid mip chain.");
-        }
-
+        var layout = ReadLayout(stream);
         if (topMipOnly && CanLoadTopMipPartially(layout.Meta)
             && ReadMipRange(stream, layout, firstMip: 0, lastMip: 0) is { } topMip)
         {
             return topMip;
         }
 
-        return ReadImage(stream, layout.Meta, HeaderSize)!;
+        return Load(stream, layout);
     }
+
+    internal static TexLayout ReadLayout(Stream stream)
+    {
+        if (!TryReadLayout(stream, out var layout))
+            throw new InvalidOperationException("TEX file does not contain a valid mip chain.");
+        return layout;
+    }
+
+    internal static ScratchImage Load(Stream stream, in TexLayout layout)
+        => ReadImage(stream, layout.Meta, HeaderSize)!;
 
     public static bool IsValidBc7TexFile(string path)
         => TryReadValidHeader(path, out var header) && header.Format == TexFile.TextureFormat.BC7;
@@ -329,8 +335,23 @@ internal static class TexFileHelper
         return true;
     }
 
+    internal static string? SaveBc7(Stream stream, in TexMeta meta, ReadOnlySpan<byte> pixels, Crypto.HashAlgo? algorithm)
+    {
+        var header = BuildBc7Header(meta, out int size);
+        if (size != pixels.Length)
+            throw new InvalidDataException("BC7 payload does not match its mip layout.");
+        return WriteTexture(stream, header, pixels, algorithm);
+    }
+
+    internal static void WriteBc7Header(Stream stream, in TexMeta meta)
+    {
+        Span<byte> bytes = stackalloc byte[HeaderSize];
+        WriteHeader(bytes, BuildBc7Header(meta, out _));
+        stream.Write(bytes);
+    }
+
     [System.Diagnostics.CodeAnalysis.SuppressMessage("Code Smell", "S6640", Justification = "TEX stores mip offsets in a fixed native header array.")]
-    internal static unsafe string? SaveBc7(Stream stream, in TexMeta meta, ReadOnlySpan<byte> pixels, Crypto.HashAlgo? algorithm)
+    private static unsafe TexFile.TexHeader BuildBc7Header(in TexMeta meta, out int size)
     {
         if (!CanLoadTopMipPartially(meta) || meta.MipLevels > MaxSupportedMipLevels
             || meta.Width > ushort.MaxValue || meta.Height > ushort.MaxValue
@@ -339,16 +360,14 @@ internal static class TexFileHelper
         var output = meta;
         output.Format = DXGIFormat.BC7UNorm;
         var header = BuildHeader(output);
-        int size = 0;
+        size = 0;
         for (int mip = 0; mip < output.MipLevels; mip++)
         {
             header.OffsetToSurface[mip] = checked((uint)(HeaderSize + size));
-            size = checked(size + GetBc7MipSize(output.Width, output.Height, mip));
+            size = checked(size + GetBc7MipLayout(output.Width, output.Height, mip).Size);
         }
-        if (size != pixels.Length)
-            throw new InvalidDataException("BC7 payload does not match its mip layout.");
         SetLodOffsets(ref header);
-        return WriteTexture(stream, header, pixels, algorithm);
+        return header;
     }
 
     private static string? WriteTexture(Stream stream, in TexFile.TexHeader header, ReadOnlySpan<byte> pixels,
@@ -403,8 +422,13 @@ internal static class TexFileHelper
         return true;
     }
 
-    internal static int GetBc7MipSize(int width, int height, int mip)
-        => checked(Math.Max(1, ((width >> mip) + 3) / 4) * Math.Max(1, ((height >> mip) + 3) / 4) * 16);
+    internal static (int Width, int Height, int RowPitch, int Size) GetBc7MipLayout(int width, int height, int mip)
+    {
+        int mipWidth = Math.Max(1, width >> mip);
+        int mipHeight = Math.Max(1, height >> mip);
+        int rowPitch = checked(((mipWidth + 3) / 4) * 16);
+        return (mipWidth, mipHeight, rowPitch, checked(rowPitch * ((mipHeight + 3) / 4)));
+    }
 
     private static unsafe int ComputeMipLayout(
         long totalLength,

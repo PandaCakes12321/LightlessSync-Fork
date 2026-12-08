@@ -643,12 +643,7 @@ internal sealed partial class PairHandler
             AddApplyOutcome(outcomes, PairChangeType.ModdedPaths, penumbraResult);
             if (penumbraResult.AllowsCharacterCommit)
             {
-                var usedPaths = new HashSet<string>(CachePathUtils.LocalPathComparer);
-                foreach (string path in prepared.ModdedPaths.Values)
-                {
-                    if (usedPaths.Add(path))
-                        host._fileCacheManager.TouchManagedCachePath(path);
-                }
+                host._fileCacheManager.TouchManagedCachePaths(prepared.ModdedPaths.Values);
                 return true;
             }
 
@@ -672,7 +667,7 @@ internal sealed partial class PairHandler
             using (host._applyMetricsTracker.BeginStage(PairApplyMetricStage.Customization))
             {
                 customizationOutcome = await host
-                    .ApplyPlayerCustomizationBatchAsync(targetContext, customizationTypes, pulsarPreparation)
+                    .ApplyPlayerCustomizationBatchAsync(targetContext, pulsarPreparation)
                     .ConfigureAwait(false);
             }
 

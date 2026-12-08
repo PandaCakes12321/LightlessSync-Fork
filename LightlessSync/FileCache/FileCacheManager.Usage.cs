@@ -1,3 +1,4 @@
+using LightlessSync.Utils;
 using Microsoft.Extensions.Logging;
 
 namespace LightlessSync.FileCache;
@@ -18,14 +19,46 @@ public sealed partial class FileCacheManager
         {
             lock (_usageRootLock)
             {
-                string root = _configService.Current.CacheFolder;
-                if (!string.Equals(root, _inventoryConfiguredRoot, StringComparison.Ordinal))
-                {
-                    _cacheInventory.SetRoot(root);
-                    _inventoryConfiguredRoot = root;
-                }
+                RefreshCacheInventoryRootLocked();
                 return _cacheInventory;
             }
+        }
+    }
+
+    private string RefreshCacheInventoryRootLocked()
+    {
+        string root = _configService.Current.CacheFolder;
+        if (!string.Equals(root, _inventoryConfiguredRoot, StringComparison.Ordinal))
+        {
+            _cacheInventory.SetRoot(root);
+            _inventoryConfiguredRoot = root;
+        }
+        return root;
+    }
+
+    internal void TouchManagedCachePaths(IEnumerable<string> paths)
+    {
+        var unique = new HashSet<string>(CachePathUtils.LocalPathComparer);
+        foreach (string path in paths)
+            unique.Add(path);
+        if (unique.Count == 0)
+            return;
+
+        var pending = unique.GetEnumerator();
+        while (true)
+        {
+            string root;
+            string? untracked;
+            lock (_usageRootLock)
+            {
+                if (_usageClosing)
+                    return;
+                root = RefreshCacheInventoryRootLocked();
+                untracked = _cacheInventory.RecordKnownUses(ref pending);
+                if (untracked is null)
+                    return;
+            }
+            TouchUntrackedManagedCachePath(untracked, root);
         }
     }
 

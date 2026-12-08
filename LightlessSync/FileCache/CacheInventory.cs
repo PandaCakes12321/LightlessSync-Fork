@@ -232,30 +232,49 @@ internal sealed class CacheInventory
     {
         lock (_sync)
         {
-            if (!_files.TryGetValue(path, out Entry entry))
+            ref Entry entry = ref CollectionsMarshal.GetValueRefOrAddDefault(_files, path, out bool exists);
+            if (!exists)
             {
                 ++_revision;
                 entry = new(-1, new UseState(usedAtUtc.Ticks), ++_lifetime, _revision);
                 _dirty = true;
             }
-            UpdateUse(path, entry, usedAtUtc.Ticks);
+            UpdateUse(ref entry, usedAtUtc.Ticks);
         }
     }
 
     internal bool TryRecordKnownUse(string path, DateTime usedAtUtc)
     {
         lock (_sync)
-        {
-            if (!_files.TryGetValue(path, out Entry entry) || !entry.IsKnown) return false;
-            UpdateUse(path, entry, usedAtUtc.Ticks);
-            return true;
-        }
+            return TryRecordKnownUseLocked(path, usedAtUtc.Ticks);
     }
 
-    private void UpdateUse(string path, Entry entry, long ticks)
+    internal string? RecordKnownUses(ref HashSet<string>.Enumerator paths)
+    {
+        lock (_sync)
+        {
+            while (paths.MoveNext())
+            {
+                string path = paths.Current;
+                if (!string.IsNullOrWhiteSpace(path) && !TryRecordKnownUseLocked(path, DateTime.UtcNow.Ticks))
+                    return path;
+            }
+        }
+        return null;
+    }
+
+    private bool TryRecordKnownUseLocked(string path, long ticks)
+    {
+        ref Entry entry = ref CollectionsMarshal.GetValueRefOrNullRef(_files, path);
+        if (Unsafe.IsNullRef(ref entry) || !entry.IsKnown) return false;
+        UpdateUse(ref entry, ticks);
+        return true;
+    }
+
+    private void UpdateUse(ref Entry entry, long ticks)
     {
         if (entry.Use.Recorded && ticks <= entry.Use.Ticks) return;
-        _files[path] = entry with { Use = entry.Use.Record(ticks) };
+        entry.Use = entry.Use.Record(ticks);
         _usageDirty = true;
         ++_usageVersion;
     }

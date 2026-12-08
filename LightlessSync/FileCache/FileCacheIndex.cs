@@ -6,15 +6,12 @@ internal sealed class FileCacheIndex : IDisposable
 {
     public sealed class LoadSession : IDisposable
     {
-        private readonly Dictionary<string, FileCacheIds> _idsByHash;
+        private readonly Dictionary<string, List<FileCacheEntity>> _sharedHashes = new(StringComparer.Ordinal);
         private FileCacheIndex? _owner;
         private bool _committed;
 
-        internal LoadSession(FileCacheIndex owner, int expectedEntries)
-        {
-            _owner = owner;
-            _idsByHash = new Dictionary<string, FileCacheIds>(expectedEntries, StringComparer.Ordinal);
-        }
+        internal LoadSession(FileCacheIndex owner)
+            => _owner = owner;
 
         public bool TryAdd(FileCacheEntity entry)
         {
@@ -24,7 +21,7 @@ internal sealed class FileCacheIndex : IDisposable
                 throw new InvalidOperationException("The file cache load session is already committed.");
             }
 
-            return _owner.TryAddLoadedEntry(entry, _idsByHash);
+            return _owner.TryAddLoadedEntry(entry, _sharedHashes);
         }
 
         public void Commit()
@@ -35,7 +32,8 @@ internal sealed class FileCacheIndex : IDisposable
                 throw new InvalidOperationException("The file cache load session is already committed.");
             }
 
-            _owner.CompleteLoad(_idsByHash);
+            foreach (var (hash, entries) in _sharedHashes)
+                _owner._entriesByHash[hash] = FileCacheEntries.FromMultiple(entries.ToArray());
             _committed = true;
         }
 
@@ -51,19 +49,19 @@ internal sealed class FileCacheIndex : IDisposable
             {
                 if (!_committed)
                 {
-                    owner.Reset(0, 0);
+                    owner.Reset(0);
                 }
             }
             finally
             {
+                _sharedHashes.Clear();
                 owner._lock.ExitWriteLock();
             }
         }
     }
 
-    private Dictionary<string, FileCacheIds> _idsByHash = new(StringComparer.Ordinal);
+    private Dictionary<string, FileCacheEntries> _entriesByHash = new(StringComparer.Ordinal);
     private Dictionary<string, HashSet<int>> _idsByPenumbraScope = new(StringComparer.OrdinalIgnoreCase);
-    private Dictionary<string, FileCacheEntity[]> _multipleEntriesByHash = new(StringComparer.Ordinal);
     private Dictionary<string, int> _idByPath = new(StringComparer.OrdinalIgnoreCase);
     private FileCacheEntity?[] _entries = [];
     private Stack<int>? _freeIds;
@@ -95,7 +93,7 @@ internal sealed class FileCacheIndex : IDisposable
         _lock.EnterReadLock();
         try
         {
-            return _idsByHash.ContainsKey(hash);
+            return _entriesByHash.ContainsKey(hash);
         }
         finally
         {
@@ -121,16 +119,7 @@ internal sealed class FileCacheIndex : IDisposable
         _lock.EnterReadLock();
         try
         {
-            if (!_idsByHash.TryGetValue(hash, out var ids))
-            {
-                entries = default;
-                return false;
-            }
-
-            entries = ids.Count == 1
-                ? FileCacheEntries.FromSingle(_entries[ids[0]]!)
-                : FileCacheEntries.FromMultiple(_multipleEntriesByHash[hash]);
-            return true;
+            return _entriesByHash.TryGetValue(hash, out entries);
         }
         finally
         {
@@ -165,14 +154,13 @@ internal sealed class FileCacheIndex : IDisposable
         {
             original = 0;
             compressed = 0;
-            if (!_idsByHash.TryGetValue(hash, out var ids))
+            if (!_entriesByHash.TryGetValue(hash, out var entries))
             {
                 return false;
             }
 
-            for (var index = 0; index < ids.Count; index++)
+            foreach (var entry in entries)
             {
-                var entry = _entries[ids[index]]!;
                 if (original <= 0 && entry.Size > 0)
                 {
                     original = entry.Size.Value;
@@ -308,7 +296,7 @@ internal sealed class FileCacheIndex : IDisposable
         _lock.EnterReadLock();
         try
         {
-            return new HashSet<string>(_idsByHash.Keys, StringComparer.OrdinalIgnoreCase);
+            return new HashSet<string>(_entriesByHash.Keys, StringComparer.OrdinalIgnoreCase);
         }
         finally
         {
@@ -323,7 +311,7 @@ internal sealed class FileCacheIndex : IDisposable
         _lock.EnterWriteLock();
         try
         {
-            Reset(expectedEntries, expectedEntries);
+            Reset(expectedEntries);
         }
         finally
         {
@@ -338,8 +326,8 @@ internal sealed class FileCacheIndex : IDisposable
         _lock.EnterWriteLock();
         try
         {
-            Reset(expectedEntries, 0);
-            return new LoadSession(this, expectedEntries);
+            Reset(expectedEntries);
+            return new LoadSession(this);
         }
         catch
         {
@@ -365,7 +353,7 @@ internal sealed class FileCacheIndex : IDisposable
 
                 ShareHash(entry, existing.Hash);
                 _entries[existingId] = entry;
-                RefreshMultipleEntries(existing.Hash, _idsByHash[existing.Hash]);
+                _entriesByHash[existing.Hash] = _entriesByHash[existing.Hash].Replace(existing, entry);
                 return;
             }
 
@@ -374,16 +362,14 @@ internal sealed class FileCacheIndex : IDisposable
             _entries[id] = entry;
             _idByPath.Add(path, id);
             AddPenumbraScope(path, id);
-            if (_idsByHash.TryGetValue(hash, out var ids))
+            if (_entriesByHash.TryGetValue(hash, out var entries))
             {
-                ShareHash(entry, _entries[ids[0]]!.Hash);
-
-                ids.Add(id);
-                RefreshMultipleEntries(entry.Hash, ids);
+                ShareHash(entry, entries[0].Hash);
+                _entriesByHash[entry.Hash] = entries.Append(entry);
             }
             else
             {
-                _idsByHash.Add(hash, FileCacheIds.FromSingle(id));
+                _entriesByHash.Add(hash, FileCacheEntries.FromSingle(entry));
             }
 
             _count++;
@@ -407,27 +393,26 @@ internal sealed class FileCacheIndex : IDisposable
             hashRemoved = false;
             if (!_idByPath.TryGetValue(path, out var id)
                 || _entries[id] is not { } found
-                || !_idsByHash.TryGetValue(found.Hash, out var ids))
+                || !_entriesByHash.TryGetValue(found.Hash, out var entries))
             {
                 return false;
             }
 
-            var index = ids.IndexOf(id);
+            var index = entries.IndexOf(found);
             if (index < 0)
             {
                 return false;
             }
 
             entry = found;
-            if (ids.Count == 1)
+            var remaining = entries.RemoveAt(index);
+            if (remaining.IsEmpty)
             {
-                hashRemoved = _idsByHash.Remove(found.Hash);
-                _multipleEntriesByHash.Remove(found.Hash);
+                hashRemoved = _entriesByHash.Remove(found.Hash);
             }
             else
             {
-                ids.RemoveAt(index);
-                RefreshMultipleEntries(found.Hash, ids);
+                _entriesByHash[found.Hash] = remaining;
             }
 
             _idByPath.Remove(path);
@@ -475,7 +460,7 @@ internal sealed class FileCacheIndex : IDisposable
             _idByPath.Add(replacement.PrefixedFilePath, id);
             AddPenumbraScope(replacement.PrefixedFilePath, id);
             _entries[id] = replacement;
-            RefreshMultipleEntries(existing.Hash, _idsByHash[existing.Hash]);
+            _entriesByHash[existing.Hash] = _entriesByHash[existing.Hash].Replace(existing, replacement);
             return true;
         }
         finally
@@ -489,23 +474,6 @@ internal sealed class FileCacheIndex : IDisposable
 
     public void Dispose()
         => _lock.Dispose();
-
-    private void RefreshMultipleEntries(string hash, FileCacheIds ids)
-    {
-        if (ids.Count == 1)
-        {
-            _multipleEntriesByHash.Remove(hash);
-            return;
-        }
-
-        var entries = new FileCacheEntity[ids.Count];
-        for (var index = 0; index < ids.Count; index++)
-        {
-            entries[index] = _entries[ids[index]]!;
-        }
-
-        _multipleEntriesByHash[hash] = entries;
-    }
 
     private static void ShareHash(FileCacheEntity entry, string canonicalHash)
     {
@@ -533,7 +501,7 @@ internal sealed class FileCacheIndex : IDisposable
         Array.Resize(ref _entries, newCapacity);
     }
 
-    private bool TryAddLoadedEntry(FileCacheEntity entry, Dictionary<string, FileCacheIds> idsByHash)
+    private bool TryAddLoadedEntry(FileCacheEntity entry, Dictionary<string, List<FileCacheEntity>> sharedHashes)
     {
         var path = entry.PrefixedFilePath;
         if (_idByPath.ContainsKey(path))
@@ -547,14 +515,18 @@ internal sealed class FileCacheIndex : IDisposable
         _idByPath.Add(path, id);
         AddPenumbraScope(path, id);
 
-        if (idsByHash.TryGetValue(entry.Hash, out var ids))
+        if (_entriesByHash.TryGetValue(entry.Hash, out var entries))
         {
-            ShareHash(entry, _entries[ids[0]]!.Hash);
-            ids.Add(id);
+            var first = entries[0];
+            ShareHash(entry, first.Hash);
+            if (!sharedHashes.TryGetValue(first.Hash, out var shared))
+                sharedHashes.Add(first.Hash, [first, entry]);
+            else
+                shared.Add(entry);
         }
         else
         {
-            idsByHash.Add(entry.Hash, FileCacheIds.FromSingle(id));
+            _entriesByHash.Add(entry.Hash, FileCacheEntries.FromSingle(entry));
         }
 
         _count++;
@@ -565,33 +537,10 @@ internal sealed class FileCacheIndex : IDisposable
         return true;
     }
 
-    private void CompleteLoad(Dictionary<string, FileCacheIds> idsByHash)
+    private void Reset(int expectedEntries)
     {
-        _idsByHash = idsByHash;
-        _multipleEntriesByHash = new Dictionary<string, FileCacheEntity[]>(StringComparer.Ordinal);
-
-        foreach (var (hash, ids) in idsByHash)
-        {
-            if (ids.Count == 1)
-            {
-                continue;
-            }
-
-            var entries = new FileCacheEntity[ids.Count];
-            for (var index = 0; index < entries.Length; index++)
-            {
-                entries[index] = _entries[ids[index]]!;
-            }
-
-            _multipleEntriesByHash.Add(hash, entries);
-        }
-    }
-
-    private void Reset(int expectedEntries, int expectedHashes)
-    {
-        _idsByHash = new Dictionary<string, FileCacheIds>(expectedHashes, StringComparer.Ordinal);
+        _entriesByHash = new Dictionary<string, FileCacheEntries>(expectedEntries, StringComparer.Ordinal);
         _idsByPenumbraScope = new Dictionary<string, HashSet<int>>(StringComparer.OrdinalIgnoreCase);
-        _multipleEntriesByHash = new Dictionary<string, FileCacheEntity[]>(StringComparer.Ordinal);
         _idByPath = new Dictionary<string, int>(expectedEntries, StringComparer.OrdinalIgnoreCase);
         _entries = expectedEntries == 0 ? [] : new FileCacheEntity[expectedEntries];
         _freeIds = null;

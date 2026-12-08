@@ -42,6 +42,8 @@ internal sealed class ProgressiveDownloadPipeline
 
     public bool WouldUnblockReader(long availableLength) => _stream.WouldUnblockReader(availableLength);
 
+    public bool IsWaitingBeyond(long availableLength) => _stream.IsWaitingBeyond(availableLength);
+
     public void Publish(long availableLength, ReadOnlySpan<byte> appended = default)
     {
         Volatile.Read(ref _consumerFailure)?.Throw();

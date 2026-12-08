@@ -91,7 +91,7 @@ internal sealed class PenumbraIntegration(IPenumbraCapture capture, IPenumbraRea
         PenumbraModState? preparedModState = null;
         if (writePaths is not null && mappings is { } replacement)
         {
-            preparedModState = new PenumbraModState(writePaths.ToImmutableDictionary(StringComparer.Ordinal),
+            preparedModState = new PenumbraModState(writePaths,
                 await cacheLeases.AcquireValidHashesAsync(replacement.CacheHashCandidates, context.CancellationToken)
                     .ConfigureAwait(false))
             {

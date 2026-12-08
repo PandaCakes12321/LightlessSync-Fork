@@ -1,3 +1,4 @@
+using LightlessSync.FileCache;
 using LightlessSync.Utils;
 using Microsoft.Extensions.Logging;
 using OtterTex;
@@ -45,12 +46,25 @@ public sealed partial class TextureCompressionService
 
         try
         {
-            var telemetry = await Task.Run(
-                    () => CompressAndSaveAsync(inputPath, stagingPath, targetFormat, includeMipMaps, token),
-                    token)
-                .ConfigureAwait(false);
+            var telemetry = await Task.Run(async () =>
+            {
+                bool inPlace = CachePathUtils.LocalPathComparer.Equals(inputPath, outputPath);
+                FileShare share = inPlace || targetFormat is DXGIFormat.BC7UNorm ? FileShare.Read : FileShare.ReadWrite | FileShare.Delete;
+                if (inPlace)
+                    share |= FileShare.Delete;
 
-            await CommitConversionOutputAsync(stagingPath, outputPath, token).ConfigureAwait(false);
+                long openStart = TextureProcessingTelemetry.BeginStage();
+                using var input = new FileStream(inputPath, FileMode.Open, FileAccess.Read, share);
+                FileGenerationSnapshot? generation = inPlace ? FileGenerationSnapshot.Read(input.SafeFileHandle) : null;
+                long openTicks = TextureProcessingTelemetry.GetElapsedTicks(openStart);
+                var result = await CompressAndSaveAsync(input, stagingPath, targetFormat, includeMipMaps, inPlace, token)
+                    .ConfigureAwait(false);
+                TextureProcessingTelemetry.AddTicks(ref result, TextureTelemetryStage.Load, openTicks);
+
+                await CommitConversionOutputAsync(stagingPath, outputPath, token, generation).ConfigureAwait(false);
+                return result;
+            }, token).ConfigureAwait(false);
+
             TextureProcessingTelemetry.Log(_logger, LogLevel.Debug, "compress", telemetry, outputPath);
             return true;
         }
@@ -201,16 +215,23 @@ public sealed partial class TextureCompressionService
         return Path.Combine(directory ?? string.Empty, $"{fileNameWithoutExtension}.{label}.{Guid.NewGuid():N}{extension}");
     }
 
-    private static Task CommitStagedOutputAsync(string stagingPath, string destinationPath, CancellationToken token)
-        => CachePathUtils.ReplaceStagedFileAsync(stagingPath, destinationPath, 10, TimeSpan.FromMilliseconds(200), token,
-            clearReadOnly: true);
-
-    private static Task CommitConversionOutputAsync(string stagingPath, string destinationPath, CancellationToken token)
+    private async Task CommitStagedOutputAsync(string stagingPath, string destinationPath, CancellationToken token,
+        FileGenerationSnapshot? expectedDestination = null)
     {
-        if (!IsValidConversionResult(stagingPath))
+        var backupPath = await CachePathUtils.ReplaceStagedFileAsync(stagingPath, destinationPath, 10,
+            TimeSpan.FromMilliseconds(200), token, clearReadOnly: true, expectedDestination,
+            validateStage: expectedDestination.HasValue ? TexFileHelper.IsValidTexFile : null).ConfigureAwait(false);
+        if (backupPath is not null)
+            _logger.LogWarning("Texture conversion published {Path}. The original remains at {BackupPath}.", destinationPath, backupPath);
+    }
+
+    private Task CommitConversionOutputAsync(string stagingPath, string destinationPath, CancellationToken token,
+        FileGenerationSnapshot? expectedDestination = null)
+    {
+        if (!expectedDestination.HasValue && !IsValidConversionResult(stagingPath))
             throw new InvalidOperationException($"Texture conversion produced invalid output at {stagingPath}.");
 
-        return CommitStagedOutputAsync(stagingPath, destinationPath, token);
+        return CommitStagedOutputAsync(stagingPath, destinationPath, token, expectedDestination);
     }
 
     internal async Task<bool> CommitPreparedBc7Async(string stagingPath, string destinationPath, CancellationToken token)

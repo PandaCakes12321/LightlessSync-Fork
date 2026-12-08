@@ -1025,10 +1025,11 @@ public class DalamudUtilService : IHostedService, IMediatorSubscriber
         => RunOnFrameworkThreadCore(func, cancellationToken,
             $"Func<{typeof(T)}>/{Path.GetFileNameWithoutExtension(callerFilePath)}>{callerMember}:{callerLineNumber}");
 
-    private async Task<T> RunOnFrameworkThreadCore<T>(Func<T> func, CancellationToken cancellationToken, string counterName)
+    private async Task<T> RunOnFrameworkThreadCore<T>(Func<T> func, CancellationToken cancellationToken, string counterName,
+        int delayTicks = 0)
     {
-        bool queued = !_framework.IsInFrameworkUpdateThread;
-        long queuedAt = queued ? OperationTimingProfile.GetTimestamp() : 0;
+        bool queued = delayTicks != 0 || !_framework.IsInFrameworkUpdateThread;
+        long queuedAt = queued && delayTicks == 0 ? OperationTimingProfile.GetTimestamp() : 0;
         T RunWork()
         {
             using (MeasureFrameworkWork(queuedAt))
@@ -1037,7 +1038,7 @@ public class DalamudUtilService : IHostedService, IMediatorSubscriber
 
         return queued
             ? await _performanceCollector.LogPerformanceAsync(this, $"RunOnFramework:{counterName}",
-                () => FrameworkThreadUtility.RunAsync(_framework, RunWork, cancellationToken)).ConfigureAwait(false)
+                () => FrameworkThreadUtility.RunAsync(_framework, RunWork, cancellationToken, delayTicks)).ConfigureAwait(false)
             : await FrameworkThreadUtility.RunAsync(_framework, RunWork, cancellationToken).ConfigureAwait(false);
     }
 
@@ -1077,22 +1078,18 @@ public class DalamudUtilService : IHostedService, IMediatorSubscriber
     /// avoiding a synchronous continuation inside this helper. This does not guarantee that
     /// the caller's continuation runs off the framework thread; its await can still resume inline.
     /// </remarks>
-    public async Task<T> RunOnFrameworkAsync<T>(Func<T> func, CancellationToken cancellationToken = default,
+    public Task<T> RunOnFrameworkAsync<T>(Func<T> func, CancellationToken cancellationToken = default,
+        [CallerMemberName] string callerMember = "", [CallerFilePath] string callerFilePath = "",
+        [CallerLineNumber] int callerLineNumber = 0)
+        => RunOnFrameworkAsync(func, 0, cancellationToken, callerMember, callerFilePath, callerLineNumber);
+
+    internal async Task<T> RunOnFrameworkAsync<T>(Func<T> func, int delayTicks, CancellationToken cancellationToken,
         [CallerMemberName] string callerMember = "", [CallerFilePath] string callerFilePath = "",
         [CallerLineNumber] int callerLineNumber = 0)
     {
-        return await RunOnFrameworkThread(func, cancellationToken, callerMember, callerFilePath, callerLineNumber)
+        return await RunOnFrameworkThreadCore(func, cancellationToken,
+                $"Func<{typeof(T)}>/{Path.GetFileNameWithoutExtension(callerFilePath)}>{callerMember}:{callerLineNumber}", delayTicks)
             .ConfigureAwait(ConfigureAwaitOptions.ForceYielding);
-    }
-
-    public Task WaitForFrameworkFramesAsync(int frameCount, CancellationToken token = default)
-    {
-        if (frameCount <= 0)
-        {
-            return Task.CompletedTask;
-        }
-
-        return _framework.DelayTicks(frameCount, token);
     }
 
     public async Task StartAsync(CancellationToken cancellationToken)

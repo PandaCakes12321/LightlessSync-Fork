@@ -1,5 +1,8 @@
 using LightlessSync.API.Data.Enum;
 using LightlessSync.Interop.Ipc.Framework;
+using LightlessSync.PlayerData.Pairs;
+using LightlessSync.Services;
+using Microsoft.Extensions.Logging;
 
 namespace LightlessSync.PlayerData.Integrations;
 
@@ -56,6 +59,45 @@ internal sealed class PairIntegrationApplyRunner
     public PairIntegrationApplyReport ExecuteAfterPenumbraManipulationOnFrameworkThread(PairApplyTargetContext context)
     {
         return Execute(context, _afterPenumbraManipulation);
+    }
+
+    public Task<(PairIntegrationApplyReport Pulsar, PairIntegrationApplyReport Appearance)> ApplyPlayerOpeningAsync(
+        PairApplyTargetContext context, PulsarPreparationResult pulsarPreparation, DalamudUtilService framework, ILogger logger)
+    {
+        var changes = context.SelectedTypes;
+        bool applyPulsar = changes.Has(PairChangeType.Pulsar);
+        bool applyManipulation = changes.Has(PairChangeType.Manipulation);
+        if (applyManipulation && !applyPulsar && !HasBeforePenumbraManipulationWork(changes))
+            return Task.FromResult((PairIntegrationApplyReport.Empty, PairIntegrationApplyReport.Empty));
+
+        return framework.RunOnFrameworkAsync(() =>
+        {
+            // Sync Pulsar first. It doesn't rely on chara appearance at all, so it's safe to do before Glamourer.
+            // This is to improve compatibility for people running multiple sync clients, synced with one person across
+            // multiple clients. (We bail out of realization if Glamourer rejects us with a conflict, which ends up stopping
+            // Pulsar from being applied too.)
+            var pulsar = applyPulsar ? ApplyPulsar() : PairIntegrationApplyReport.Empty;
+            var appearance = applyManipulation
+                ? ExecuteBeforePenumbraManipulationOnFrameworkThread(context)
+                : ExecuteAllOnFrameworkThread(context);
+            return (pulsar, appearance);
+        }, context.CancellationToken);
+
+        PairIntegrationApplyReport ApplyPulsar()
+        {
+            try
+            {
+                return ExecutePulsarOnFrameworkThread(context, pulsarPreparation);
+            }
+            catch (Exception ex) when (ex is not OperationCanceledException)
+            {
+                // But don't let an error calling Pulsar stop Penumbra, Glamourer, etc. from being applied.
+                logger.LogWarning(ex, "[{applicationId}] Pulsar apply failed for {handler}", context.ApplicationId,
+                    context.TargetDisplayName);
+                return new PairIntegrationApplyReport([new PairIntegrationApplyStepReport(PairChangeType.Pulsar,
+                    IntegrationApplyResult.Retry($"Pulsar apply failed: {ex.Message}"))]);
+            }
+        }
     }
 
     public PairIntegrationApplyReport ExecutePulsarOnFrameworkThread(PairApplyTargetContext context,

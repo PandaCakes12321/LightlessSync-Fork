@@ -16,8 +16,12 @@ namespace LightlessSync.Services.TextureCompression
                 if (!AssetPathClassifier.IsTexturePath(gamePaths[i]))
                     return sourcePath;
 
+            var candidate = FindCanonicalDownscaleCandidate(hash, sourcePath);
+            if (CachePathUtils.LocalPathComparer.Equals(candidate, sourcePath))
+                return sourcePath;
+
             var (_, kind) = SelectTextureMap(gamePaths, sourcePath);
-            return GetPreferredPath(hash, sourcePath, kind, allowDownscale: true);
+            return ResolveDownscaleCandidate(hash, sourcePath, candidate, kind);
         }
 
         internal (string GamePath, TextureMapKind MapKind) SelectTextureMap(IReadOnlyList<string> paths, string sourcePath)
@@ -35,24 +39,26 @@ namespace LightlessSync.Services.TextureCompression
         }
 
         internal string GetPreferredPath(string hash, string sourcePath, TextureMapKind kind, bool allowDownscale)
-        {
-            if (!allowDownscale)
-                return sourcePath;
+            => allowDownscale
+                ? ResolveDownscaleCandidate(hash, sourcePath, FindCanonicalDownscaleCandidate(hash, sourcePath), kind)
+                : sourcePath;
 
+        private string? FindCanonicalDownscaleCandidate(string hash, string sourcePath)
+            => TextureDerivedCacheService.IsXubc7Path(sourcePath, _configService.Current.CacheFolder)
+                ? null : GetPreferredPath(hash, sourcePath);
+
+        private string ResolveDownscaleCandidate(string hash, string sourcePath, string? candidate, TextureMapKind kind)
+        {
             Xubc7DownscaleOutput? output = null;
-            if (TextureDerivedCacheService.IsXubc7Path(sourcePath, _configService.Current.CacheFolder))
+            if (candidate is null)
             {
-                if (kind == TextureMapKind.Unknown)
+                if (kind == TextureMapKind.Unknown || CaptureManagedXubc7DownscaleOutput(hash, sourcePath, kind) is not { } variant)
                     return sourcePath;
-                output = CaptureManagedXubc7DownscaleOutput(hash, sourcePath, kind);
-                if (!output.HasValue)
-                    return sourcePath;
+                output = variant;
+                candidate = _downscaledPaths.GetPreferredPath(variant.CacheKey, sourcePath,
+                    () => Path.Combine(GetCacheRoot(), FolderName, variant.CacheKey + ".tex"));
             }
 
-            string candidate = output.HasValue
-                ? _downscaledPaths.GetPreferredPath(output.Value.CacheKey, sourcePath,
-                    () => Path.Combine(GetCacheRoot(), FolderName, output.Value.CacheKey + ".tex"))
-                : GetPreferredPath(hash, sourcePath);
             return CachePathUtils.LocalPathComparer.Equals(candidate, sourcePath)
                 || !IsCurrentDownscaledTexture(sourcePath, candidate, kind, capturedOutput: output)
                     ? sourcePath

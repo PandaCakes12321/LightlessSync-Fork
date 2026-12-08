@@ -53,8 +53,13 @@ public partial class FileDownloadManager : DisposableMediatorSubscriberBase, IHo
     private readonly ConcurrentDictionary<string, DownloadSession> _activeSessions = new(StringComparer.Ordinal);
     private readonly KeyedSerialTaskQueue<string, DownloadRequest> _downloadQueue;
     private readonly Lock _shutdownLock = new();
+    private ITimer? _bufferMaintenanceTimer;
     private Task? _shutdown;
 
+    private static readonly TimeSpan BufferMaintenanceInterval = TimeSpan.FromSeconds(5);
+    private const long BufferIdleLifetimeMilliseconds = 60_000;
+    private const long AscfBufferSurplusIdleMilliseconds = 10_000;
+    private const long Xubc7BufferSurplusIdleMilliseconds = 30_000;
     private readonly ShardHealthTracker _shardHealthTracker;
     private readonly DownloadSessionStats _sessionStats;
     private readonly DownloadDecodeLimiter _downloadDecodeLimiter;
@@ -582,7 +587,25 @@ public partial class FileDownloadManager : DisposableMediatorSubscriberBase, IHo
     }
 
     public Task StartAsync(CancellationToken cancellationToken)
-        => Task.CompletedTask;
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        lock (_shutdownLock)
+        {
+            if (_shutdown is null)
+                _bufferMaintenanceTimer ??= _time.CreateTimer(static _ => TrimIdleDownloadBuffers(), null,
+                    BufferMaintenanceInterval, BufferMaintenanceInterval);
+        }
+        return Task.CompletedTask;
+    }
+
+    private static void TrimIdleDownloadBuffers()
+    {
+        long now = Environment.TickCount64;
+        long expiredCutoff = now - BufferIdleLifetimeMilliseconds;
+        long ascfCutoff = now - AscfBufferSurplusIdleMilliseconds;
+        AscfDownloadBufferPool.TrimIdleBuffers(expiredCutoff, ascfCutoff, now - Xubc7BufferSurplusIdleMilliseconds);
+        RecentSpoolBytes.TrimIdleBuffers(expiredCutoff, ascfCutoff);
+    }
 
     /// <summary> closes download admission and joins processing before dependencies stop </summary>
     public Task StopAsync(CancellationToken cancellationToken)
@@ -591,6 +614,8 @@ public partial class FileDownloadManager : DisposableMediatorSubscriberBase, IHo
         {
             if (_shutdown is null)
             {
+                _bufferMaintenanceTimer?.Dispose();
+                _bufferMaintenanceTimer = null;
                 Task processors = _downloadQueue.CompleteAsync();
                 var (running, pending) = RemoveDownloads(static _ => true);
                 _shutdown = Task.Run(() => StopDownloadsAsync(processors, running, pending), CancellationToken.None);
@@ -615,6 +640,7 @@ public partial class FileDownloadManager : DisposableMediatorSubscriberBase, IHo
     {
         return ShutdownSequence.RunAsync(() => CancelDownloadsAsync(running, pending), () => processors, () =>
         {
+            _downloadMetadata.Dispose();
             DownloadState.Publish();
             Mediator.Queue(new DownloadClearedMessage(), executionGuard: null);
             return Task.CompletedTask;
@@ -1510,11 +1536,10 @@ public partial class FileDownloadManager : DisposableMediatorSubscriberBase, IHo
         IReadOnlyList<FileReplacementData> pending,
         CancellationToken ct,
         string ownerUid,
-        DownloadStateSignal.Observation? observedState)
+        DownloadStateSignal.Observation observedState)
     {
-        var state = observedState ?? ObserveDownloadState(ownerUid);
         var assets = resolution.CreateDownloadAssets(pending, path => _modelDecimationService.IsDecimationAllowedForPath(path), ct);
-        return PrepareAssetPlanAsync(state, gameObjectHandler, assets, ct, ownerUid, resolution);
+        return PrepareAssetPlanAsync(observedState, gameObjectHandler, assets, ct, ownerUid, resolution);
     }
 
     private async Task<DownloadPreparationResult> PrepareAssetPlanAsync(DownloadStateSignal.Observation observedState, GameObjectHandler? gameObjectHandler,
