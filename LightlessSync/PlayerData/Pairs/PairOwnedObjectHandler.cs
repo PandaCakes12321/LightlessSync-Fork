@@ -871,6 +871,7 @@ internal sealed class PairOwnedObjectHandler(
 
             if (!ParentState.AdmitsOwnedObjectApply)
             {
+                Logger.LogTrace("Owned {objectKind} apply is waiting on {handler} to admit applies", objectKind, pairIdentity);
                 return false;
             }
 

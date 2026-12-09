@@ -96,6 +96,8 @@ internal sealed partial class PairHandler : DisposableMediatorSubscriberBase, IP
     private int _pauseRevertInProgress;
     private volatile bool _isVisible;
     private int _disposing;
+    private int _ownedParentRefreshScheduled;
+    private static readonly TimeSpan OwnedParentRefreshMargin = TimeSpan.FromMilliseconds(50);
     private int _terminalDisposalStarted;
     private string _retirementReason = "dispose";
     private CancellationToken _retirementCancellationToken;
@@ -370,6 +372,58 @@ internal sealed partial class PairHandler : DisposableMediatorSubscriberBase, IP
         var state = new PairOwnedObjectParentState(IsVisiblePlayerRuntimeOpen() && playerAddress != nint.Zero, playerAddress,
             handler?.EntityId ?? 0, CanApplyNow());
         _ownedObjectSyncCoordinator.UpdateParentState(state);
+        ScheduleOwnedObjectParentRefreshAfterApplyBlock();
+    }
+
+    // Schedules an owned-object refresh after the zone-transition apply block. Without this, zoning into an area
+    // with a modded minion already placed will not correctly apply the minion, because the parent apply block
+    // is still active for 2500ms after the zone transition. PairHandler itself for the player handles this
+    // by scheduling its own follow-up after the transition block. This is the same thing for owned objects.
+    private void ScheduleOwnedObjectParentRefreshAfterApplyBlock()
+    {
+        if (_dalamudUtil.PairApplyBlockRemaining is not { } remaining || remaining <= TimeSpan.Zero ||
+            IsHandlerDisposing())
+        {
+            return;
+        }
+
+        if (Interlocked.Exchange(ref _ownedParentRefreshScheduled, 1) != 0)
+        {
+            return;
+        }
+
+        CancellationToken token;
+        try
+        {
+            token = _disposeCancellationTokenSource.Token;
+        }
+        catch (ObjectDisposedException)
+        {
+            Volatile.Write(ref _ownedParentRefreshScheduled, 0);
+            return;
+        }
+
+        _ = Task.Run(async () =>
+        {
+            try
+            {
+                await Task.Delay(remaining + OwnedParentRefreshMargin, token).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException)
+            {
+                return;
+            }
+            finally
+            {
+                Volatile.Write(ref _ownedParentRefreshScheduled, 0);
+            }
+
+            try
+            {
+                await _dalamudUtil.RunOnFrameworkAsync(RefreshOwnedObjectParentState, token).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException) when (token.IsCancellationRequested) { }
+        }, token);
     }
 
     private void RequestOwnedObjectBootstrap()
