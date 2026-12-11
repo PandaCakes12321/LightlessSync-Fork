@@ -886,6 +886,44 @@ public sealed partial class TransientResourceManager : DisposableMediatorSubscri
         }
     }
 
+    public bool ClearAllTransientData(string characterKey)
+    {
+        if (!_configurationService.Current.TransientConfigs.TryGetValue(characterKey, out var targetConfig)
+            || targetConfig is null)
+        {
+            return false;
+        }
+
+        var isCurrentCharacter = ReferenceEquals(TryGetPlayerConfig(), targetConfig);
+        int removedEntries;
+        lock (_transientResourcesLock)
+        {
+            lock (_semiTransientResourcesLock)
+            {
+                removedEntries = targetConfig.ClearAllPaths();
+                if (isCurrentCharacter)
+                {
+                    TransientResources.Clear();
+                    RebuildSemiTransientResources();
+                }
+            }
+        }
+
+        Logger.LogInformation("Cleared {count} stored transient paths for {character} (current character: {current})",
+            removedEntries, characterKey, isCurrentCharacter);
+        _configurationService.Save();
+
+        if (isCurrentCharacter)
+        {
+            foreach (var objectKind in Enum.GetValues<ObjectKind>())
+            {
+                Mediator.Publish(new TransientResourceChangedMessage(objectKind));
+            }
+        }
+
+        return true;
+    }
+
     private static List<string> AddSemiTransientResourcesUnsafe(
         Dictionary<ObjectKind, HashSet<string>> resourcesByKind,
         ObjectKind objectKind,
