@@ -1,4 +1,3 @@
-using LightlessSync.API.Data;
 using LightlessSync.FileCache;
 using LightlessSync.LightlessConfiguration;
 using LightlessSync.PlayerData.Handlers;
@@ -84,7 +83,7 @@ namespace LightlessSync.PlayerData.Pairs
 
             var resolutionSession = assetResolver.CreateResolutionSession(applicationBase, plan.DesiredSnapshot,
                 originalAssets, optimizationPolicy.OptimizeTextures, performanceSubject.PreferXubc7Downloads);
-            List<FileReplacementData> pendingReplacements;
+            List<PairAssetResolutionGroup> pendingGroups;
             var resolveAttempts = 0;
             var noProgressAttempts = 0;
             IAsyncDisposable? preparationLease = null;
@@ -108,10 +107,10 @@ namespace LightlessSync.PlayerData.Pairs
                     {
                         latestResolution = await assetResolver.RealizePendingAsync(resolutionSession, cancellationToken)
                             .ConfigureAwait(false);
-                        pendingReplacements = latestResolution.Value.MissingFiles;
+                        pendingGroups = latestResolution.Value.MissingFiles;
                     }
 
-                    if (pendingReplacements.Count == 0 || resolveAttempts >= 10)
+                    if (pendingGroups.Count == 0 || resolveAttempts >= 10)
                     {
                         break;
                     }
@@ -132,7 +131,7 @@ namespace LightlessSync.PlayerData.Pairs
                         bool waited;
                         using (OperationTimingProfile.MeasureCurrent("download.wait_pair_slot"))
                         {
-                            var admission = pairProcessingLimiter.AcquirePreparationAsync(pendingReplacements.Count, cancellationToken);
+                            var admission = pairProcessingLimiter.AcquirePreparationAsync(pendingGroups.Count, cancellationToken);
                             waited = !admission.IsCompletedSuccessfully;
                             preparationLease = await admission.ConfigureAwait(false);
                         }
@@ -145,7 +144,7 @@ namespace LightlessSync.PlayerData.Pairs
                     using (OperationTimingProfile.MeasureCurrent("download.prepare"))
                     {
                         preparation = await downloadManager
-                            .PreparePairDownloadsAsync(downloadHandler, resolutionSession, pendingReplacements,
+                            .PreparePairDownloadsAsync(downloadHandler, resolutionSession, pendingGroups,
                                 cancellationToken, ownerKey, downloadState)
                             .ConfigureAwait(false);
                     }
@@ -211,7 +210,7 @@ namespace LightlessSync.PlayerData.Pairs
                     using (OperationTimingProfile.MeasureCurrent("download.execute"))
                     {
                         var download = downloadManager.StartPreparedPairDownload(preparation, downloadHandler,
-                            pendingReplacements, ownerKey, priority, cancellationToken);
+                            ownerKey, priority, cancellationToken);
                         await download.TransfersFinished.ConfigureAwait(false);
                         await ReleasePreparationAsync().ConfigureAwait(false);
                         DownloadExecutionResult downloadResult = await download.Completion.ConfigureAwait(false);
@@ -232,7 +231,7 @@ namespace LightlessSync.PlayerData.Pairs
 
             cancellationToken.ThrowIfCancellationRequested();
 
-            if (pendingReplacements.Count > 0)
+            if (pendingGroups.Count > 0)
             {
                 return Block(PairAssetPreparationFailureKind.AssetResolutionPending,
                     "Required character files are still unavailable");

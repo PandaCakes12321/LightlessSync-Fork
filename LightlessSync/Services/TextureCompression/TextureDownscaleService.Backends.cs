@@ -297,7 +297,7 @@ public sealed partial class TextureDownscaleService
     private string? ResolveManagedTexturePath(string hash, string path, CancellationToken token)
     {
         token.ThrowIfCancellationRequested();
-        return _fileCacheManager.ResolveMutableManagedPath(hash, path, "tex");
+        return _fileCacheManager.ResolveMutableManagedPath(hash, path, ".tex");
     }
 
     private async Task<bool> TryFinalizeDownscaledScratchAsync(

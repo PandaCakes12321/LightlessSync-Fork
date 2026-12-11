@@ -29,8 +29,8 @@ public sealed class TextureDownloadOptimizationService
     }
 
     internal TextureDownloadOptimizationSession CreateSession(IReadOnlyList<FileReplacementData> replacements,
-        bool scheduleTextures, AssetProcessingPriority priority, IReadOnlyDictionary<string, DownloadAssetRequest> assets)
-        => new(this, replacements, scheduleTextures, priority, assets);
+        AssetProcessingPriority priority, IReadOnlyDictionary<string, DownloadAssetRequest> assets)
+        => new(this, replacements, priority, assets);
 
     internal bool HasEnabledTextureProcessing
         => _downscaleService.HasEnabledTextureProcessing;
@@ -225,14 +225,13 @@ public sealed class TextureDownloadOptimizationSession
 
     internal TextureDownloadOptimizationSession(
         TextureDownloadOptimizationService service,
-        IEnumerable<FileReplacementData> replacements,
-        bool scheduleTextures,
+        IReadOnlyList<FileReplacementData> replacements,
         AssetProcessingPriority priority,
         IReadOnlyDictionary<string, DownloadAssetRequest> assets)
     {
         _service = service;
         _priority = priority;
-        if (scheduleTextures)
+        if (replacements.Count > 0)
             (_textureLookup, _texturePathsByHash) = TextureDownloadOptimizationService.BuildTextureLookup(replacements, assets);
         else
         {

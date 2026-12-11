@@ -410,7 +410,7 @@ public partial class FileDownloadManager : DisposableMediatorSubscriberBase, IHo
         }
 
         return await EnqueueTransfers(preparation.Connection, (gameObject, ownerUid, priority),
-                fileReplacementDto, preparation.Transfers, preparation.Assets, ct, (skipDownscale, skipDecimation),
+                skipDownscale ? [] : fileReplacementDto, preparation.Transfers, preparation.Assets, ct, skipDecimation,
                 DownloadRequestMode.Standalone).Completion.Task
             .ConfigureAwait(false);
     }
@@ -434,28 +434,27 @@ public partial class FileDownloadManager : DisposableMediatorSubscriberBase, IHo
 
     public Task<DownloadExecutionResult> DownloadFiles(GameObjectHandler? gameObject, List<FileReplacementData> fileReplacementDto, List<DownloadFileTransfer> downloads, CancellationToken ct, bool skipDownscale = false, bool skipDecimation = false, string? ownerUid = null, DownloadPriority priority = DownloadPriority.Normal)
         => EnqueueTransfers(_orchestrator.GetConnection(), (gameObject, ownerUid, priority),
-            fileReplacementDto, downloads, BuildAssetPlan(fileReplacementDto, !skipDownscale, token: ct), ct,
-            (skipDownscale, skipDecimation)).Completion.Task;
+            skipDownscale ? [] : fileReplacementDto, downloads, BuildAssetPlan(fileReplacementDto, !skipDownscale, token: ct),
+            ct, skipDecimation).Completion.Task;
 
     internal (Task TransfersFinished, Task<DownloadExecutionResult> Completion) StartPreparedPairDownload(
         DownloadPreparationResult preparation,
         GameObjectHandler handler,
-        List<FileReplacementData> replacements,
         string ownerUid,
         DownloadPriority priority,
         CancellationToken token)
     {
         var request = EnqueueTransfers(preparation.Connection, (handler, ownerUid, priority),
-            replacements, preparation.Transfers, preparation.Assets, token, (SkipDownscale: true, SkipDecimation: true),
+            [], preparation.Transfers, preparation.Assets, token, skipDecimation: true,
             DownloadRequestMode.PairApply);
         return (request.TransfersFinished!.Task, request.Completion.Task);
     }
 
     private DownloadRequest EnqueueTransfers(FileTransferConnection? connection,
         (GameObjectHandler? Handler, string? OwnerUid, DownloadPriority Priority) target,
-        List<FileReplacementData> replacements, IReadOnlyList<DownloadFileTransfer> downloads,
+        IReadOnlyList<FileReplacementData> textureInputs, IReadOnlyList<DownloadFileTransfer> downloads,
         IReadOnlyDictionary<string, DownloadAssetRequest> assets, CancellationToken token,
-        (bool SkipDownscale, bool SkipDecimation) optimization, DownloadRequestMode mode = DownloadRequestMode.ExplicitTransfers)
+        bool skipDecimation, DownloadRequestMode mode = DownloadRequestMode.ExplicitTransfers)
     {
         var (handler, ownerUid, priority) = target;
         var session = new DownloadSession(
@@ -466,7 +465,7 @@ public partial class FileDownloadManager : DisposableMediatorSubscriberBase, IHo
         };
         var profile = OperationTimingProfile.Current;
         var completion = new TaskCompletionSource<DownloadExecutionResult>(TaskCreationOptions.RunContinuationsAsynchronously);
-        var request = new DownloadRequest(session, replacements, token, optimization.SkipDownscale, optimization.SkipDecimation, completion)
+        var request = new DownloadRequest(session, textureInputs, token, skipDecimation, completion)
         {
             TransfersFinished = mode == DownloadRequestMode.PairApply ? new(TaskCreationOptions.RunContinuationsAsynchronously) : null,
             RecheckLocalCache = mode == DownloadRequestMode.Standalone,
@@ -781,9 +780,8 @@ public partial class FileDownloadManager : DisposableMediatorSubscriberBase, IHo
 
     private sealed record DownloadRequest(
         DownloadSession Session,
-        List<FileReplacementData> Replacements,
+        IReadOnlyList<FileReplacementData> TextureInputs,
         CancellationToken CancellationToken,
-        bool SkipDownscale,
         bool SkipDecimation,
         TaskCompletionSource<DownloadExecutionResult> Completion)
     {
@@ -1533,7 +1531,7 @@ public partial class FileDownloadManager : DisposableMediatorSubscriberBase, IHo
     internal Task<DownloadPreparationResult> PreparePairDownloadsAsync(
         GameObjectHandler? gameObjectHandler,
         PairAssetResolutionSession resolution,
-        IReadOnlyList<FileReplacementData> pending,
+        IReadOnlyList<PairAssetResolutionGroup> pending,
         CancellationToken ct,
         string ownerUid,
         DownloadStateSignal.Observation observedState)
@@ -1985,7 +1983,7 @@ public partial class FileDownloadManager : DisposableMediatorSubscriberBase, IHo
         session.Progress.Clear();
 
         var textureOptimization = _textureDownloadOptimizationService.CreateSession(
-            request.Replacements, !request.SkipDownscale, session.OptimizationPriority, session.Assets);
+            request.TextureInputs, session.OptimizationPriority, session.Assets);
 
         // allow some extra workers so downloads can continue while earlier items decompress.
         var workers = new ParallelOptions

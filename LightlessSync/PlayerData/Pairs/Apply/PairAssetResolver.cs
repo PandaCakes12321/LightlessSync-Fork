@@ -1,4 +1,3 @@
-using LightlessSync.API.Data;
 using LightlessSync.API.Data.Enum;
 using LightlessSync.FileCache;
 using LightlessSync.LightlessConfiguration;
@@ -103,12 +102,12 @@ internal sealed class PairAssetResolver
         List<AliasLookup>? batch = null;
         foreach (var transfer in preparation.Transfers)
         {
-            if (!session.Groups.TryGetValue(transfer.Hash, out var group) || group.CachedSources.HasValue)
+            if (!session.Groups.TryGetValue(transfer.Hash, out var group) || group.CachedSources is not null)
                 continue;
             var (alternateHash, textures, awaitingDerivedRoute) = _downloadManager.FindCacheSources(preparation, transfer);
             if (alternateHash is null)
             {
-                found |= StoreCacheSources(group, new(null, textures), awaitingDerivedRoute);
+                found |= StoreCacheSources(group, null, textures, awaitingDerivedRoute);
                 continue;
             }
 
@@ -143,25 +142,27 @@ internal sealed class PairAssetResolver
             StoreAlias(lookup, await FindAliasAsync(lookup, true, cancellation).ConfigureAwait(false));
         }).ConfigureAwait(false);
 
-        return batch.Exists(static lookup => lookup.Group.CachedSources is { } sources && HasCacheSource(sources));
+        return batch.Exists(static lookup => lookup.Group.CachedSources is { } sources && sources != DownloadCacheSources.Empty);
     }
 
     private ValueTask<(string Path, FileGenerationSnapshot File)?> FindAliasAsync(AliasLookup lookup, bool batch, CancellationToken token)
         => _fileDbManager.FindVerifiedDownloadSourceAsync(lookup.Group.Hash, lookup.AlternateHash, lookup.Group.DownloadAliasExtension, token, batch);
 
     private static bool StoreAlias(AliasLookup lookup, (string Path, FileGenerationSnapshot File)? original)
-        => StoreCacheSources(lookup.Group, new(original, lookup.Textures), lookup.AwaitingDerivedRoute);
+        => StoreCacheSources(lookup.Group, original, lookup.Textures, lookup.AwaitingDerivedRoute);
 
-    private static bool StoreCacheSources(PairAssetResolutionGroup group, DownloadCacheSources sources, bool awaitingDerivedRoute)
+    private static bool StoreCacheSources(PairAssetResolutionGroup group, (string Path, FileGenerationSnapshot File)? original,
+        DownloadedTextureCandidates textures, bool awaitingDerivedRoute)
     {
-        bool found = HasCacheSource(sources);
-        if (found || !awaitingDerivedRoute)
-            group.CachedSources = sources;
-        return found;
+        if (original.HasValue || textures != default)
+        {
+            group.CachedSources = new(original, textures);
+            return true;
+        }
+        if (!awaitingDerivedRoute)
+            group.CachedSources = DownloadCacheSources.Empty;
+        return false;
     }
-
-    private static bool HasCacheSource(DownloadCacheSources sources)
-        => sources.Original.HasValue || sources.Textures != default;
 
     private readonly record struct AliasLookup(PairAssetResolutionGroup Group, string AlternateHash, DownloadedTextureCandidates Textures, bool AwaitingDerivedRoute);
 
@@ -406,7 +407,7 @@ internal sealed class PairAssetResolver
 
 /// <summary> Unresolved files and counts after an asset resolution pass. </summary>
 internal readonly record struct PairAssetResolutionProgress(
-    List<FileReplacementData> MissingFiles,
+    List<PairAssetResolutionGroup> MissingFiles,
     int MissingCriticalMods,
     int MissingNonCriticalMods,
     int MissingForbiddenMods,

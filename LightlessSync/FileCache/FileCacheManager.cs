@@ -44,7 +44,7 @@ public sealed partial class FileCacheManager :
     private readonly ConcurrentDictionary<string, string> _preferredGeneralEntriesByHash = new(StringComparer.Ordinal);
     private readonly ConcurrentDictionary<string, ValidatedLookupCacheEntry> _validatedCacheEntriesByHash = new(StringComparer.Ordinal);
     private readonly ConcurrentDictionary<string, ValidatedLookupCacheEntry> _validatedGeneralEntriesByHash = new(StringComparer.Ordinal);
-    private readonly ConcurrentDictionary<string, ConcurrentDictionary<string, string>> _preferredMutableManagedPathsByHash = new(StringComparer.Ordinal);
+    private readonly ConcurrentDictionary<string, ImmutableDictionary<MutablePathKey, string>> _preferredMutableManagedPathsByHash = new(StringComparer.Ordinal);
     private readonly Lock[] _pathLocks = CreateLockStripes();
     private readonly SemaphoreSlim _evictSemaphore = new(1, 1);
     private readonly Lock _mutationSync = new();
@@ -3046,6 +3046,8 @@ public sealed partial class FileCacheManager :
             out _);
     }
 
+    private readonly record struct MutablePathKey(string Extension, bool AllowPenumbra);
+
     public string? ResolveMutableManagedPath(
         string hash,
         string? preferredPath,
@@ -3058,45 +3060,53 @@ public sealed partial class FileCacheManager :
             return null;
         }
 
-        if (TryUseMutableManagedCandidate(preferredPath, normalizedExtension, allowPenumbraMutations, out var resolvedPath))
+        var key = new MutablePathKey(normalizedExtension.ToLowerInvariant(), allowPenumbraMutations);
+        if (IsUsable(preferredPath))
+            return hash.Length == 0 ? preferredPath : Remember(preferredPath);
+        if (hash.Length == 0)
+            return null;
+
+        var directCachePath = GetCacheFilePath(hash, normalizedExtension.TrimStart('.'));
+        if (IsUsable(directCachePath))
+            return Remember(directCachePath);
+
+        if (_preferredMutableManagedPathsByHash.TryGetValue(hash, out var hints) && hints.TryGetValue(key, out var path))
         {
-            SetMutableManagedPathHint(hash, normalizedExtension, allowPenumbraMutations, resolvedPath);
-            return resolvedPath;
+            if (IsUsable(path))
+                return path;
+
+            if (hints.Count == 1)
+                _preferredMutableManagedPathsByHash.TryRemove(new(hash, hints));
+            else
+                _preferredMutableManagedPathsByHash.TryUpdate(hash, hints.Remove(key), hints);
         }
 
-        if (!string.IsNullOrWhiteSpace(hash))
+        if (_fileCacheIndex.TryGetByHash(hash, out var fileCacheEntities))
         {
-            var directCachePath = GetCacheFilePath(hash, normalizedExtension.TrimStart('.'));
-            if (TryUseMutableManagedCandidate(directCachePath, normalizedExtension, allowPenumbraMutations, out resolvedPath))
+            foreach (var entry in fileCacheEntities)
             {
-                SetMutableManagedPathHint(hash, normalizedExtension, allowPenumbraMutations, resolvedPath);
-                return resolvedPath;
-            }
-
-            if (TryGetMutableManagedPathHint(hash, normalizedExtension, allowPenumbraMutations, out resolvedPath))
-            {
-                return resolvedPath;
-            }
-
-            if (_fileCacheIndex.TryGetByHash(hash, out var fileCacheEntities))
-            {
-                foreach (var cacheEntry in fileCacheEntities)
-                {
-                    if (!allowPenumbraMutations && !cacheEntry.IsCacheEntry)
-                    {
-                        continue;
-                    }
-
-                    if (TryUseMutableManagedCandidate(cacheEntry.ResolvedFilepath, normalizedExtension, allowPenumbraMutations, out resolvedPath))
-                    {
-                        SetMutableManagedPathHint(hash, normalizedExtension, allowPenumbraMutations, resolvedPath);
-                        return resolvedPath;
-                    }
-                }
+                if (!allowPenumbraMutations && !entry.IsCacheEntry)
+                    continue;
+                var candidate = entry.ResolvedFilepath;
+                if (IsUsable(candidate))
+                    return Remember(candidate);
             }
         }
 
         return null;
+
+        bool IsUsable([System.Diagnostics.CodeAnalysis.NotNullWhen(true)] string? candidate)
+            => !string.IsNullOrWhiteSpace(candidate) && ManagedAssetPathUtils.HasExtension(candidate, normalizedExtension)
+                && File.Exists(candidate) && CanMutateManagedFilePath(candidate, allowPenumbraMutations);
+
+        string Remember(string candidate)
+        {
+            _preferredMutableManagedPathsByHash.AddOrUpdate(hash,
+                static (_, hint) => ImmutableDictionary<MutablePathKey, string>.Empty.Add(hint.key, hint.candidate),
+                static (_, current, hint) => current.SetItem(hint.key, hint.candidate),
+                (key, candidate));
+            return candidate;
+        }
     }
 
     public string? ResolveBestCachePathByHash(string hash, string extension, bool includeDerivedCacheEntries = true)
@@ -3131,25 +3141,6 @@ public sealed partial class FileCacheManager :
         return null;
     }
 
-    private bool TryUseMutableManagedCandidate(
-        string? candidatePath,
-        string normalizedExtension,
-        bool allowPenumbraMutations,
-        out string resolvedPath)
-    {
-        resolvedPath = string.Empty;
-        if (!ManagedAssetPathUtils.HasExtension(candidatePath, normalizedExtension)
-            || string.IsNullOrWhiteSpace(candidatePath)
-            || !File.Exists(candidatePath)
-            || !CanMutateManagedFilePath(candidatePath, allowPenumbraMutations))
-        {
-            return false;
-        }
-
-        resolvedPath = candidatePath;
-        return true;
-    }
-
     private string? GetResolvedCacheCandidate(FileCacheEntity? entry, string extension, bool includeDerived, string? checkedPath = null)
     {
         if (!IsEligible(entry))
@@ -3177,61 +3168,6 @@ public sealed partial class FileCacheManager :
     private static bool IsCachePathForExtension(string? path, string extension)
         => !string.IsNullOrWhiteSpace(path) && ManagedAssetPathUtils.HasExtension(path, extension)
             && !path.EndsWith(WrappedUploadExtension, StringComparison.OrdinalIgnoreCase);
-
-    private bool TryGetMutableManagedPathHint(
-        string hash,
-        string normalizedExtension,
-        bool allowPenumbraMutations,
-        out string resolvedPath)
-    {
-        resolvedPath = string.Empty;
-        hash = FileCacheKey.NormalizeHash(hash);
-        if (string.IsNullOrWhiteSpace(hash))
-        {
-            return false;
-        }
-
-        if (!_preferredMutableManagedPathsByHash.TryGetValue(hash, out var hintsByKey))
-        {
-            return false;
-        }
-
-        var hintKey = GetMutableManagedPathHintKey(normalizedExtension, allowPenumbraMutations);
-        if (!hintsByKey.TryGetValue(hintKey, out var hintedPath))
-        {
-            return false;
-        }
-
-        if (!TryUseMutableManagedCandidate(hintedPath, normalizedExtension, allowPenumbraMutations, out resolvedPath))
-        {
-            hintsByKey.TryRemove(new KeyValuePair<string, string>(hintKey, hintedPath));
-
-            return false;
-        }
-
-        return true;
-    }
-
-    private void SetMutableManagedPathHint(
-        string hash,
-        string normalizedExtension,
-        bool allowPenumbraMutations,
-        string resolvedPath)
-    {
-        hash = FileCacheKey.NormalizeHash(hash);
-        if (string.IsNullOrWhiteSpace(hash) || string.IsNullOrWhiteSpace(resolvedPath))
-        {
-            return;
-        }
-
-        var hintsByKey = _preferredMutableManagedPathsByHash.GetOrAdd(
-            hash,
-            static _ => new ConcurrentDictionary<string, string>(StringComparer.Ordinal));
-        hintsByKey[GetMutableManagedPathHintKey(normalizedExtension, allowPenumbraMutations)] = resolvedPath;
-    }
-
-    private static string GetMutableManagedPathHintKey(string normalizedExtension, bool allowPenumbraMutations)
-        => normalizedExtension.ToLowerInvariant() + "|" + (allowPenumbraMutations ? "1" : "0");
 
     private void AddHashedFileInternal(
         FileCacheEntity fileCache,

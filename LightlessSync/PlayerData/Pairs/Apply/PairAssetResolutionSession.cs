@@ -1,10 +1,10 @@
-using LightlessSync.API.Data;
 using LightlessSync.FileCache;
 using LightlessSync.Services;
 using LightlessSync.Services.TextureCompression;
 using LightlessSync.Utils;
 using LightlessSync.WebAPI.Files;
 using LightlessSync.WebAPI.Files.Models;
+using System.Runtime.InteropServices;
 using ObjectKind = LightlessSync.API.Data.Enum.ObjectKind;
 
 namespace LightlessSync.PlayerData.Pairs;
@@ -18,7 +18,10 @@ internal enum PairAssetResolutionStatus
     Invalid,
 }
 
-internal readonly record struct DownloadCacheSources((string Path, FileGenerationSnapshot File)? Original, DownloadedTextureCandidates Textures);
+internal sealed record DownloadCacheSources((string Path, FileGenerationSnapshot File)? Original, DownloadedTextureCandidates Textures)
+{
+    public static readonly DownloadCacheSources Empty = new(null, default);
+}
 
 internal sealed class PairAssetResolutionGroup(string hash)
 {
@@ -29,8 +32,9 @@ internal sealed class PairAssetResolutionGroup(string hash)
     private object? _items;
     private int _missingCount;
     private int _forbiddenCount;
-    private FileReplacementData? _downloadRequest;
-    private Dictionary<string, string?>? _actualCachePathsByExtension;
+    private bool _storageChecked;
+    private string? _verifiedStoragePath;
+    private Dictionary<string, string?>? _alternateCachePaths;
     private Dictionary<string, bool>? _pathExistence;
     private Dictionary<string, string>? _preferredResolvedPathsByKey;
     private string? _preferredSourcePath;
@@ -103,9 +107,6 @@ internal sealed class PairAssetResolutionGroup(string hash)
             _storageExtension = ".bin";
     }
 
-    public FileReplacementData GetDownloadRequest()
-        => _downloadRequest ??= new FileReplacementData { Hash = Hash, GamePaths = GamePaths };
-
     public DownloadAssetRequest CreateDownloadAsset(Func<string, bool> allowModel, bool preferXubc7)
     {
         var request = DownloadAssetRequest.CreateForPaths(GamePaths, _kind, _representativeGamePath, allowModel,
@@ -127,7 +128,9 @@ internal sealed class PairAssetResolutionGroup(string hash)
         SourcePath = null;
         DerivedTexturePath = null;
         _pendingRecovery = null;
-        _actualCachePathsByExtension?.Clear();
+        _storageChecked = false;
+        _verifiedStoragePath = null;
+        _alternateCachePaths?.Clear();
         _pathExistence?.Clear();
         _preferredResolvedPathsByKey?.Clear();
         _preferredSourcePath = null;
@@ -157,8 +160,12 @@ internal sealed class PairAssetResolutionGroup(string hash)
 
         string? GetOrQueue(string suffix)
         {
-            var paths = _actualCachePathsByExtension ??= new(CachePathUtils.LocalPathComparer);
-            if (paths.TryGetValue(suffix, out var cached))
+            if (CachePathUtils.LocalPathComparer.Equals(suffix, StorageExtension))
+            {
+                if (_storageChecked)
+                    return _verifiedStoragePath;
+            }
+            else if (_alternateCachePaths?.TryGetValue(suffix, out var cached) == true)
                 return cached;
             if (_pendingRecovery.HasValue)
                 return null;
@@ -166,7 +173,7 @@ internal sealed class PairAssetResolutionGroup(string hash)
             if (files.ResolveBestCachePathByHash(Hash, suffix, includeDerivedCacheEntries: false) is { } candidate)
                 _pendingRecovery = (candidate, suffix);
             else
-                paths[suffix] = null;
+                StoreCachePath(suffix, null);
             return null;
         }
     }
@@ -174,9 +181,20 @@ internal sealed class PairAssetResolutionGroup(string hash)
     public void CompleteRecovery(FileGenerationSnapshot? verified)
     {
         var (path, suffix) = _pendingRecovery!.Value;
-        _actualCachePathsByExtension![suffix] = verified?.IsCurrent(path) == true ? path : null;
+        StoreCachePath(suffix, verified?.IsCurrent(path) == true ? path : null);
         _pendingRecovery = null;
         _pathExistence?.Clear();
+    }
+
+    private void StoreCachePath(string suffix, string? path)
+    {
+        if (CachePathUtils.LocalPathComparer.Equals(suffix, StorageExtension))
+        {
+            _storageChecked = true;
+            _verifiedStoragePath = path;
+        }
+        else
+            (_alternateCachePaths ??= new(CachePathUtils.LocalPathComparer))[suffix] = path;
     }
 
     public string? GetPreferredResolvedPath(string key, string sourcePath, bool sourcePathChecked)
@@ -267,11 +285,8 @@ internal sealed class PairAssetResolutionSession
                 continue;
             }
 
-            if (!_groups.TryGetValue(workItem.Hash, out var group))
-            {
-                group = new(workItem.Hash);
-                _groups.Add(workItem.Hash, group);
-            }
+            ref var group = ref CollectionsMarshal.GetValueRefOrAddDefault(_groups, workItem.Hash, out _);
+            group ??= new(workItem.Hash);
             group.Add(workItem, ShouldUseOriginalAsset(workItem));
         }
 
@@ -299,14 +314,13 @@ internal sealed class PairAssetResolutionSession
         return transfers;
     }
 
-    public Dictionary<string, DownloadAssetRequest> CreateDownloadAssets(IReadOnlyList<FileReplacementData> pending,
+    public Dictionary<string, DownloadAssetRequest> CreateDownloadAssets(IReadOnlyList<PairAssetResolutionGroup> pending,
         Func<string, bool> allowModel, CancellationToken token)
     {
         Dictionary<string, DownloadAssetRequest> assets = new(pending.Count, StringComparer.OrdinalIgnoreCase);
-        foreach (var file in pending)
+        foreach (var group in pending)
         {
             token.ThrowIfCancellationRequested();
-            var group = _groups[file.Hash];
             assets.Add(group.Hash, group.CreateDownloadAsset(allowModel, PreferXubc7));
         }
         return assets;
@@ -360,7 +374,7 @@ internal sealed class PairAssetResolutionSession
 
     public PairAssetResolutionProgress CaptureProgress()
     {
-        List<FileReplacementData> missing = [];
+        List<PairAssetResolutionGroup> missing = [];
         var forbiddenCount = 0;
         var invalidCount = 0;
         foreach (var item in HashlessWorkItems)
@@ -375,7 +389,7 @@ internal sealed class PairAssetResolutionSession
         {
             if (group.HasMissingPaths)
             {
-                missing.Add(group.GetDownloadRequest());
+                missing.Add(group);
             }
             else if (group.HasForbiddenPaths)
             {
