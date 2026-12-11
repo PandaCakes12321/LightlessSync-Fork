@@ -836,6 +836,21 @@ public class DataAnalysisUi : WindowMediatorSubscriberBase
         ImGuiHelpers.ScaledDummy(5);
 
         var config = _transientConfigService.Current.TransientConfigs;
+        using (ImRaii.Disabled(!config.ContainsKey(_selectedStoredCharacter) || !UiSharedService.CtrlPressed()))
+        {
+            if (_uiSharedService.IconTextButton(FontAwesomeIcon.Trash, "Clear All Transient Data")
+                && _transientResourceManager.ClearAllTransientData(_selectedStoredCharacter))
+            {
+                _storedPathsToRemove.Clear();
+                _selectedJobEntry = string.Empty;
+                ResetSelectionFilters();
+            }
+        }
+        UiSharedService.AttachToolTip("Select a character and hold CTRL to delete all of its stored transient data: every job animation and VFX, pets, minions and mounts."
+            + UiSharedService.TooltipSeparator + "Lightless detects the files again the next time you use them, so they may take a few seconds to sync the next time.");
+
+        ImGuiHelpers.ScaledDummy(5);
+
         Vector2 availableContentRegion = Vector2.Zero;
         DrawCharacterColumn();
 

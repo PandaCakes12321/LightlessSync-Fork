@@ -120,6 +120,31 @@ public class TransientConfig : ILightlessConfiguration
             }
         }
 
+        public int ClearAllPaths()
+        {
+            lock (_cacheLock)
+            {
+                var removedEntries = GlobalPersistentCache.Count
+                    + JobSpecificCache.Values.Sum(static paths => paths.Count)
+                    + JobSpecificPetCache.Values.Sum(static paths => paths.Count)
+                    + MinionOrMountCaches.Values.Sum(static cache => cache?.GamePaths.Count ?? 0);
+
+                GlobalPersistentCache.Clear();
+                JobSpecificCache.Clear();
+                JobSpecificPetCache.Clear();
+
+                var emptiedCaches = new Dictionary<byte, MinionOrMountTransientCache>();
+                foreach (var (objectKind, cache) in MinionOrMountCaches)
+                {
+                    if (cache is not null)
+                        emptiedCaches[objectKind] = new() { DataId = cache.DataId };
+                }
+
+                MinionOrMountCaches = emptiedCaches;
+                return removedEntries;
+            }
+        }
+
         public bool ReplaceMinionOrMountIdentity(MinionOrMountIdentity identity)
         {
             lock (_cacheLock)
