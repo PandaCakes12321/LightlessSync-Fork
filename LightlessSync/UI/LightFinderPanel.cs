@@ -28,7 +28,6 @@ public sealed class LightFinderPanel
 {
     private const string NearbySyncConfirmationId = "##nearby_sync_confirmation";
     private const string NearbySyncEnableLabel = "Enable " + UiSharedService.WorldSyncLabel;
-    private const string NearbySyncUnavailable = UiSharedService.WorldSyncLabel + " is unavailable on the current connection.";
     private const string SettingsPopupId = "Lightfinder Settings##lightfinder_settings";
     private const string InformationTooltipId = "lightfinder_information";
 
@@ -124,7 +123,7 @@ public sealed class LightFinderPanel
     {
         float scale = ImGuiHelpers.GlobalScale;
         float availableWidth = ImGui.GetContentRegionAvail().X;
-        float buttonHeight = 36f * scale;
+        var buttonSize = new Vector2(availableWidth, 36f * scale);
         var cooldown = _lightFinderService.RemainingCooldown.GetValueOrDefault();
         bool lightFinderAvailable = _lightFinderService.IsLightFinderAvailable;
         bool lightFinderEnabled = _lightFinderService.IsBroadcasting;
@@ -155,7 +154,7 @@ public sealed class LightFinderPanel
             "Lightfinder",
             lightFinderEnabled,
             !lightFinderAvailable || coolingDown,
-            new Vector2(availableWidth, buttonHeight)))
+            buttonSize))
         {
             _lightFinderService.ToggleBroadcast();
         }
@@ -165,28 +164,37 @@ public sealed class LightFinderPanel
             : coolingDown ? $"Lightfinder can be enabled again in {Math.Ceiling(cooldown.TotalSeconds)} seconds."
             : "Enable or disable Lightfinder.");
 
-        DrawTemporarySyncControls(new Vector2((availableWidth - ImGui.GetStyle().ItemSpacing.X) * 0.5f, buttonHeight));
+        DrawTemporarySyncControls(buttonSize);
     }
+
+    internal static bool ShowWorldSync(ApiConnectionSession? session)
+        => session?.GetTemporarySyncCapability(TemporarySyncSource.Nearby) is not null;
 
     private void DrawTemporarySyncControls(Vector2 buttonSize)
     {
+        bool showWorldSync = ShowWorldSync(_sessions.Current);
+        if (showWorldSync)
+            buttonSize.X = (buttonSize.X - ImGui.GetStyle().ItemSpacing.X) * 0.5f;
+
         var config = _configService.Current;
         bool partyClicked = DrawFeatureButton("party_sync", FontAwesomeIcon.Users, "Party Sync", config.PartySyncEnabled, false, buttonSize);
         UiSharedService.AttachToolTip("Enable or disable Party Sync.");
 
-        bool serverSupportsNearbySync = _sessions.Current?.GetTemporarySyncCapability(TemporarySyncSource.Nearby) is not null;
         bool nearbyEnabled = config.NearbySyncEnabled;
-        ImGui.SameLine();
-        bool nearbyClicked = DrawFeatureButton("nearby_sync", FontAwesomeIcon.MapMarkerAlt, UiSharedService.WorldSyncLabel,
-            nearbyEnabled && serverSupportsNearbySync, !serverSupportsNearbySync && !nearbyEnabled, buttonSize,
-            serverSupportsNearbySync ? null : "--");
-        if (ImGui.IsItemHovered(ImGuiHoveredFlags.AllowWhenDisabled))
-            UiSharedService.DrawLightlessTooltipText(GetNearbySyncTooltip(serverSupportsNearbySync, nearbyEnabled));
+        bool nearbyClicked = false;
+        if (showWorldSync)
+        {
+            ImGui.SameLine();
+            nearbyClicked = DrawFeatureButton("nearby_sync", FontAwesomeIcon.MapMarkerAlt, UiSharedService.WorldSyncLabel,
+                nearbyEnabled, false, buttonSize);
+            if (ImGui.IsItemHovered())
+                UiSharedService.DrawLightlessTooltipText(GetNearbySyncTooltip(nearbyEnabled));
 
-        if (nearbyClicked && !nearbyEnabled)
-            ImGui.OpenPopup(NearbySyncConfirmationId);
+            if (nearbyClicked && !nearbyEnabled)
+                ImGui.OpenPopup(NearbySyncConfirmationId);
+        }
 
-        bool enableConfirmed = DrawNearbySyncConfirmation(serverSupportsNearbySync);
+        bool enableConfirmed = DrawNearbySyncConfirmation(showWorldSync);
         if (enableConfirmed || (nearbyClicked && nearbyEnabled))
             config.NearbySyncEnabled = enableConfirmed;
         if (partyClicked)
@@ -195,11 +203,8 @@ public sealed class LightFinderPanel
             _configService.Save();
     }
 
-    private string GetNearbySyncTooltip(bool serverSupportsNearbySync, bool nearbyEnabled)
+    private string GetNearbySyncTooltip(bool nearbyEnabled)
     {
-        if (!serverSupportsNearbySync)
-            return nearbyEnabled ? NearbySyncUnavailable + " Click to turn it off." : NearbySyncUnavailable;
-
         if (!nearbyEnabled)
             return $"Click to enable {UiSharedService.WorldSyncLabel}.";
 
@@ -209,7 +214,7 @@ public sealed class LightFinderPanel
             : $"{UiSharedService.WorldSyncLabel} is on. Pairing is paused in this area.";
     }
 
-    private static bool DrawNearbySyncConfirmation(bool available)
+    private static bool DrawNearbySyncConfirmation(bool open)
     {
         if (!ImGui.IsPopupOpen(NearbySyncConfirmationId))
             return false;
@@ -218,7 +223,7 @@ public sealed class LightFinderPanel
         ImGui.SetNextWindowPos(ImGui.GetMainViewport().GetCenter(), ImGuiCond.Appearing, new Vector2(0.5f));
         ImGui.SetNextWindowSize(new Vector2(380f * scale, 0f));
         using var style = new PopupStyle(PopupLayout.Form);
-        using var popup = ImRaii.PopupModal(NearbySyncConfirmationId,
+        using var popup = ImRaii.PopupModal(NearbySyncConfirmationId, ref open,
             UiSharedService.PopupWindowFlags | ImGuiWindowFlags.AlwaysAutoResize | ImGuiWindowFlags.NoTitleBar);
         if (!popup)
             return false;
@@ -236,11 +241,7 @@ public sealed class LightFinderPanel
         bool cancelled = PopupRenderer.ActionButton(FontAwesomeIcon.Times, "Cancel", actionWidth);
         ImGui.SetItemDefaultFocus();
         ImGui.SameLine();
-        bool confirmed;
-        using (ImRaii.Disabled(!available))
-            confirmed = PopupRenderer.ActionButton(FontAwesomeIcon.Check, NearbySyncEnableLabel, actionWidth, primary: true);
-        if (!available)
-            UiSharedService.AttachToolTip(NearbySyncUnavailable);
+        bool confirmed = PopupRenderer.ActionButton(FontAwesomeIcon.Check, NearbySyncEnableLabel, actionWidth, primary: true);
         if (cancelled || confirmed)
             ImGui.CloseCurrentPopup();
 
@@ -563,9 +564,14 @@ public sealed class LightFinderPanel
             "Syncshell Broadcasting",
             "You can optionally broadcast one Syncshell you own or moderate to nearby Lightfinder users. Toggle it from the button above; use the settings button beside this tooltip to choose which Syncshell is advertised.");
 
+        bool showWorldSync = ShowWorldSync(_sessions.Current);
         DrawInformationSection(
             "Party Sync",
-            "Party Sync is separate from Lightfinder. It temporarily syncs party or alliance members who also opt in, uses the normal individual permission controls, and ends when the shared party no longer applies.");
+            "Party Sync is separate from Lightfinder. It temporarily syncs party or alliance members who also opt in, uses the normal individual permission controls, and ends when the shared party no longer applies.",
+            bottomSpacing: showWorldSync);
+
+        if (!showWorldSync)
+            return;
 
         DrawInformationSection(
             UiSharedService.WorldSyncLabel,
