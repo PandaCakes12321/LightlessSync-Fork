@@ -14,9 +14,9 @@ internal readonly record struct PairOwnedObjectParentState(
     bool CanObserveTarget,
     nint PlayerAddress,
     uint PlayerEntityId,
-    bool CanApplyNow)
+    bool RuntimeAllowsApply)
 {
-    public bool AdmitsOwnedObjectApply => CanObserveTarget && CanApplyNow;
+    public bool AdmitsOwnedObjectApply => CanObserveTarget && RuntimeAllowsApply;
 
     public bool CanResolveOwnedObject =>
         CanObserveTarget && ActorEntityIdUtils.IsValid(PlayerEntityId);
@@ -185,6 +185,16 @@ internal sealed class PairOwnedObjectHandler(
     {
         SelectKnownForBinding();
         QueueResolveCurrentBinding();
+    }
+
+    public void WakeAfterZoneCooldown()
+    {
+        lock (_stateGate)
+        {
+            if (!_disposed && _transitionRunning && _parentState.AdmitsOwnedObjectApply
+                && HasPendingTransitionWorkUnsafe())
+                SignalTransitionUnsafe();
+        }
     }
 
     /// <summary> queues a redraw owned by this handler without delaying player completion </summary>
@@ -869,18 +879,8 @@ internal sealed class PairOwnedObjectHandler(
                 return true;
             }
 
-            if (!ParentState.AdmitsOwnedObjectApply)
-            {
-                Logger.LogTrace("Owned {objectKind} apply is waiting on {handler} to admit applies", objectKind, pairIdentity);
+            if (!ParentState.AdmitsOwnedObjectApply || dalamudUtil.ShouldBlockPairApplyDuringLoadScreen)
                 return false;
-            }
-
-            if (dalamudUtil.ShouldBlockPairApplyDuringLoadScreen)
-            {
-                timeoutAt = Environment.TickCount64 + OwnedObjectReadyTimeoutMs;
-                await Task.Delay(OwnedObjectApplyPollInterval, cancellationToken).ConfigureAwait(false);
-                continue;
-            }
 
             var runtime = await actorObjectService.TryGetObjectRuntimeStateAsync(binding.Address, cancellationToken)
                 .ConfigureAwait(false);
@@ -979,7 +979,8 @@ internal sealed class PairOwnedObjectHandler(
     private bool CanApplyToLiveBinding(Binding binding)
     {
         var parent = ParentState;
-        return parent.AdmitsOwnedObjectApply && ValidateLiveDescriptor(binding, parent);
+        return parent.AdmitsOwnedObjectApply && !dalamudUtil.ShouldBlockPairApplyDuringLoadScreen
+            && ValidateLiveDescriptor(binding, parent);
     }
 
     private bool ValidateLiveDescriptor(Binding binding, PairOwnedObjectParentState parent)

@@ -55,25 +55,16 @@ public partial class UiSharedService : DisposableMediatorSubscriberBase
     private readonly IPlatformPaths _platformPaths;
     private readonly CacheFolderSelection _cacheFolderSelection;
     private readonly IpcManager _ipcManager;
-    private readonly PerformanceCollectorService _performanceCollector;
     private readonly Dalamud.Localization _localization;
     private readonly IDalamudPluginInterface _pluginInterface;
     private readonly Dictionary<string, object?> _selectedComboItems = new(StringComparer.Ordinal);
     private readonly ServerConfigurationManager _serverConfigurationManager;
     private readonly ITextureProvider _textureProvider;
-    private bool _brioExists = false;
-    private bool _customizePlusExists = false;
     private string _customServerName = "";
     private string _customServerUri = "";
     private OAuthUidRefreshState? _oauthUidRefresh;
-    private bool _glamourerExists = false;
-    private bool _heelsExists = false;
-    private bool _honorificExists = false;
     private bool _isExternalDrive = false;
-    private bool _moodlesExists = false;
     private readonly Dictionary<string, DateTime> _oauthTokenExpiry = [];
-    private bool _penumbraExists = false;
-    private bool _petNamesExists = false;
     private int _serverSelectionIndex = -1;
     public UiSharedService(ILogger<UiSharedService> logger, IpcManager ipcManager, ApiController apiController,
         CacheMonitor cacheMonitor, FileDialogManager fileDialogManager,
@@ -81,7 +72,7 @@ public partial class UiSharedService : DisposableMediatorSubscriberBase
         ITextureProvider textureProvider,
         Dalamud.Localization localization,
         ServerConfigurationManager serverManager, LightlessMediator mediator,
-        PerformanceCollectorService performanceCollector, IPlatformPaths platformPaths, CacheFolderValidator cacheFolderValidator) : base(logger, mediator)
+        IPlatformPaths platformPaths, CacheFolderValidator cacheFolderValidator) : base(logger, mediator)
     {
         _ipcManager = ipcManager;
         _apiController = apiController;
@@ -91,7 +82,6 @@ public partial class UiSharedService : DisposableMediatorSubscriberBase
         _dalamudUtil = dalamudUtil;
         _platformPaths = platformPaths;
         _cacheFolderSelection = new CacheFolderSelection(cacheFolderValidator, cacheMonitor);
-        _performanceCollector = performanceCollector;
         _pluginInterface = pluginInterface;
         _textureProvider = textureProvider;
         _localization = localization;
@@ -99,19 +89,6 @@ public partial class UiSharedService : DisposableMediatorSubscriberBase
         _localization.SetupWithLangCode("en");
 
         _isExternalDrive = IsPathOnExternalDrive(_configService.Current.CacheFolder);
-
-        Mediator.Subscribe<DelayedFrameworkUpdateMessage>(this, (_) =>
-            _performanceCollector.LogPerformance(this, $"DelayedFrameworkUpdate", () =>
-            {
-                _penumbraExists = _ipcManager.Penumbra.APIAvailable;
-                _glamourerExists = _ipcManager.Glamourer.APIAvailable;
-                _customizePlusExists = _ipcManager.CustomizePlus.APIAvailable;
-                _heelsExists = _ipcManager.Heels.APIAvailable;
-                _honorificExists = _ipcManager.Honorific.APIAvailable;
-                _moodlesExists = _ipcManager.Moodles.APIAvailable;
-                _petNamesExists = _ipcManager.PetNames.APIAvailable;
-                _brioExists = _ipcManager.Brio.APIAvailable;
-            }));
 
         UidFont = _pluginInterface.UiBuilder.FontAtlas.NewDelegateFontHandle(e =>
         {
@@ -1547,64 +1524,58 @@ public partial class UiSharedService : DisposableMediatorSubscriberBase
         ImGui.TextUnformatted("Mandatory Plugins:");
 
         ImGui.SameLine(150);
-        ColorText("Penumbra", GetBoolColor(_penumbraExists));
-        AttachToolTip(BuildPluginTooltip("Penumbra", _penumbraExists, _ipcManager.Penumbra.State));
+        DrawPluginState("Penumbra", _ipcManager.Penumbra.InteropState);
 
         ImGui.SameLine();
-        ColorText("Glamourer", GetBoolColor(_glamourerExists));
-        AttachToolTip(BuildPluginTooltip("Glamourer", _glamourerExists, _ipcManager.Glamourer.State));
+        DrawPluginState("Glamourer", _ipcManager.Glamourer.InteropState);
 
         ImGui.TextUnformatted("Optional Plugins:");
         ImGui.SameLine(150);
-        ColorText("SimpleHeels", GetBoolColor(_heelsExists));
-        AttachToolTip(BuildPluginTooltip("SimpleHeels", _heelsExists, _ipcManager.Heels.State));
+        DrawPluginState("SimpleHeels", _ipcManager.Heels.State);
 
         ImGui.SameLine();
-        ColorText("Customize+", GetBoolColor(_customizePlusExists));
-        AttachToolTip(BuildPluginTooltip("Customize+", _customizePlusExists, _ipcManager.CustomizePlus.State));
+        DrawPluginState("Customize+", _ipcManager.CustomizePlus.State);
 
         ImGui.SameLine();
-        ColorText("Honorific", GetBoolColor(_honorificExists));
-        AttachToolTip(BuildPluginTooltip("Honorific", _honorificExists, _ipcManager.Honorific.State));
+        DrawPluginState("Honorific", _ipcManager.Honorific.State);
 
         ImGui.SameLine();
-        ColorText("Moodles", GetBoolColor(_moodlesExists));
-        AttachToolTip(BuildPluginTooltip("Moodles", _moodlesExists, _ipcManager.Moodles.State));
+        DrawPluginState("Moodles", _ipcManager.Moodles.State);
 
         ImGui.SameLine();
-        ColorText("PetNicknames", GetBoolColor(_petNamesExists));
-        AttachToolTip(BuildPluginTooltip("PetNicknames", _petNamesExists, _ipcManager.PetNames.State));
+        DrawPluginState("PetNicknames", _ipcManager.PetNames.State);
 
         ImGui.SameLine();
-        ColorText("Brio", GetBoolColor(_brioExists));
-        AttachToolTip(BuildPluginTooltip("Brio", _brioExists, _ipcManager.Brio.State));
+        DrawPluginState("Brio", _ipcManager.Brio.State);
         
-        if (!_penumbraExists || !_glamourerExists)
+        if (!_ipcManager.Initialized)
         {
-            ImGui.TextColored(ImGuiColors.DalamudRed, "You need to install both Penumbra and Glamourer and keep them up to date to use Lightless Sync.");
+            ImGui.TextColored(ImGuiColors.DalamudRed, "Lightless needs both Penumbra and Glamourer to be available.");
             return false;
         }
 
         return true;
     }
 
-    private static string BuildPluginTooltip(string pluginName, bool isAvailable, IpcConnectionState state)
+    private static void DrawPluginState(string label, IpcConnectionState state)
     {
-        var availability = isAvailable ? "available and up to date." : "unavailable or not up to date.";
-        return $"{pluginName} is {availability}{Environment.NewLine}IPC State: {DescribeIpcState(state)}";
+        ColorText(label, GetBoolColor(state == IpcConnectionState.Available));
+        AttachToolTip(DescribeIpcState(state));
     }
 
-    private static string DescribeIpcState(IpcConnectionState state)
+    internal static string DescribeIpcState(IpcConnectionState? state)
         => state switch
         {
             IpcConnectionState.Unknown => "Not evaluated yet",
-            IpcConnectionState.MissingPlugin => "Plugin not installed",
-            IpcConnectionState.VersionMismatch => "Installed version below required minimum",
-            IpcConnectionState.PluginDisabled => "Plugin installed but disabled",
+            IpcConnectionState.MissingPlugin => "Plugin not found in Dalamud's current plugin list",
+            IpcConnectionState.VersionMismatch => "Plugin or API version is incompatible",
+            IpcConnectionState.PluginDisabled => "Plugin is inactive",
+            IpcConnectionState.ModsDisabled => "Mods are disabled in Penumbra",
             IpcConnectionState.NotReady => "Plugin is not ready yet",
             IpcConnectionState.Available => "Available",
             IpcConnectionState.Error => "Error occurred while checking IPC",
-            _ => state.ToString()
+            null => "Not registered",
+            _ => state.Value.ToString()
         };
 
     public int DrawServiceSelection(bool selectOnChange = false, bool showConnect = true)

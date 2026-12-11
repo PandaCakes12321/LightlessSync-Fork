@@ -83,6 +83,7 @@ public record ClassJobChangedMessage(GameObjectHandler GameObjectHandler) : Mess
 public record DelayedFrameworkUpdateMessage : SameThreadMessage;
 public record ZoneSwitchStartMessage : MessageBase;
 public record ZoneSwitchEndMessage : MessageBase;
+internal sealed record PairApplyCooldownEndedMessage : MessageBase;
 public record WorldChangedMessage(ushort PreviousWorldId, ushort CurrentWorldId) : MessageBase;
 public record CutsceneStartMessage : SameThreadMessage;
 public record GposeStartMessage : SameThreadMessage;

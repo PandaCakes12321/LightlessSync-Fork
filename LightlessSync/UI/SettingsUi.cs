@@ -7,8 +7,10 @@ using Dalamud.Interface.Utility.Raii;
 using Dalamud.Plugin;
 using Dalamud.Plugin.Services;
 using Dalamud.Utility;
+using LightlessSync.API.Routing;
 using LightlessSync.FileCache;
 using LightlessSync.Interop.Ipc;
+using LightlessSync.Interop.Ipc.Framework;
 using LightlessSync.LightlessConfiguration;
 using LightlessSync.PlayerData.Pairs;
 using LightlessSync.Services;
@@ -29,14 +31,12 @@ using LightlessSync.UtilsEnum.Enum;
 using LightlessSync.WebAPI;
 using LightlessSync.WebAPI.Files;
 using LightlessSync.WebAPI.Routing;
-using LightlessSync.API.Routing;
-using Microsoft.Extensions.DependencyInjection;
 using LightlessSync.WebAPI.SignalR.Utils;
+using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
 using System.Globalization;
 using System.Numerics;
 using System.Reflection;
-using Environment = System.Environment;
 
 namespace LightlessSync.UI;
 
@@ -480,10 +480,10 @@ internal partial class SettingsUi : WindowMediatorSubscriberBase
         }
     }
 
-    private readonly record struct SettingsPluginStatus(
-        string Label,
-        bool Available,
-        string Tooltip);
+    private readonly record struct SettingsPluginStatus(string Label, IpcConnectionState? State)
+    {
+        public bool Available => State == IpcConnectionState.Available;
+    }
 
     private void DrawSettingsInfoColumn(float width, float height)
     {
@@ -509,9 +509,6 @@ internal partial class SettingsUi : WindowMediatorSubscriberBase
             HoverFillAlpha = 0.22f,
             BorderAlpha = 0.42f,
         };
-        var mandatoryPlugins = BuildMandatoryPluginStatuses();
-        var optionalPlugins = BuildOptionalPluginStatuses();
-
         DrawPatternedInsetColumn(
             "SettingsInfoColumn",
             "SettingsInfoColumnContent",
@@ -525,7 +522,7 @@ internal partial class SettingsUi : WindowMediatorSubscriberBase
             DrawInfoSectionBreak(spacing, UIColors.Get("LightlessPurple").WithAlpha(0.22f));
 
             DrawInfoSectionTitle("Plugins", FontAwesomeIcon.Plug, UIColors.Get("LightlessPurple"));
-            DrawPluginInfoGrid(mandatoryPlugins, optionalPlugins, compactPluginPillStyle);
+            DrawPluginInfoGrid(compactPluginPillStyle);
             DrawInfoSectionBreak(spacing, UIColors.Get("LightlessPurple").WithAlpha(0.22f));
 
             DrawInfoSectionTitle("Community", FontAwesomeIcon.Link, UIColors.Get("LightlessPurpleActive"));
@@ -688,46 +685,57 @@ internal partial class SettingsUi : WindowMediatorSubscriberBase
             active: isConnected);
     }
 
-    private void DrawPluginInfoGrid(SettingsPluginStatus[] mandatoryPlugins, SettingsPluginStatus[] optionalPlugins, StatusPillStyle pillStyle)
+    private void DrawPluginInfoGrid(StatusPillStyle pillStyle)
     {
-        if (!ImGui.BeginTable(
-                "settings-info-plugin-grid",
-                2,
-                ImGuiTableFlags.SizingStretchSame | ImGuiTableFlags.PadOuterX))
-        {
+        using var table = ImRaii.Table("settings-info-plugin-grid", 2, ImGuiTableFlags.SizingStretchSame | ImGuiTableFlags.PadOuterX);
+        if (!table)
             return;
-        }
 
         ImGui.TableNextColumn();
-        DrawPluginInfoColumn("required", "Required", FontAwesomeIcon.Plug, UIColors.Get("LightlessPurple"), mandatoryPlugins, pillStyle);
+        DrawPluginInfoColumn("required", "Required", FontAwesomeIcon.Plug, UIColors.Get("LightlessPurple"), pillStyle,
+        [
+            new("Penumbra", _ipcManager.Penumbra.InteropState),
+            new("Glamourer", _ipcManager.Glamourer.InteropState),
+        ]);
 
         ImGui.TableNextColumn();
-        DrawPluginInfoColumn("optional", "Optional", FontAwesomeIcon.PuzzlePiece, UIColors.Get("LightlessBlue"), optionalPlugins, pillStyle);
-        ImGui.EndTable();
+        DrawPluginInfoColumn("optional", "Optional", FontAwesomeIcon.PuzzlePiece, UIColors.Get("LightlessBlue"), pillStyle,
+        [
+            new("SimpleHeels", _ipcManager.Heels.State),
+            new("Customize+", _ipcManager.CustomizePlus.State),
+            new("Honorific", _ipcManager.Honorific.State),
+            new("Moodles", _ipcManager.Moodles.State),
+            new("PetNicknames", _ipcManager.PetNames.State),
+            new("Pulsar", _ipcManager.Pulsar.State),
+            new("Brio", _ipcManager.Brio.State),
+            new("Intoner", _ipcManager.FindService("Intoner")?.State),
+        ]);
     }
 
-    private void DrawPluginInfoColumn(string id, string title, FontAwesomeIcon icon, Vector4 accentColor, SettingsPluginStatus[] plugins, StatusPillStyle pillStyle)
+    private void DrawPluginInfoColumn(string id, string title, FontAwesomeIcon icon, Vector4 accentColor,
+        StatusPillStyle pillStyle, ReadOnlySpan<SettingsPluginStatus> plugins)
     {
-        var availableCount = plugins.Count(item => item.Available);
+        var availableCount = 0;
+        foreach (var plugin in plugins)
+        {
+            if (plugin.Available)
+                ++availableCount;
+        }
         DrawInfoMetric(icon, $"{title} {availableCount}/{plugins.Length}", accentColor);
         ImGui.Dummy(new Vector2(0f, 6f * ImGuiHelpers.GlobalScale));
-        DrawPluginStatusRows(id, plugins, pillStyle);
-    }
 
-    private void DrawPluginStatusRows(string groupId, IReadOnlyList<SettingsPluginStatus> plugins, StatusPillStyle pillStyle)
-    {
-        for (var i = 0; i < plugins.Count; i++)
+        for (var i = 0; i < plugins.Length; i++)
         {
             var plugin = plugins[i];
             StatusPill.Draw(
-                $"{groupId}-{plugin.Label}-pill",
+                $"{id}-{plugin.Label}-pill",
                 plugin.Label,
                 plugin.Available ? UIColors.Get("LightlessGreen") : UIColors.Get("DimRed"),
-                plugin.Tooltip,
+                UiSharedService.DescribeIpcState(plugin.State),
                 active: plugin.Available,
                 styleOverride: pillStyle);
 
-            if (i < plugins.Count - 1)
+            if (i < plugins.Length - 1)
             {
                 ImGui.Dummy(new Vector2(0f, 4f * ImGuiHelpers.GlobalScale));
             }
@@ -856,35 +864,6 @@ internal partial class SettingsUi : WindowMediatorSubscriberBase
 
         drawList.AddLine(new Vector2(firstX, top), new Vector2(firstX, bottom), ImGui.GetColorU32(color), 1f * scale);
         drawList.AddLine(new Vector2(secondX, top), new Vector2(secondX, bottom), ImGui.GetColorU32(color), 1f * scale);
-    }
-
-    private SettingsPluginStatus[] BuildMandatoryPluginStatuses()
-        =>
-        [
-            new("Penumbra", _ipcManager.Penumbra.APIAvailable, BuildPluginTooltip("Penumbra", _ipcManager.Penumbra.APIAvailable, _ipcManager.Penumbra.State.ToString())),
-            new("Glamourer", _ipcManager.Glamourer.APIAvailable, BuildPluginTooltip("Glamourer", _ipcManager.Glamourer.APIAvailable, _ipcManager.Glamourer.State.ToString())),
-        ];
-
-    private SettingsPluginStatus[] BuildOptionalPluginStatuses()
-    {
-        var intoner = _ipcManager.FindService("Intoner");
-        return
-        [
-            new("SimpleHeels", _ipcManager.Heels.APIAvailable, BuildPluginTooltip("SimpleHeels", _ipcManager.Heels.APIAvailable, _ipcManager.Heels.State.ToString())),
-            new("Customize+", _ipcManager.CustomizePlus.APIAvailable, BuildPluginTooltip("Customize+", _ipcManager.CustomizePlus.APIAvailable, _ipcManager.CustomizePlus.State.ToString())),
-            new("Honorific", _ipcManager.Honorific.APIAvailable, BuildPluginTooltip("Honorific", _ipcManager.Honorific.APIAvailable, _ipcManager.Honorific.State.ToString())),
-            new("Moodles", _ipcManager.Moodles.APIAvailable, BuildPluginTooltip("Moodles", _ipcManager.Moodles.APIAvailable, _ipcManager.Moodles.State.ToString())),
-            new("PetNicknames", _ipcManager.PetNames.APIAvailable, BuildPluginTooltip("PetNicknames", _ipcManager.PetNames.APIAvailable, _ipcManager.PetNames.State.ToString())),
-            new("Pulsar", _ipcManager.Pulsar.APIAvailable, BuildPluginTooltip("Pulsar", _ipcManager.Pulsar.APIAvailable, _ipcManager.Pulsar.State.ToString())),
-            new("Brio", _ipcManager.Brio.APIAvailable, BuildPluginTooltip("Brio", _ipcManager.Brio.APIAvailable, _ipcManager.Brio.State.ToString())),
-            new("Intoner", intoner?.APIAvailable == true, BuildPluginTooltip("Intoner", intoner?.APIAvailable == true, intoner?.State.ToString() ?? "Not registered")),
-        ];
-    }
-
-    private static string BuildPluginTooltip(string pluginName, bool isAvailable, string ipcState)
-    {
-        var availability = isAvailable ? "available and up to date." : "unavailable or not up to date.";
-        return $"{pluginName} is {availability}{Environment.NewLine}IPC State: {ipcState}";
     }
 
     private void DrawSettingsNavigationSidebar(float width, float height)

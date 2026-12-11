@@ -11,7 +11,8 @@ public sealed partial class IpcManager : DisposableMediatorSubscriberBase
     private static readonly TimeSpan ApiStateCheckInterval = TimeSpan.FromSeconds(10);
 
     private int _nextPeriodicApiStateCheckIndex;
-    private bool _criticalPluginsReady;
+    private readonly Lock _pluginChanges = new();
+    private (object? Penumbra, object? Glamourer) _lastReadyConnections;
     private readonly IDalamudPluginInterface _pluginInterface;
     private readonly PerformanceCollectorService _performanceCollector;
     private readonly IIpcService[] _ipcServices;
@@ -60,7 +61,7 @@ public sealed partial class IpcManager : DisposableMediatorSubscriberBase
         ScheduleInitialPeriodicChecks();
     }
 
-    public bool Initialized => Penumbra.APIAvailable && Glamourer.APIAvailable;
+    public bool Initialized => Penumbra.ReadyConnection is not null && Glamourer.ReadyConnection is not null;
 
     public IpcCallerCustomize CustomizePlus { get; init; }
     public IpcCallerHonorific Honorific { get; init; }
@@ -129,13 +130,24 @@ public sealed partial class IpcManager : DisposableMediatorSubscriberBase
     private void OnActivePluginsChanged(IActivePluginsChangedEventArgs args)
     {
         var affectedNames = args.AffectedInternalNames.ToHashSet(StringComparer.OrdinalIgnoreCase);
+        if (args.Kind == PluginListInvalidationKind.Loaded && affectedNames.Contains(_pluginInterface.InternalName))
+        {
+            affectedNames.Add(Penumbra.Descriptor.InternalName);
+            affectedNames.Add(Glamourer.Descriptor.InternalName);
+        }
+
         if (affectedNames.Count == 0 || affectedNames.Contains("Intoner"))
             Interlocked.Exchange(ref _intonerInstalledRefreshPending, 1);
 
-        foreach (var check in _periodicApiStateChecks)
+        lock (_pluginChanges)
         {
-            if (affectedNames.Count == 0 || affectedNames.Contains(check.InternalName))
+            foreach (var check in _periodicApiStateChecks)
             {
+                if (affectedNames.Count != 0 && !affectedNames.Contains(check.InternalName))
+                    continue;
+
+                if (args.Kind == PluginListInvalidationKind.Unloaded)
+                    check.RequiredService?.InvalidateConnection();
                 check.ScheduleFullCheckNow();
             }
         }
@@ -170,13 +182,17 @@ public sealed partial class IpcManager : DisposableMediatorSubscriberBase
 
     private void PublishCriticalReadyIfNeeded()
     {
-        var ready = Initialized;
-        if (ready && !_criticalPluginsReady)
+        lock (_pluginChanges)
         {
-            Mediator.Publish(new CriticalPluginsReadyMessage());
+            var ready = (Penumbra: Penumbra.ReadyConnection, Glamourer: Glamourer.ReadyConnection);
+            if (ready.Penumbra is null || ready.Glamourer is null || ready == _lastReadyConnections
+                || _periodicApiStateChecks.Any(static check => check.RequiredService is not null && check.FullCheckPending))
+                return;
+
+            _lastReadyConnections = ready;
         }
 
-        _criticalPluginsReady = ready;
+        Mediator.Publish(new CriticalPluginsReadyMessage());
     }
 
     protected override void Dispose(bool disposing)
@@ -194,11 +210,13 @@ public sealed partial class IpcManager : DisposableMediatorSubscriberBase
         private int _forceFullCheck;
 
         public string InternalName => service.Descriptor.InternalName;
+        public IpcServiceBase? RequiredService { get; } = service is IpcCallerPenumbra or IpcCallerGlamourer ? (IpcServiceBase)service : null;
+        public bool FullCheckPending => Volatile.Read(ref _forceFullCheck) != 0;
         public string Name { get; } = $"{service.Descriptor.DisplayName} API";
 
         public bool IsDue(long now)
         {
-            return Volatile.Read(ref _forceFullCheck) != 0 || now >= _nextDueTick;
+            return FullCheckPending || now >= _nextDueTick;
         }
 
         public void Check()

@@ -1,5 +1,6 @@
 using Dalamud.Plugin;
 using Dalamud.Plugin.Ipc;
+using Dalamud.Plugin.Ipc.Exceptions;
 using LightlessSync.Services;
 using LightlessSync.Services.Mediator;
 using Microsoft.Extensions.Logging;
@@ -15,6 +16,7 @@ public enum IpcConnectionState
     NotReady = 4,
     Available = 5,
     Error = 6,
+    ModsDisabled = 7,
 }
 
 internal sealed class OptionalPluginUnavailableForCaptureException(
@@ -69,21 +71,11 @@ public abstract class IpcServiceBase(
 
     public IpcServiceDescriptor Descriptor { get; } = descriptor;
 
-    public IpcConnectionState State => Volatile.Read(ref _closed) != 0
-        ? IpcConnectionState.PluginDisabled : Volatile.Read(ref _transition).State;
+    private ConnectionTransition? ActiveTransition => Volatile.Read(ref _closed) != 0 ? null : Volatile.Read(ref _transition);
+    public IpcConnectionState State => ActiveTransition?.State ?? IpcConnectionState.PluginDisabled;
+    internal IpcConnectionState InteropState => ActiveTransition?.InteropState ?? IpcConnectionState.PluginDisabled;
 
-    internal IpcConnectionState InteropState
-    {
-        get
-        {
-            if (Volatile.Read(ref _closed) != 0)
-                return IpcConnectionState.PluginDisabled;
-
-            var transition = Volatile.Read(ref _transition);
-            return transition.State == IpcConnectionState.Available && !transition.Ready
-                ? IpcConnectionState.NotReady : transition.State;
-        }
-    }
+    internal object? ReadyConnection => ActiveTransition is { InteropState: IpcConnectionState.Available } ready ? ready : null;
 
     public bool APIAvailable => State == IpcConnectionState.Available;
 
@@ -137,23 +129,21 @@ public abstract class IpcServiceBase(
 
     public virtual void CheckAPI()
     {
-        if (Volatile.Read(ref _closed) != 0)
-            return;
-
-        UpdateState(EvaluateState());
+        if (ActiveTransition is { } observed)
+            UpdateState(EvaluateState(), observed);
     }
 
     public virtual void CheckPluginState()
     {
-        if (Volatile.Read(ref _closed) != 0)
+        if (ActiveTransition is not { } observed)
             return;
 
         var pluginState = EvaluatePluginState();
         if (pluginState != IpcConnectionState.Available)
         {
-            UpdateState(pluginState);
+            UpdateState(pluginState, observed);
         }
-        else if (State != IpcConnectionState.Available)
+        else if (observed.State != IpcConnectionState.Available)
         {
             CheckAPI();
         }
@@ -176,6 +166,10 @@ public abstract class IpcServiceBase(
         {
             return evaluatePluginApi();
         }
+        catch (IpcNotReadyError)
+        {
+            return IpcConnectionState.NotReady;
+        }
         catch (Exception exception)
         {
             Logger.LogDebug(exception, "Failed to query {Service} IPC API state", Descriptor.DisplayName);
@@ -195,7 +189,9 @@ public abstract class IpcServiceBase(
             return plugin switch
             {
                 null => IpcConnectionState.MissingPlugin,
-                _ when plugin.Version < Descriptor.MinimumVersion => IpcConnectionState.VersionMismatch,
+                { IsLoaded: false, IsOutdated: true } => IpcConnectionState.VersionMismatch,
+                _ when plugin.Version < Descriptor.MinimumVersion =>
+                    plugin.IsLoaded ? IpcConnectionState.VersionMismatch : IpcConnectionState.NotReady,
                 { IsLoaded: false } => IpcConnectionState.PluginDisabled,
                 _ => IpcConnectionState.Available
             };
@@ -277,28 +273,27 @@ public abstract class IpcServiceBase(
 
     protected void SetConnectionState(IpcConnectionState newState)
     {
-        UpdateState(newState);
+        while (ActiveTransition is { } observed && !UpdateState(newState, observed)) { }
     }
 
-    private void UpdateState(IpcConnectionState newState)
+    internal void InvalidateConnection()
     {
-        var previous = Volatile.Read(ref _transition);
-        if (Volatile.Read(ref _closed) != 0 || previous.State == newState)
-            return;
+        Interlocked.Exchange(ref _transition, new ConnectionTransition(IpcConnectionState.NotReady, invalidated: true));
+    }
 
+    private bool UpdateState(IpcConnectionState newState, ConnectionTransition observed)
+    {
+        if (observed.State == newState && !observed.Invalidated)
+            return true;
         var transition = new ConnectionTransition(newState);
-        while (!ReferenceEquals(Interlocked.CompareExchange(ref _transition, transition, previous), previous))
+        if (!ReferenceEquals(Interlocked.CompareExchange(ref _transition, transition, observed), observed))
+            return false;
+        if (Volatile.Read(ref _closed) == 0)
         {
-            previous = Volatile.Read(ref _transition);
-            if (Volatile.Read(ref _closed) != 0 || previous.State == newState)
-                return;
+            OnConnectionStateChanged(observed.State, newState);
+            transition.Ready = true;
         }
-
-        if (Volatile.Read(ref _closed) != 0)
-            return;
-
-        OnConnectionStateChanged(previous.State, newState);
-        transition.Ready = true;
+        return true;
     }
 
     protected virtual void OnConnectionStateChanged(IpcConnectionState previous, IpcConnectionState current)
@@ -334,9 +329,11 @@ public abstract class IpcServiceBase(
         _disposeActions.Clear();
     }
 
-    private sealed class ConnectionTransition(IpcConnectionState state)
+    private sealed class ConnectionTransition(IpcConnectionState state, bool invalidated = false)
     {
         public readonly IpcConnectionState State = state;
+        public readonly bool Invalidated = invalidated;
         public volatile bool Ready;
+        public IpcConnectionState InteropState => State == IpcConnectionState.Available && !Ready ? IpcConnectionState.NotReady : State;
     }
 }

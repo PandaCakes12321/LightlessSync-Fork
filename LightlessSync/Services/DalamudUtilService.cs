@@ -1293,7 +1293,14 @@ public class DalamudUtilService : IHostedService, IMediatorSubscriber
         }
 
         if (needsTransition == _zoneTransitionActive)
+        {
+            if (!needsTransition && _pairApplyBlockedUntilTick != 0 && Environment.TickCount64 >= _pairApplyBlockedUntilTick)
+            {
+                Volatile.Write(ref _pairApplyBlockedUntilTick, 0);
+                Mediator.Publish(new PairApplyCooldownEndedMessage());
+            }
             return;
+        }
 
         if (needsTransition)
         {

@@ -48,7 +48,7 @@ public sealed class IpcCallerGlamourer : IpcServiceBase, IGlamourerCharacterIpc
         DisposeWithService(redrawManager.Cancel);
         DisposeWithService(stateChanged.Dispose);
 
-        Mediator.Subscribe<DalamudLoginMessage>(this, _ => ReconcileAvailabilityAlert(State));
+        Mediator.Subscribe<DalamudLoginMessage>(this, _ => ReconcileAvailabilityAlert());
     }
 
     public async Task ApplyAllAsync(
@@ -238,26 +238,21 @@ public sealed class IpcCallerGlamourer : IpcServiceBase, IGlamourerCharacterIpc
     {
         base.OnConnectionStateChanged(previous, current);
 
-        ReconcileAvailabilityAlert(current);
+        ReconcileAvailabilityAlert();
     }
 
-    private void ReconcileAvailabilityAlert(IpcConnectionState state)
+    private void ReconcileAvailabilityAlert()
     {
-        if (state == IpcConnectionState.Available)
+        if (State != IpcConnectionState.VersionMismatch)
         {
             Mediator.Publish(NotificationAlerts.Resolved(NotificationAlertIds.GlamourerUnavailable));
             return;
         }
 
-        if (state == IpcConnectionState.Unknown)
-        {
-            return;
-        }
-
         Mediator.Publish(NotificationAlerts.Active(
             NotificationAlertIds.GlamourerUnavailable,
-            "Glamourer inactive",
-            "Your Glamourer installation is not active or out of date. Update Glamourer to continue to use Lightless. If you just updated Glamourer, ignore this message.",
+            "Incompatible Glamourer version",
+            "Your Glamourer installation is out of date or incompatible. Update Glamourer to continue to use Lightless.",
             NotificationType.Error));
     }
 

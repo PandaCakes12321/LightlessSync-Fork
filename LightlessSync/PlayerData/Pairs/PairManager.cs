@@ -156,6 +156,8 @@ public sealed class PairManager : DisposableMediatorSubscriberBase, IPairOutboun
             _ => RouteActivePairHandlers(static handler => handler.RouteActorTrackingReset()));
         Mediator.Subscribe<ZoneSwitchEndMessage>(this,
             _ => RouteActivePairHandlers(static handler => handler.RouteZoneSwitchEnd()));
+        Mediator.Subscribe<PairApplyCooldownEndedMessage>(this,
+            _ => RouteActivePairHandlers(static handler => handler.RoutePairApplyCooldownEnded()));
         Mediator.Subscribe<ClassJobChangedMessage>(this,
             msg => RouteActivePairHandlers(handler => handler.RouteClassJobChanged(msg)));
         Mediator.Subscribe<CombatStartMessage>(this,

@@ -96,8 +96,6 @@ internal sealed partial class PairHandler : DisposableMediatorSubscriberBase, IP
     private int _pauseRevertInProgress;
     private volatile bool _isVisible;
     private int _disposing;
-    private int _ownedParentRefreshScheduled;
-    private static readonly TimeSpan OwnedParentRefreshMargin = TimeSpan.FromMilliseconds(50);
     private int _terminalDisposalStarted;
     private string _retirementReason = "dispose";
     private CancellationToken _retirementCancellationToken;
@@ -369,61 +367,20 @@ internal sealed partial class PairHandler : DisposableMediatorSubscriberBase, IP
     {
         var handler = CurrentGameObjectHandler;
         var playerAddress = handler?.Address ?? nint.Zero;
+        // owned objects check the zone cooldown live so its expiry never leaves a stale parent snapshot
         var state = new PairOwnedObjectParentState(IsVisiblePlayerRuntimeOpen() && playerAddress != nint.Zero, playerAddress,
-            handler?.EntityId ?? 0, CanApplyNow());
+            handler?.EntityId ?? 0, RuntimeAllowsApply());
         _ownedObjectSyncCoordinator.UpdateParentState(state);
-        ScheduleOwnedObjectParentRefreshAfterApplyBlock();
     }
 
-    // Schedules an owned-object refresh after the zone-transition apply block. Without this, zoning into an area
-    // with a modded minion already placed will not correctly apply the minion, because the parent apply block
-    // is still active for 2500ms after the zone transition. PairHandler itself for the player handles this
-    // by scheduling its own follow-up after the transition block. This is the same thing for owned objects.
-    private void ScheduleOwnedObjectParentRefreshAfterApplyBlock()
+    // Wakes pending owned-object applies when the zone-transition apply block ends. Without this, zoning
+    // into an area with a modded minion already placed can leave it waiting for the next retry because the
+    // apply block is still active for 2500ms after the zone transition. Player reconciliation schedules its
+    // own follow-up after the transition block. Owned objects use the shared cooldown notification.
+    internal void RoutePairApplyCooldownEnded()
     {
-        if (_dalamudUtil.PairApplyBlockRemaining is not { } remaining || remaining <= TimeSpan.Zero ||
-            IsHandlerDisposing())
-        {
-            return;
-        }
-
-        if (Interlocked.Exchange(ref _ownedParentRefreshScheduled, 1) != 0)
-        {
-            return;
-        }
-
-        CancellationToken token;
-        try
-        {
-            token = _disposeCancellationTokenSource.Token;
-        }
-        catch (ObjectDisposedException)
-        {
-            Volatile.Write(ref _ownedParentRefreshScheduled, 0);
-            return;
-        }
-
-        _ = Task.Run(async () =>
-        {
-            try
-            {
-                await Task.Delay(remaining + OwnedParentRefreshMargin, token).ConfigureAwait(false);
-            }
-            catch (OperationCanceledException)
-            {
-                return;
-            }
-            finally
-            {
-                Volatile.Write(ref _ownedParentRefreshScheduled, 0);
-            }
-
-            try
-            {
-                await _dalamudUtil.RunOnFrameworkAsync(RefreshOwnedObjectParentState, token).ConfigureAwait(false);
-            }
-            catch (OperationCanceledException) when (token.IsCancellationRequested) { }
-        }, token);
+        if (IsVisiblePlayerRuntimeOpen() && !IsHandlerDisposing())
+            _ownedObjectSyncCoordinator.WakeAfterZoneCooldown();
     }
 
     private void RequestOwnedObjectBootstrap()
@@ -582,11 +539,10 @@ internal sealed partial class PairHandler : DisposableMediatorSubscriberBase, IP
         return filtered?.ToImmutable() ?? replacements;
     }
 
-    private bool CanApplyNow()
+    private bool RuntimeAllowsApply()
     {
         return _dalamudUtil is
                {
-                   ShouldBlockPairApplyDuringLoadScreen: false,
                    IsInCombat: false,
                    IsPerforming: false,
                    IsInInstance: false,
@@ -613,7 +569,8 @@ internal sealed partial class PairHandler : DisposableMediatorSubscriberBase, IP
             return false;
         }
 
-        return IsVisiblePlayerRuntimeOpen() && CanApplyNow() && !IsHandlerDisposing();
+        return IsVisiblePlayerRuntimeOpen() && !_dalamudUtil.ShouldBlockPairApplyDuringLoadScreen
+            && RuntimeAllowsApply() && !IsHandlerDisposing();
     }
 
     private void RecordFailure(string reason, params string[] conditions)

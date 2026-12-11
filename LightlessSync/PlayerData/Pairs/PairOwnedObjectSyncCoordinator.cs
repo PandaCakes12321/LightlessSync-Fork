@@ -44,6 +44,9 @@ internal sealed class PairOwnedObjectSyncCoordinator(IReadOnlyDictionary<ObjectK
         ForEachHandler(handler => handler.UpdateParentState(state));
     }
 
+    public void WakeAfterZoneCooldown()
+        => ForEachHandler(static handler => handler.WakeAfterZoneCooldown());
+
     public void RequestRedrawIfRendered(ObjectKind kind, Guid applicationId)
     {
         if (handlers.TryGetValue(kind, out var handler))

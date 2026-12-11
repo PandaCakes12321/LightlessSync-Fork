@@ -5,6 +5,7 @@ using Dalamud.Interface.Utility.Raii;
 using Dalamud.Plugin.Services;
 using LightlessSync.API.Data.Enum;
 using LightlessSync.Interop.Ipc;
+using LightlessSync.Interop.Ipc.Framework;
 using LightlessSync.LightlessConfiguration;
 using LightlessSync.LightlessConfiguration.Models;
 using LightlessSync.PlayerData.Pairs;
@@ -1746,34 +1747,35 @@ internal partial class CompactUi : WindowMediatorSubscriberBase
     }
 
     private bool TryCreateCompactDependencyBannerContent(out BannerContent content)
+        => TryCreateCompactDependencyBannerContent(_ipcManager.Penumbra.InteropState, _ipcManager.Glamourer.InteropState, out content);
+
+    internal static bool TryCreateCompactDependencyBannerContent(IpcConnectionState penumbra, IpcConnectionState glamourer, out BannerContent content)
     {
-        if (_ipcManager.Initialized)
+        if (penumbra == IpcConnectionState.Available && glamourer == IpcConnectionState.Available)
         {
             content = default;
             return false;
         }
 
-        var missingPlugins = new List<string>();
-        if (!_ipcManager.Penumbra.APIAvailable)
-        {
-            missingPlugins.Add("Penumbra");
-        }
-
-        if (!_ipcManager.Glamourer.APIAvailable)
-        {
-            missingPlugins.Add("Glamourer");
-        }
-
-        var missingList = missingPlugins.Count > 0
-            ? string.Join(", ", missingPlugins)
-            : "Required plugins";
-
-        content = new BannerContent(
-            "compact-warning-dependencies",
-            "MISSING ESSENTIAL PLUGINS",
-            $"One or more plugins essential for Lightless operation are unavailable. Enable or update: {missingList}.",
-            UIColors.Get("DimRed"));
+        var first = Guidance("Penumbra", penumbra);
+        var second = Guidance("Glamourer", glamourer);
+        var title = penumbra == IpcConnectionState.MissingPlugin || glamourer == IpcConnectionState.MissingPlugin
+            ? "MISSING ESSENTIAL PLUGINS" : "ESSENTIAL PLUGINS UNAVAILABLE";
+        var guidance = first is not null && second is not null ? $"{first} {second}" : first ?? second;
+        content = new BannerContent("compact-warning-dependencies", title,
+            $"One or more plugins essential for Lightless operation are unavailable. {guidance}", UIColors.Get("DimRed"));
         return true;
+
+        static string? Guidance(string name, IpcConnectionState state) => state switch
+        {
+            IpcConnectionState.Available => null,
+            IpcConnectionState.Unknown or IpcConnectionState.NotReady => $"Waiting for {name} to become ready.",
+            IpcConnectionState.MissingPlugin => $"Check that {name} is installed in /xlplugins.",
+            IpcConnectionState.PluginDisabled => $"Enable {name} in /xlplugins.",
+            IpcConnectionState.VersionMismatch => $"Update {name} in /xlplugins.",
+            IpcConnectionState.ModsDisabled => "Enable mods in Penumbra.",
+            _ => $"Lightless could not check {name}.",
+        };
     }
 
     private BannerContent CreateCompactServerStateBannerContent()

@@ -35,6 +35,9 @@ public sealed class IpcCallerPenumbra : IpcServiceBase
     private readonly OpenMainWindow _penumbraOpenMainWindow;
 
     private volatile bool _runtimeDisposed;
+    private readonly Lock _directoryChanges = new();
+    private long _directoryRevision;
+    private string? _invalidModDirectory;
 
     internal IpcCallerPenumbra(
         ILogger<IpcCallerPenumbra> logger,
@@ -276,19 +279,37 @@ public sealed class IpcCallerPenumbra : IpcServiceBase
     public void CheckModDirectory()
     {
         if (!APIAvailable)
-        {
-            ModDirectory = string.Empty;
             return;
-        }
 
+        var revision = Interlocked.Increment(ref _directoryRevision);
+        string? path = null;
         try
         {
-            ModDirectory = NormalizeModDirectory(_penumbraGetModDirectory.Invoke());
+            path = NormalizeModDirectory(_penumbraGetModDirectory.Invoke());
         }
         catch (Exception ex)
         {
             Logger.LogWarning(ex, "Failed to resolve Penumbra mod directory");
         }
+
+        lock (_directoryChanges)
+        {
+            if (revision != Volatile.Read(ref _directoryRevision) || !APIAvailable)
+                return;
+
+            if (path is not null && !string.Equals(path, _invalidModDirectory, StringComparison.Ordinal))
+                _invalidModDirectory = path.Length == 0 ? string.Empty : null;
+            ModDirectory = path is not null && _invalidModDirectory is not null ? string.Empty : path;
+            ReconcileAvailabilityAlert();
+        }
+    }
+
+    public override void CheckPluginState()
+    {
+        var wasAvailable = APIAvailable;
+        base.CheckPluginState();
+        if (wasAvailable && ModDirectory is null && APIAvailable)
+            CheckModDirectory();
     }
 
     protected override IpcConnectionState EvaluateState()
@@ -300,7 +321,7 @@ public sealed class IpcCallerPenumbra : IpcServiceBase
                 return IpcConnectionState.NotReady;
             }
 
-            return _penumbraEnabled.Invoke() ? IpcConnectionState.Available : IpcConnectionState.PluginDisabled;
+            return _penumbraEnabled.Invoke() ? IpcConnectionState.Available : IpcConnectionState.ModsDisabled;
         });
     }
 
@@ -311,24 +332,17 @@ public sealed class IpcCallerPenumbra : IpcServiceBase
         if (current == IpcConnectionState.Available)
         {
             _runtimeLifetime.ObserveAvailable();
-            if (!ConnectCollectionEvents())
-            {
-                SetConnectionState(IpcConnectionState.Error);
-                return;
-            }
-            if (string.IsNullOrEmpty(ModDirectory))
-            {
+            if (ConnectCollectionEvents())
                 CheckModDirectory();
-            }
-
-            ReconcileAvailabilityAlert(current);
+            else
+                SetConnectionState(IpcConnectionState.Error);
             return;
         }
 
         DisconnectCollectionEvents();
-        ModDirectory = string.Empty;
+        ClearModDirectory();
         _redraw.CancelPendingRedraws();
-        ReconcileAvailabilityAlert(current);
+        ReconcileAvailabilityAlert();
     }
 
     private void SubscribeMediatorEvents()
@@ -346,20 +360,16 @@ public sealed class IpcCallerPenumbra : IpcServiceBase
             _redraw.TryRequestImmediateRedraw(msg.Character.ObjectIndex, RedrawType.AfterGPose);
         });
 
-        Mediator.Subscribe<DalamudLoginMessage>(this, _ => ReconcileAvailabilityAlert(State));
-
+        Mediator.Subscribe<DalamudLoginMessage>(this, _ => ReconcileAvailabilityAlert());
     }
 
     private void HandlePenumbraInitialized()
     {
-        DisconnectCollectionEvents();
         _runtimeLifetime.Initialize(session =>
         {
+            InvalidateConnection();
             _runtimeDisposed = false;
             CheckAPI();
-            if (State == IpcConnectionState.Available && !ConnectCollectionEvents())
-                SetConnectionState(IpcConnectionState.Error);
-            CheckModDirectory();
             _redraw.TryRequestImmediateRedraw(0, RedrawType.Redraw);
             Mediator.Publish(new PenumbraInitializedMessage(session));
         });
@@ -371,7 +381,7 @@ public sealed class IpcCallerPenumbra : IpcServiceBase
         {
             _runtimeDisposed = true;
             _redraw.CancelPendingRedraws();
-            ModDirectory = string.Empty;
+            ClearModDirectory();
             SetConnectionState(IpcConnectionState.NotReady);
             if (session is not null)
             {
@@ -388,36 +398,54 @@ public sealed class IpcCallerPenumbra : IpcServiceBase
             return;
         }
 
-        SetConnectionState(IpcConnectionState.PluginDisabled);
+        SetConnectionState(IpcConnectionState.ModsDisabled);
     }
 
     private void HandlePenumbraModDirectoryChanged(string path, bool valid)
     {
-        ModDirectory = valid ? NormalizeModDirectory(path) : string.Empty;
-        ReconcileAvailabilityAlert(State);
+        var directory = NormalizeModDirectory(path);
+        lock (_directoryChanges)
+        {
+            Interlocked.Increment(ref _directoryRevision);
+            _invalidModDirectory = valid ? null : directory;
+            ModDirectory = valid ? directory : string.Empty;
+            ReconcileAvailabilityAlert();
+        }
     }
 
-    private void ReconcileAvailabilityAlert(IpcConnectionState state)
+    private void ClearModDirectory()
     {
-        if (state == IpcConnectionState.Unknown)
+        lock (_directoryChanges)
         {
-            return;
+            Interlocked.Increment(ref _directoryRevision);
+            if (_runtimeDisposed)
+                _invalidModDirectory = null;
+            ModDirectory = null;
         }
+    }
 
-        if (state == IpcConnectionState.Available && !string.IsNullOrEmpty(ModDirectory))
+    private void ReconcileAvailabilityAlert()
+    {
+        const string key = NotificationAlertIds.PenumbraUnavailable;
+        switch (State)
         {
-            Mediator.Publish(NotificationAlerts.Resolved(NotificationAlertIds.PenumbraUnavailable));
-            return;
+            case IpcConnectionState.VersionMismatch:
+                Mediator.Publish(NotificationAlerts.Active(key, "Incompatible Penumbra version",
+                    $"Lightless requires Penumbra {Descriptor.MinimumVersion} or later and a version compatible with Dalamud. Check /xlplugins for updates.", NotificationType.Error));
+                break;
+            case IpcConnectionState.ModsDisabled:
+                Mediator.Publish(NotificationAlerts.Active(key, "Penumbra mods disabled",
+                    "Enable mods in Penumbra to use Lightless.", NotificationType.Error));
+                break;
+            case IpcConnectionState.Available when _invalidModDirectory is not null:
+                Mediator.Publish(NotificationAlerts.Active(key, "Penumbra not configured",
+                    "Lightless cannot find Penumbra's mod directory. Configure a valid mod directory in Penumbra to continue using Lightless.",
+                    NotificationType.Error));
+                break;
+            default:
+                Mediator.Publish(NotificationAlerts.Resolved(key));
+                break;
         }
-
-        var directoryMissing = state == IpcConnectionState.Available;
-        Mediator.Publish(NotificationAlerts.Active(
-            NotificationAlertIds.PenumbraUnavailable,
-            directoryMissing ? "Penumbra not configured" : "Penumbra inactive",
-            directoryMissing
-                ? "Lightless cannot find Penumbra's mod directory. Configure a valid mod directory in Penumbra to continue using Lightless."
-                : "Your Penumbra installation is not active or out of date. Update Penumbra and enable mods in Penumbra to continue using Lightless.",
-            NotificationType.Error));
     }
 
     private void HandlePenumbraModSettingChanged(ModSettingChange change, Guid collectionId, string _, bool inherited)
