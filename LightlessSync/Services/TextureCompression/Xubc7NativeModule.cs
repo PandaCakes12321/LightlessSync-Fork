@@ -1,6 +1,7 @@
 using ASCF;
 using LightlessSync.API.Routes;
 using LightlessSync.Utils;
+using System.Buffers;
 using System.Runtime.InteropServices;
 
 namespace LightlessSync.Services.TextureCompression;
@@ -425,6 +426,7 @@ internal static class Xubc7NativeModule
         private readonly int _inputCapacity;
         private readonly int _firstMip;
         private byte* _input;
+        private MemoryHandle _pinnedInput;
         private int _availableBytes;
         private nint _decoder;
         private Xubc7Bc7Buffer? _output;
@@ -452,7 +454,7 @@ internal static class Xubc7NativeModule
         internal bool CanAssist => !IsComplete && _native.DecodePrefixAssisted is not null
             && _output is { } output && Math.Max(output.Width, output.Height) >= 2048;
 
-        internal int? Append(ReadOnlySpan<byte> bytes, bool assist = false)
+        internal int? Append(ReadOnlySpan<byte> bytes, bool assist = false, Memory<byte> workspace = default)
         {
             ObjectDisposedException.ThrowIf(_disposed, this);
             if (bytes.Length > _inputCapacity - _availableBytes)
@@ -480,7 +482,15 @@ internal static class Xubc7NativeModule
             }
 
             if (_input == null)
-                _input = (byte*)NativeMemory.Alloc((nuint)_inputCapacity);
+            {
+                if (workspace.IsEmpty)
+                    _input = (byte*)NativeMemory.Alloc((nuint)_inputCapacity);
+                else
+                {
+                    _pinnedInput = workspace[.._inputCapacity].Pin();
+                    _input = (byte*)_pinnedInput.Pointer;
+                }
+            }
             bytes.CopyTo(new Span<byte>(_input + _availableBytes, bytes.Length));
             _availableBytes += bytes.Length;
             Decode(_input, assist);
@@ -528,7 +538,10 @@ internal static class Xubc7NativeModule
                 _native.FreeDecoder(_decoder);
                 _decoder = 0;
             }
-            NativeMemory.Free(_input);
+            if (_pinnedInput.Pointer != null)
+                _pinnedInput.Dispose();
+            else
+                NativeMemory.Free(_input);
             _input = null;
         }
 

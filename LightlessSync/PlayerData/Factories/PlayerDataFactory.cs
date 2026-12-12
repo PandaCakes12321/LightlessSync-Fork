@@ -91,8 +91,7 @@ internal sealed class PlayerDataFactory(
     internal static void EnsureCaptureTargetReady(GameObjectHandler.ObjectIdentity expected,
         GameObjectHandler.ObjectIdentity current, GameObjectHandler.DrawCondition drawCondition)
     {
-        if (!current.IsPresent || !expected.IsSameActor(current)
-            || current.DrawObjectAddress == nint.Zero || drawCondition != GameObjectHandler.DrawCondition.None)
+        if (!expected.IsSameActor(current) || !current.IsReadyForCapture(drawCondition))
             throw new LocalCaptureUnavailableException("The capture target changed or is still redrawing");
     }
 

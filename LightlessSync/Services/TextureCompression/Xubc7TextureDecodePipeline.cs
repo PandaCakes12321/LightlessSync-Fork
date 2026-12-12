@@ -180,8 +180,9 @@ public sealed class Xubc7TextureDecodePipeline
         var range = input.Prefix;
         var scheduler = input.Scheduler;
         Xubc7NativeModule.StreamingDecoder? decoder = null;
-        byte[]? preserved = null;
-        int preservedLength = 0;
+        byte[]? rented = null;
+        Memory<byte> preserved = default;
+        int written = 0;
         ByteBudgetLimiter.Lease? memoryLease = null;
         int firstMip = 0;
         try
@@ -207,10 +208,10 @@ public sealed class Xubc7TextureDecodePipeline
                 throw new InvalidDataException("XUBC7 download did not end at the advertised archive length.");
 
             token.ThrowIfCancellationRequested();
-            if (preserved is not null)
+            if (!preserved.IsEmpty)
             {
                 await using var nativeLease = await _decodeLimiter.AcquireAsync(token).ConfigureAwait(false);
-                var result = TranscodeToFile(preserved.AsSpan(0, preservedLength), outputPath, profile, firstMip,
+                var result = TranscodeToFile(preserved.Span[..written], outputPath, profile, firstMip,
                     checked((int)rawSize), expectedSourceHash);
                 if (result.Succeeded)
                     LogDecoded(profile, checked((int)rawSize), outputPath, firstMip);
@@ -225,8 +226,8 @@ public sealed class Xubc7TextureDecodePipeline
         }
         finally
         {
-            if (preserved is not null)
-                ArrayPool<byte>.Shared.Return(preserved);
+            if (rented is not null)
+                ArrayPool<byte>.Shared.Return(rented);
             decoder?.Dispose();
             if (memoryLease is not null)
                 await memoryLease.DisposeAsync().ConfigureAwait(false);
@@ -237,31 +238,36 @@ public sealed class Xubc7TextureDecodePipeline
             if (decoder is { IsComplete: true })
                 return;
 
-            if (decoder is null && preserved is null)
+            if (decoder is null && preserved.IsEmpty)
             {
                 int? prefixLength = range?.RawBytes;
                 if (!TryReadKtx2Layout(chunk.Span, rawSize, out var layout))
                     throw new InvalidDataException("Unsupported KTX2 texture header.");
                 firstMip = layout.SelectFirstMip(maxDimension);
-                if (range is { } prefix && (rawSize != prefix.RawSize || firstMip != prefix.FirstMip))
+                if (range is { } prefix && (rawSize != prefix.RawSize || firstMip != prefix.FirstMip
+                    || (!input.BufferedPrefix.IsEmpty && prefix.RawBytes > input.BufferedPrefix.Length)))
                     throw new InvalidDataException("XUBC7 prefix metadata does not match its decoded header.");
                 if (!layout.TryEstimateWorkingSet(prefixLength ?? rawSize, expectedSourceHash is null ? firstMip : 0, out long bytes))
                     throw new InvalidDataException("Unsupported KTX2 texture size.");
 
                 memoryLease = await _memory.AcquireAsync(bytes, cancellation).ConfigureAwait(false);
                 if (Xubc7TextureOutputPolicy.IsPreservedProfile(profile))
-                    preserved = ArrayPool<byte>.Shared.Rent(prefixLength ?? checked((int)rawSize));
+                {
+                    preserved = input.BufferedPrefix;
+                    if (preserved.IsEmpty)
+                        preserved = rented = ArrayPool<byte>.Shared.Rent(prefixLength ?? checked((int)rawSize));
+                }
                 else
                     decoder = new Xubc7NativeModule.StreamingDecoder(checked((int)rawSize), firstMip, prefixLength);
             }
 
-            if (preserved is not null)
+            if (!preserved.IsEmpty)
             {
                 int expected = range?.RawBytes ?? checked((int)rawSize);
-                if (chunk.Length > expected - preservedLength)
+                if (chunk.Length > expected - written)
                     throw new InvalidDataException("Lossless KTX2 exceeded the authenticated payload length.");
-                chunk.CopyTo(preserved.AsMemory(preservedLength, chunk.Length));
-                preservedLength += chunk.Length;
+                chunk.CopyTo(preserved[written..]);
+                written += chunk.Length;
                 return;
             }
             await using IAsyncDisposable lease = scheduler is null
@@ -269,7 +275,7 @@ public sealed class Xubc7TextureDecodePipeline
                 : await scheduler.AcquireAsync(cancellation).ConfigureAwait(false);
             cancellation.ThrowIfCancellationRequested();
             await using var helper = decoder!.CanAssist ? _decodeLimiter.TryAcquireHelper() : null;
-            if (decoder.Append(chunk.Span, assist: helper is not null) is { } retainedOutputBytes)
+            if (decoder.Append(chunk.Span, assist: helper is not null, workspace: input.BufferedPrefix) is { } retainedOutputBytes)
                 memoryLease!.ReduceTo(retainedOutputBytes);
         }
     }
@@ -413,7 +419,7 @@ internal readonly struct Xubc7TextureInput
     internal long? EncodedLength { get; }
     internal Xubc7TexturePrefix? Prefix { get; }
     internal string? PrefixPath { get; }
-    internal ReadOnlyMemory<byte> BufferedPrefix { get; }
+    internal Memory<byte> BufferedPrefix { get; }
     internal IAsyncDisposable? BufferOwner { get; }
 
     internal bool NeedsKtx2Staging(int maxDimension, string? expectedSourceHash)
@@ -438,7 +444,7 @@ internal readonly struct Xubc7TextureInput
         Prefix = prefix;
     }
 
-    internal Xubc7TextureInput(ReadOnlyMemory<byte> bufferedPrefix, Xubc7TexturePrefix prefix, IAsyncDisposable? bufferOwner = null)
+    internal Xubc7TextureInput(Memory<byte> bufferedPrefix, Xubc7TexturePrefix prefix, IAsyncDisposable? bufferOwner = null)
     {
         BufferedPrefix = bufferedPrefix;
         Prefix = prefix;

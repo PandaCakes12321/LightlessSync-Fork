@@ -25,6 +25,9 @@ public sealed class GameObjectHandler : DisposableMediatorSubscriberBase, IHighP
     {
         public bool IsPresent => Address != nint.Zero;
 
+        public bool IsReadyForCapture(DrawCondition condition)
+            => IsPresent && DrawObjectAddress != nint.Zero && condition == DrawCondition.None;
+
         public bool IsSameActor(ObjectIdentity other)
         {
             return Address == other.Address && GameObjectId == other.GameObjectId && EntityId == other.EntityId &&
@@ -172,8 +175,7 @@ public sealed class GameObjectHandler : DisposableMediatorSubscriberBase, IHighP
 
     internal static void EnsureSnapshotCurrent(ObjectIdentity expected, ObjectIdentity current, DrawCondition drawCondition)
     {
-        if (!expected.IsPresent || expected.DrawObjectAddress == nint.Zero || expected != current
-            || drawCondition != DrawCondition.None)
+        if (expected != current || !current.IsReadyForCapture(drawCondition))
             throw new InvalidOperationException("The character changed or is still loading. Please try again.");
     }
 

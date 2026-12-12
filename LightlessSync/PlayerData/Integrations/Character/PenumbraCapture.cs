@@ -20,8 +20,9 @@ internal interface IPenumbraCapture
 }
 
 /// <summary>
-/// Capture pipeline for Penumbra. Note, actor lifecycle/readiness should be
-/// handled by the caller. This class does resource enumeration, transient handling,
+/// Capture pipeline for Penumbra. The caller handles the actor lifecycle and waits
+/// for the actor to finish drawing before a full capture. This class rechecks draw
+/// readiness during capture and performs resource enumeration, transient handling,
 /// hashing, animation validation, etc.
 /// </summary>
 internal sealed class PenumbraCapture(
@@ -65,6 +66,7 @@ internal sealed class PenumbraCapture(
 
         Dictionary<ObjectKind, LocalModCaptureSidecar> captures = [];
         Dictionary<GameObjectHandler, GameObjectHandler.ObjectIdentity> captureIdentities = [];
+        var deferred = ObjectKindSet.Empty;
         TransientResourceManager.MinionOrMountCaptureStamp? minionOrMountStamp = null;
         foreach (var objectKind in objectKinds)
         {
@@ -74,12 +76,17 @@ internal sealed class PenumbraCapture(
                 continue;
             }
 
-            var captured = await CaptureObjectAsync(handler, purpose, token).ConfigureAwait(false);
-            captures[objectKind] = captured.Sidecar;
-            minionOrMountStamp ??= captured.MinionOrMountStamp;
-            if (captured.Identity.IsPresent)
+            try
             {
-                captureIdentities[handler] = captured.Identity;
+                var captured = await CaptureObjectAsync(handler, purpose, token).ConfigureAwait(false);
+                captures[objectKind] = captured.Sidecar;
+                minionOrMountStamp ??= captured.MinionOrMountStamp;
+                if (captured.Identity.IsPresent)
+                    captureIdentities[handler] = captured.Identity;
+            }
+            catch (LocalCaptureUnavailableException exception) when (CanDefer(objectKind))
+            {
+                Defer(objectKind, exception);
             }
         }
 
@@ -94,10 +101,28 @@ internal sealed class PenumbraCapture(
 
         foreach (var (handler, identity) in captureIdentities)
         {
-            await EnsureCaptureIdentityCurrentAsync(handler, identity, token).ConfigureAwait(false);
+            try
+            {
+                await EnsureCaptureIdentityCurrentAsync(handler, identity, token).ConfigureAwait(false);
+            }
+            catch (LocalCaptureUnavailableException exception) when (CanDefer(handler.ObjectKind))
+            {
+                Defer(handler.ObjectKind, exception);
+            }
         }
 
-        return new PenumbraCaptureResult(captures, manipulation);
+        return new PenumbraCaptureResult(captures, manipulation, deferred);
+
+        bool CanDefer(ObjectKind kind)
+            => purpose == PenumbraCapturePurpose.IncrementalCapture && kind != ObjectKind.Player
+                && !dalamudUtil.IsZoning && penumbra.APIAvailable;
+
+        void Defer(ObjectKind kind, LocalCaptureUnavailableException exception)
+        {
+            captures.Remove(kind);
+            deferred = deferred.Add(kind);
+            logger.LogDebug("Deferring local {kind} capture: {reason}", kind, exception.Message);
+        }
     }
 
     private async
@@ -169,24 +194,32 @@ internal sealed class PenumbraCapture(
     {
         return dalamudUtil.RunOnFrameworkThread(() =>
         {
+            if (dalamudUtil.IsZoning)
+                throw new LocalCaptureUnavailableException("The local player is changing zones");
+
             handler.Refresh();
-            return handler.CaptureIdentity();
+            var identity = handler.CaptureIdentity();
+            EnsureCaptureReady(handler.ObjectKind, identity, handler.CurrentDrawCondition);
+            return identity;
         }, token);
+    }
+
+    internal static void EnsureCaptureReady(ObjectKind kind, GameObjectHandler.ObjectIdentity identity,
+        GameObjectHandler.DrawCondition condition)
+    {
+        if ((kind == ObjectKind.Player || identity.IsPresent) && !identity.IsReadyForCapture(condition))
+            throw new LocalCaptureUnavailableException($"The local {kind} is still loading ({condition})");
     }
 
     private async Task EnsureCaptureIdentityCurrentAsync(GameObjectHandler handler,
         GameObjectHandler.ObjectIdentity captureIdentity, CancellationToken token)
     {
         var currentIdentity = await CaptureCurrentIdentityAsync(handler, token).ConfigureAwait(false);
-        if (!IsCaptureIdentityCurrent(captureIdentity, currentIdentity))
+        if (captureIdentity != currentIdentity)
         {
             throw new LocalCaptureUnavailableException($"The local {handler.ObjectKind} changed during Penumbra capture");
         }
     }
-
-    internal static bool IsCaptureIdentityCurrent(GameObjectHandler.ObjectIdentity captureIdentity,
-        GameObjectHandler.ObjectIdentity currentIdentity)
-        => captureIdentity == currentIdentity;
 
     internal static Dictionary<string, HashSet<string>> RequireAuthoritativeCharacterData(
         Dictionary<string, HashSet<string>>? resolvedPaths)
@@ -388,4 +421,5 @@ internal enum PenumbraCapturePurpose
 
 internal sealed record PenumbraCaptureResult(
     IReadOnlyDictionary<ObjectKind, LocalModCaptureSidecar> Objects,
-    string ManipulationData);
+    string ManipulationData,
+    ObjectKindSet DeferredKinds = default);

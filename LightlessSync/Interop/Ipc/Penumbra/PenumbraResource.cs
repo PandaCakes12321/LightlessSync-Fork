@@ -37,15 +37,14 @@ public sealed class PenumbraResource(
 
         return await DalamudUtil.RunOnFrameworkThread(() =>
             {
-                if (!IsAvailable)
+                if (!IsAvailable || DalamudUtil.IsZoning)
                     return null;
 
-                if (handler.GetGameObject()?.ObjectIndex is not { } objectIndex)
-                {
-                    return null;
-                }
-
-                return _gameObjectResourcePaths.Invoke(objectIndex)[0];
+                handler.Refresh();
+                var identity = handler.CaptureIdentity();
+                return identity.IsReadyForCapture(handler.CurrentDrawCondition)
+                    ? _gameObjectResourcePaths.Invoke(identity.ObjectIndex)[0]
+                    : null;
             })
             .ConfigureAwait(false);
     }

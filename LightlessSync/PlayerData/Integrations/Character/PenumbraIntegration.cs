@@ -518,40 +518,27 @@ internal sealed class PenumbraIntegration(IPenumbraCapture capture, IPenumbraRea
     private sealed class PenumbraCaptureSlot(IPenumbraCapture capture)
         : LocalCaptureSlot(ModdedPathsDefinition.DebounceMilliseconds)
     {
+        private ObjectKindSet _activeRefreshKinds;
+        private ObjectKindSet _pendingRefreshKinds;
         private ObjectKindSet _activeTransientKinds;
         private ObjectKindSet _pendingTransientKinds;
         private ObjectKindSet _activeRequestedFullCaptureKinds;
         private ObjectKindSet _pendingRequestedFullCaptureKinds;
-        private bool _activeCapturesAllTracked;
-        private bool _pendingCapturesAllTracked;
 
         public void InvalidateAllTracked()
-        {
-            lock (Gate)
-            {
-                _pendingCapturesAllTracked = true;
-                MarkPendingUnderLock(DateTimeOffset.UtcNow);
-            }
-
-            NotifyPending();
-        }
+            => Request(ref _pendingRefreshKinds, AllTracked);
 
         public void InvalidateTransient(ObjectKind objectKind)
-        {
-            lock (Gate)
-            {
-                _pendingTransientKinds = _pendingTransientKinds.Add(objectKind);
-                MarkPendingUnderLock(DateTimeOffset.UtcNow);
-            }
-
-            NotifyPending();
-        }
+            => Request(ref _pendingTransientKinds, ObjectKindSet.From(objectKind));
 
         public void RequestFullCapture(ObjectKindSet objectKinds)
+            => Request(ref _pendingRequestedFullCaptureKinds, objectKinds);
+
+        private void Request(ref ObjectKindSet pending, ObjectKindSet kinds)
         {
             lock (Gate)
             {
-                _pendingRequestedFullCaptureKinds = _pendingRequestedFullCaptureKinds.Union(objectKinds);
+                pending = pending.Union(kinds);
                 MarkPendingUnderLock(DateTimeOffset.UtcNow);
             }
 
@@ -560,56 +547,39 @@ internal sealed class PenumbraIntegration(IPenumbraCapture capture, IPenumbraRea
 
         protected override void MovePendingToActiveUnderLock()
         {
+            _activeRefreshKinds = _pendingRefreshKinds;
+            _pendingRefreshKinds = ObjectKindSet.Empty;
             _activeTransientKinds = _pendingTransientKinds;
             _pendingTransientKinds = ObjectKindSet.Empty;
             _activeRequestedFullCaptureKinds = _pendingRequestedFullCaptureKinds;
             _pendingRequestedFullCaptureKinds = ObjectKindSet.Empty;
-            _activeCapturesAllTracked = _pendingCapturesAllTracked;
-            _pendingCapturesAllTracked = false;
         }
 
         protected override void MergeActiveIntoPendingUnderLock()
         {
-            _pendingTransientKinds = _pendingTransientKinds.Union(_activeTransientKinds);
-            _pendingRequestedFullCaptureKinds =
-                _pendingRequestedFullCaptureKinds.Union(_activeRequestedFullCaptureKinds);
-            _pendingCapturesAllTracked |= _activeCapturesAllTracked;
+            // a failed baseline restores every request. a partial refresh retries only the actors still drawing.
+            var kinds = RetryKinds.IsEmpty ? AllTracked : RetryKinds;
+            _pendingRefreshKinds = _pendingRefreshKinds.Union(_activeRefreshKinds.Intersect(kinds));
+            _pendingTransientKinds = _pendingTransientKinds.Union(_activeTransientKinds.Intersect(kinds));
+            if (kinds.SetEquals(AllTracked))
+                _pendingRequestedFullCaptureKinds = _pendingRequestedFullCaptureKinds.Union(_activeRequestedFullCaptureKinds);
         }
 
         protected override void ClearActiveUnderLock()
         {
+            _activeRefreshKinds = ObjectKindSet.Empty;
             _activeTransientKinds = ObjectKindSet.Empty;
             _activeRequestedFullCaptureKinds = ObjectKindSet.Empty;
-            _activeCapturesAllTracked = false;
         }
 
         protected override ValueTask<LocalCaptureResult> CaptureActiveCoreAsync(LocalCaptureContext context,
             CancellationToken cancellationToken)
         {
-            return CaptureAsync(_activeTransientKinds, ObjectKindSet.Empty, _activeRequestedFullCaptureKinds,
-                _activeCapturesAllTracked, context, cancellationToken);
-        }
-
-        public override ValueTask<LocalCaptureResult> CaptureFullAsync(ObjectKindSet capturableObjectKinds,
-            LocalCaptureContext context, CancellationToken cancellationToken)
-        {
-            return CaptureAsync(ObjectKindSet.Empty, capturableObjectKinds, ObjectKindSet.Empty, false, context,
-                cancellationToken);
-        }
-
-        private async ValueTask<LocalCaptureResult> CaptureAsync(ObjectKindSet transientKinds,
-            ObjectKindSet fullCaptureKinds, ObjectKindSet requestedFullCaptureKinds, bool captureAllTracked,
-            LocalCaptureContext context, CancellationToken cancellationToken)
-        {
-            var selectedKinds = fullCaptureKinds;
-            foreach (var objectKind in transientKinds)
+            var selectedKinds = _activeRefreshKinds.Intersect(context.TargetKinds);
+            var requestedFullCaptureKinds = _activeRequestedFullCaptureKinds;
+            foreach (var objectKind in _activeTransientKinds.Intersect(context.TargetKinds))
             {
                 cancellationToken.ThrowIfCancellationRequested();
-                if (!context.HasTarget(objectKind))
-                {
-                    continue;
-                }
-
                 if (context.MatchesTrackedPhysicalState(objectKind))
                 {
                     selectedKinds = selectedKinds.Add(objectKind);
@@ -620,18 +590,23 @@ internal sealed class PenumbraIntegration(IPenumbraCapture capture, IPenumbraRea
                 }
             }
 
-            if (captureAllTracked)
-            {
-                foreach (var objectKind in ModdedPathsDefinition.ObjectKinds)
-                {
-                    if (context.HasTarget(objectKind))
-                    {
-                        selectedKinds = selectedKinds.Add(objectKind);
-                    }
-                }
-            }
+            return CaptureAsync(context, selectedKinds, PenumbraCapturePurpose.IncrementalCapture,
+                _activeRefreshKinds.Contains(ObjectKind.Player), requestedFullCaptureKinds, cancellationToken);
+        }
 
-            var includeManipulation = captureAllTracked || fullCaptureKinds.Contains(ObjectKind.Player);
+        public override ValueTask<LocalCaptureResult> CaptureFullAsync(ObjectKindSet capturableObjectKinds,
+            LocalCaptureContext context, CancellationToken cancellationToken)
+        {
+            var purpose = context.Purpose == LocalCapturePurpose.CharacterData
+                ? PenumbraCapturePurpose.CharacterData : PenumbraCapturePurpose.FullCapture;
+            return CaptureAsync(context, capturableObjectKinds, purpose, capturableObjectKinds.Contains(ObjectKind.Player),
+                ObjectKindSet.Empty, cancellationToken);
+        }
+
+        private async ValueTask<LocalCaptureResult> CaptureAsync(LocalCaptureContext context, ObjectKindSet selectedKinds,
+            PenumbraCapturePurpose purpose, bool includeManipulation, ObjectKindSet requestedFullCaptureKinds,
+            CancellationToken cancellationToken)
+        {
             if (selectedKinds.IsEmpty && !includeManipulation)
             {
                 return requestedFullCaptureKinds.IsEmpty
@@ -640,16 +615,14 @@ internal sealed class PenumbraIntegration(IPenumbraCapture capture, IPenumbraRea
                         fullCaptureRequiredKinds: requestedFullCaptureKinds);
             }
 
-            var captured = await capture.CaptureAsync(context.TrackedObjects, selectedKinds,
-                    context.Purpose == LocalCapturePurpose.CharacterData
-                        ? PenumbraCapturePurpose.CharacterData
-                        : !fullCaptureKinds.IsEmpty
-                        ? PenumbraCapturePurpose.FullCapture
-                        : PenumbraCapturePurpose.IncrementalCapture, includeManipulation, cancellationToken)
+            var captured = await capture.CaptureAsync(context.TrackedObjects, selectedKinds, purpose,
+                    includeManipulation, cancellationToken)
                 .ConfigureAwait(false);
 
+            if (!captured.DeferredKinds.IsEmpty)
+                RetryActive(captured.DeferredKinds);
+
             Dictionary<CharacterFieldKey, CharacterFieldValue> values = [];
-            Dictionary<ObjectKind, LocalModCaptureSidecar> sidecars = [];
             foreach (var objectKind in selectedKinds)
             {
                 cancellationToken.ThrowIfCancellationRequested();
@@ -660,7 +633,6 @@ internal sealed class PenumbraIntegration(IPenumbraCapture capture, IPenumbraRea
 
                 values[new CharacterFieldKey(PairChangeType.ModdedPaths, objectKind)] = CharacterFieldValue.From(
                     capturedObject.BuildCanonicalFileReplacements());
-                sidecars[objectKind] = capturedObject;
             }
 
             if (includeManipulation)
@@ -670,7 +642,7 @@ internal sealed class PenumbraIntegration(IPenumbraCapture capture, IPenumbraRea
             }
 
             return new LocalCaptureResult(values.Count == 0 ? CharacterSyncPatch.Empty : new CharacterSyncPatch(values),
-                sidecars, requestedFullCaptureKinds);
+                captured.Objects, requestedFullCaptureKinds);
         }
     }
 }

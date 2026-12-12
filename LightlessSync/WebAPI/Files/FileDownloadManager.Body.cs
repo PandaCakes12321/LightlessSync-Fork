@@ -509,7 +509,7 @@ public partial class FileDownloadManager
         private IAsyncDisposable? _context;
 
         private byte[] Body => _body ?? throw new ObjectDisposedException(nameof(BufferedDownloadInput));
-        public ReadOnlyMemory<byte> Payload => Body.AsMemory(0, length);
+        public Memory<byte> Payload => Body.AsMemory(0, length);
         public Stream Stream => _stream ??= new MemoryStream(Body, 0, length, writable: false);
         public long? ExpectedEncodedLength => length;
 

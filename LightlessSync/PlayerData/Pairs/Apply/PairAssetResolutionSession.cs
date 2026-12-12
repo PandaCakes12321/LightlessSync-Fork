@@ -94,12 +94,20 @@ internal sealed class PairAssetResolutionGroup(string hash)
 
     public void CompleteGamePaths()
     {
+        var first = this[0];
         var paths = new string[ItemCount];
-        for (int i = 0; i < paths.Length; i++)
+        paths[0] = first.GamePath;
+        for (int i = 1; i < paths.Length; i++)
             paths[i] = this[i].GamePath;
         GamePaths = paths;
-        _kind = AssetPathClassifier.GetDownloadKind(paths, out _representativeGamePath);
-        _storageExtension = this[0].GamePathExtension;
+        if (paths.Length == 1 && (first.IsTexturePath || first.IsModelPath))
+        {
+            _representativeGamePath = first.GamePath;
+            _kind = first.IsTexturePath ? DownloadAssetKind.Texture : DownloadAssetKind.Model;
+        }
+        else
+            _kind = AssetPathClassifier.GetDownloadKind(paths, out _representativeGamePath);
+        _storageExtension = first.GamePathExtension;
         var fixedExtension = _kind.FixedStorageExtension(HasOriginalOverride);
         if (fixedExtension is not null && !_storageExtension.AsSpan().TrimStart('.').SequenceEqual(fixedExtension))
             _storageExtension = "." + fixedExtension;
@@ -140,6 +148,8 @@ internal sealed class PairAssetResolutionGroup(string hash)
     {
         if (string.IsNullOrWhiteSpace(path))
             return false;
+        if (ItemCount == 1)
+            return File.Exists(path);
 
         var paths = _pathExistence ??= new(CachePathUtils.LocalPathComparer);
         if (paths.TryGetValue(path, out var exists))
@@ -229,13 +239,15 @@ internal sealed class PairAssetResolutionWorkItem
     {
         ObjectKind = objectKind;
         GamePath = gamePath;
-        GamePathExtension = Path.GetExtension(gamePath);
-        IsTexturePath = AssetPathClassifier.IsTexturePath(gamePath);
-        IsModelPath = AssetPathClassifier.IsModelPath(gamePath);
+        GamePathExtension = gamePath.EndsWith(".tex", StringComparison.Ordinal) ? ".tex"
+            : gamePath.EndsWith(".mdl", StringComparison.Ordinal) ? ".mdl" : Path.GetExtension(gamePath);
+        IsTexturePath = AssetPathClassifier.IsTexturePath(GamePathExtension);
+        IsModelPath = AssetPathClassifier.IsModelPath(GamePathExtension);
         Hash = hash;
         FileSwapPath = fileSwapPath;
+        IsFileSwap = !string.IsNullOrWhiteSpace(fileSwapPath);
         Status = status;
-        ResolvedPath = status == PairAssetResolutionStatus.Resolved && !string.IsNullOrWhiteSpace(fileSwapPath)
+        ResolvedPath = status == PairAssetResolutionStatus.Resolved && IsFileSwap
             ? fileSwapPath
             : string.Empty;
     }
@@ -251,7 +263,7 @@ internal sealed class PairAssetResolutionWorkItem
     public string ResolvedPath { get; private set; }
     public bool HasResolvedPath => Status == PairAssetResolutionStatus.Resolved
         && !string.IsNullOrWhiteSpace(ResolvedPath);
-    public bool IsFileSwap => !string.IsNullOrWhiteSpace(FileSwapPath);
+    public bool IsFileSwap { get; }
     public bool NeedsResolution => !IsFileSwap && (Status == PairAssetResolutionStatus.Pending || Status == PairAssetResolutionStatus.Missing);
 
     public void SetState(PairAssetResolutionStatus status, string path)

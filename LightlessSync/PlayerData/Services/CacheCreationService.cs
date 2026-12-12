@@ -394,7 +394,7 @@ internal sealed class CacheCreationService : DisposableMediatorSubscriberBase, I
         return result;
     }
 
-    private readonly record struct LocalCaptureAdmission(bool CanCaptureIncrementally, bool CanCaptureFull);
+    private readonly record struct LocalCaptureAdmission(bool CanCaptureIncrementally, ObjectKindSet DrawingKinds);
 
     private async Task<DateTimeOffset?> AdvanceCaptureActorAsync(CancellationToken cancellationToken)
     {
@@ -421,7 +421,7 @@ internal sealed class CacheCreationService : DisposableMediatorSubscriberBase, I
 
             now = DateTimeOffset.UtcNow;
             var attempt = _captureActorState.TryBegin(now, hasBaseline, admission.CanCaptureIncrementally,
-                admission.CanCaptureFull);
+                admission.DrawingKinds);
             if (!attempt.Started)
             {
                 var nextAttemptAt = _captureActorState.GetNextAttemptAt(hasBaseline);
@@ -453,19 +453,18 @@ internal sealed class CacheCreationService : DisposableMediatorSubscriberBase, I
     {
         return _dalamudUtil.RunOnFrameworkAsync(() =>
         {
-            var actorsReady = true;
+            var drawingKinds = ObjectKindSet.Empty;
             foreach (var handler in _playerRelatedObjects.Values)
             {
                 if (handler.CurrentDrawCondition is not (GameObjectHandler.DrawCondition.None
                     or GameObjectHandler.DrawCondition.DrawObjectZero
                     or GameObjectHandler.DrawCondition.ObjectZero))
                 {
-                    actorsReady = false;
-                    break;
+                    drawingKinds = drawingKinds.Add(handler.ObjectKind);
                 }
             }
 
-            return new LocalCaptureAdmission(_dalamudUtil.GetIsPlayerPresent(), actorsReady);
+            return new LocalCaptureAdmission(_dalamudUtil.GetIsPlayerPresent(), drawingKinds);
         }, cancellationToken);
     }
 

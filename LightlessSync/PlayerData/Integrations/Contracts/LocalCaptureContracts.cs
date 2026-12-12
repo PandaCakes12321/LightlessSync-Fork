@@ -15,6 +15,14 @@ internal interface ILocalMessageSubscriptionSink
     void Subscribe<TMessage>(Action<TMessage> handler) where TMessage : MessageBase;
 }
 
+internal readonly record struct PendingLocalCapture(DateTimeOffset DueAt, ObjectKindSet RetryKinds)
+{
+    public bool IsRetry => !RetryKinds.IsEmpty;
+
+    public bool BlocksFullCapture(CharacterFieldIntegration source, ObjectKindSet requestedKinds)
+        => !IsRetry || source.IsRequiredForFullCapture && RetryKinds.Overlaps(requestedKinds);
+}
+
 /// <summary>
 /// A capture slot owned by an integration. Incoming events write to the pending buffer.
 /// The capture actor consumes the active buffer. So, changes arriving during capture
@@ -22,24 +30,24 @@ internal interface ILocalMessageSubscriptionSink
 /// </summary>
 internal abstract class LocalCaptureSlot(int debounceMilliseconds)
 {
+    protected static readonly ObjectKindSet AllTracked = ObjectKindSet.From(PairTrackedObjectKinds.All);
+
     private Action<LocalCaptureSlot>? _notifyPending;
-    private DateTimeOffset _dueAt;
+    private PendingLocalCapture _pending;
     private bool _activeCoveredByFull;
     private bool _active;
-    private bool _retryActive;
-    private bool _pendingIsRetry;
 
     private int DebounceMilliseconds { get; } = debounceMilliseconds;
 
     internal bool HasPending => PendingCapture.HasValue;
 
-    internal (DateTimeOffset DueAt, bool IsRetry)? PendingCapture
+    internal PendingLocalCapture? PendingCapture
     {
         get
         {
             lock (Gate)
             {
-                return HasPendingUnderLock ? (_dueAt, _pendingIsRetry) : null;
+                return HasPendingUnderLock ? _pending : null;
             }
         }
     }
@@ -59,6 +67,8 @@ internal abstract class LocalCaptureSlot(int debounceMilliseconds)
 
     protected bool HasPendingUnderLock { get; private set; }
 
+    protected ObjectKindSet RetryKinds { get; private set; }
+
     internal void Attach(Action<LocalCaptureSlot> notifyPending)
     {
         lock (Gate)
@@ -71,17 +81,15 @@ internal abstract class LocalCaptureSlot(int debounceMilliseconds)
     {
         lock (Gate)
         {
-            if (_active || !HasPendingUnderLock || (!ignoreDebounce && _dueAt > now))
+            if (_active || !HasPendingUnderLock || (!ignoreDebounce && _pending.DueAt > now))
             {
                 return false;
             }
 
             MovePendingToActiveUnderLock();
             HasPendingUnderLock = false;
-            _pendingIsRetry = false;
             _active = true;
             _activeCoveredByFull = false;
-            _retryActive = false;
             return true;
         }
     }
@@ -100,13 +108,13 @@ internal abstract class LocalCaptureSlot(int debounceMilliseconds)
         return CaptureActiveCoreAsync(context, cancellationToken);
     }
 
-    internal void RetryActive()
+    internal void RetryActive(ObjectKindSet? kinds = null)
     {
         lock (Gate)
         {
             if (_active)
             {
-                _retryActive = true;
+                RetryKinds = RetryKinds.Union(kinds ?? AllTracked);
             }
         }
     }
@@ -131,9 +139,11 @@ internal abstract class LocalCaptureSlot(int debounceMilliseconds)
                 return;
             }
 
-            if (forceRetry || _retryActive)
+            if (forceRetry)
+                RetryKinds = AllTracked;
+            if (!RetryKinds.IsEmpty)
             {
-                RequeueActiveUnderLock(now.AddMilliseconds(DebounceMilliseconds), isRetry: true);
+                RequeueActiveUnderLock(now.AddMilliseconds(DebounceMilliseconds));
             }
 
             FinishActiveUnderLock();
@@ -151,24 +161,19 @@ internal abstract class LocalCaptureSlot(int debounceMilliseconds)
 
             if (!succeeded || !_activeCoveredByFull)
             {
-                RequeueActiveUnderLock(succeeded ? null : now.AddMilliseconds(DebounceMilliseconds), isRetry: false);
+                RequeueActiveUnderLock(succeeded ? null : now.AddMilliseconds(DebounceMilliseconds));
             }
 
             FinishActiveUnderLock();
         }
     }
 
-    private void RequeueActiveUnderLock(DateTimeOffset? retryAt, bool isRetry)
+    private void RequeueActiveUnderLock(DateTimeOffset? retryAt)
     {
-        var hadPending = HasPendingUnderLock;
         MergeActiveIntoPendingUnderLock();
-        if (!hadPending)
-            _pendingIsRetry = isRetry;
+        var dueAt = retryAt is { } retry && retry > _pending.DueAt ? retry : _pending.DueAt;
+        _pending = new PendingLocalCapture(dueAt, HasPendingUnderLock ? _pending.RetryKinds : RetryKinds);
         HasPendingUnderLock = true;
-        if (retryAt is { } dueAt && _dueAt < dueAt)
-        {
-            _dueAt = dueAt;
-        }
     }
 
     private void FinishActiveUnderLock()
@@ -176,14 +181,13 @@ internal abstract class LocalCaptureSlot(int debounceMilliseconds)
         ClearActiveUnderLock();
         _active = false;
         _activeCoveredByFull = false;
-        _retryActive = false;
+        RetryKinds = default;
     }
 
     protected void MarkPendingUnderLock(DateTimeOffset now)
     {
         HasPendingUnderLock = true;
-        _pendingIsRetry = false;
-        _dueAt = now.AddMilliseconds(DebounceMilliseconds);
+        _pending = new PendingLocalCapture(now.AddMilliseconds(DebounceMilliseconds), default);
     }
 
     protected void NotifyPending()
@@ -385,7 +389,7 @@ internal sealed class ObjectStringCaptureSlot(
                 }
                 else
                 {
-                    selectedKinds = field.ObjectKinds.Where(context.HasTarget)
+                    selectedKinds = field.ObjectKinds.Where(context.TargetKinds.Contains)
                         .Aggregate(selectedKinds, (current, candidateKind) => current.Add(candidateKind));
                 }
             }
@@ -499,7 +503,6 @@ internal readonly struct LocalCaptureContext
 
     private readonly Func<ObjectKind, LocalModCaptureSidecar?>? _captureTrackedModState;
     private readonly IReadOnlyDictionary<ObjectKind, LocalModCaptureSidecar> _currentModSidecars;
-    private readonly ObjectKindSet _targetKinds;
     private readonly nint _playerAddress;
     private readonly nint _minionOrMountAddress;
     private readonly nint _companionAddress;
@@ -515,7 +518,7 @@ internal readonly struct LocalCaptureContext
         Purpose = purpose;
         CurrentSnapshot = currentSnapshot;
         TrackedObjects = trackedObjects;
-        _targetKinds = CaptureTargetKinds(trackedObjects);
+        TargetKinds = CaptureTargetKinds(trackedObjects);
         _playerAddress = GetAddress(trackedObjects, ObjectKind.Player);
         _minionOrMountAddress = GetAddress(trackedObjects, ObjectKind.MinionOrMount);
         _companionAddress = GetAddress(trackedObjects, ObjectKind.Companion);
@@ -534,7 +537,7 @@ internal readonly struct LocalCaptureContext
         Purpose = purpose;
         CurrentSnapshot = currentSnapshot;
         TrackedObjects = null;
-        _targetKinds = CaptureTargetKinds(targetAddresses);
+        TargetKinds = CaptureTargetKinds(targetAddresses);
         _playerAddress = targetAddresses.GetValueOrDefault(ObjectKind.Player);
         _minionOrMountAddress = targetAddresses.GetValueOrDefault(ObjectKind.MinionOrMount);
         _companionAddress = targetAddresses.GetValueOrDefault(ObjectKind.Companion);
@@ -550,14 +553,11 @@ internal readonly struct LocalCaptureContext
 
     public IReadOnlyDictionary<ObjectKind, GameObjectHandler> TrackedObjects => field ?? EmptyTrackedObjects;
 
-    public bool HasTarget(ObjectKind objectKind)
-    {
-        return _targetKinds.Contains(objectKind);
-    }
+    public ObjectKindSet TargetKinds { get; }
 
     public bool TryGetTargetAddress(ObjectKind objectKind, out nint address)
     {
-        if (_targetKinds.Contains(objectKind))
+        if (TargetKinds.Contains(objectKind))
         {
             address = objectKind switch
             {
@@ -584,7 +584,7 @@ internal readonly struct LocalCaptureContext
         }
 
         var found = false;
-        foreach (var candidateKind in _targetKinds)
+        foreach (var candidateKind in TargetKinds)
         {
             if (!TryGetTargetAddress(candidateKind, out var candidateAddress) || candidateAddress != address)
             {

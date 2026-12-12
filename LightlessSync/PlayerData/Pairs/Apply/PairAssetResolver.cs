@@ -62,6 +62,15 @@ internal sealed class PairAssetResolver
         {
             var objectKind = kinds[kindIndex];
             var replacements = desiredSnapshot.GetFiles(PairChangeType.ModdedPaths, objectKind);
+            if (replacements.IsEmpty)
+                continue;
+
+            int capacity = workItems.Count;
+            foreach (var replacement in replacements.AsSpan())
+                capacity += replacement.GamePaths.Length;
+            seenPaths.EnsureCapacity(capacity);
+            workItems.EnsureCapacity(capacity);
+
             for (int replacementIndex = replacements.Length - 1; replacementIndex >= 0; replacementIndex--)
             {
                 var replacement = replacements[replacementIndex];
@@ -77,7 +86,8 @@ internal sealed class PairAssetResolver
                 for (int pathIndex = paths.Length - 1; pathIndex >= 0; pathIndex--)
                 {
                     var gamePath = paths[pathIndex];
-                    if (blockLegacyShader && Path.GetFileName(gamePath.AsSpan())
+                    if (blockLegacyShader && gamePath.EndsWith(".shpk", StringComparison.OrdinalIgnoreCase)
+                        && Path.GetFileName(gamePath.AsSpan())
                         .Equals("characterlegacy.shpk", StringComparison.OrdinalIgnoreCase))
                         continue;
                     if (seenPaths.Add(gamePath))
@@ -301,11 +311,10 @@ internal sealed class PairAssetResolver
             && CachePathUtils.IsCacheManagedPath(originalPath, _fileDbManager.CacheFolder))
             return null;
 
-        var shared = group.ItemCount > 1;
         if (!useOriginalAsset && !item.IsTexturePath && !item.IsModelPath)
             return SourceOrPathExists(originalPath) ? originalPath : null;
 
-        var preferredPathKey = shared ? GetPreferredPathKey(item, useOriginalAsset) : null;
+        var preferredPathKey = group.ItemCount > 1 ? GetPreferredPathKey(item, useOriginalAsset) : null;
         if (preferredPathKey is not null
             && group.GetPreferredResolvedPath(preferredPathKey, originalPath, sourcePathChecked) is { } cachedPreferredPath)
             return cachedPreferredPath;
@@ -336,7 +345,7 @@ internal sealed class PairAssetResolver
 
         bool SourceOrPathExists(string path)
             => (sourcePathChecked && string.Equals(path, originalPath, StringComparison.Ordinal))
-                || (shared ? group.PathExists(path) : File.Exists(path));
+                || group.PathExists(path);
     }
 
     private string? FindOriginalPath(PairAssetResolutionGroup group, PairAssetResolutionWorkItem item, string originalPath, bool sourcePathChecked)

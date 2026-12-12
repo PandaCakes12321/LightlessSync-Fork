@@ -181,7 +181,7 @@ internal sealed class LocalCaptureActorState(
                 if (source.CaptureSlot.PendingCapture is not { } pending)
                     continue;
 
-                blocksFullCapture |= source.IsRequiredForFullCapture || !pending.IsRetry;
+                blocksFullCapture |= pending.BlocksFullCapture(source, _pendingFullCaptureKinds);
                 if (incrementalDueAt is null || incrementalDueAt > pending.DueAt)
                     incrementalDueAt = pending.DueAt;
             }
@@ -238,7 +238,7 @@ internal sealed class LocalCaptureActorState(
     }
 
     public LocalCaptureActorAttempt TryBegin(DateTimeOffset now, bool hasBaseline, bool canCaptureIncrementally,
-        bool canCaptureFull)
+        ObjectKindSet drawingKinds)
     {
         lock (_gate)
         {
@@ -247,12 +247,13 @@ internal sealed class LocalCaptureActorState(
                 return default;
             }
 
+            var fullDue = !_pendingFullCaptureKinds.IsEmpty && _fullCaptureDueAt <= now;
             if (!hasBaseline)
             {
-                return TryBeginFull(now, canCaptureFull, coversPendingBaselineChanges: true);
+                return fullDue && drawingKinds.IsEmpty ? BeginFull(now, coversPendingBaselineChanges: true) : default;
             }
 
-            if (canCaptureFull && !_pendingFullCaptureKinds.IsEmpty && _fullCaptureDueAt <= now)
+            if (fullDue && !drawingKinds.Overlaps(_pendingFullCaptureKinds))
             {
                 HashSet<CharacterFieldIntegration>? deferredSources = null;
                 var blocked = false;
@@ -260,37 +261,26 @@ internal sealed class LocalCaptureActorState(
                 {
                     if (source.CaptureSlot.PendingCapture is not { } pending)
                         continue;
-                    if (source.IsRequiredForFullCapture || !pending.IsRetry)
+                    if (pending.BlocksFullCapture(source, _pendingFullCaptureKinds))
                     {
                         blocked = true;
                         break;
                     }
-                    (deferredSources ??= new(ReferenceEqualityComparer.Instance)).Add(source);
+                    if (!source.IsRequiredForFullCapture)
+                        (deferredSources ??= new(ReferenceEqualityComparer.Instance)).Add(source);
                 }
 
                 if (!blocked)
-                    return TryBeginFull(now, true, coversPendingBaselineChanges: false, deferredSources);
+                    return BeginFull(now, coversPendingBaselineChanges: false, deferredSources);
             }
 
-            var hasPendingIncremental = false;
-            var beganIncremental = false;
+            if (!canCaptureIncrementally)
+                return default;
+
             foreach (var source in _sources)
-            {
-                var slot = source.CaptureSlot;
-                hasPendingIncremental |= slot.HasPending;
-                if (canCaptureIncrementally && slot.TryBegin(now))
-                {
-                    beganIncremental = true;
-                }
-            }
+                _active |= source.CaptureSlot.TryBegin(now);
 
-            if (beganIncremental)
-            {
-                _active = true;
-                return new LocalCaptureActorAttempt(LocalCaptureActorAttemptKind.Incremental);
-            }
-
-            return hasPendingIncremental ? default : TryBeginFull(now, canCaptureFull, coversPendingBaselineChanges: false);
+            return _active ? new LocalCaptureActorAttempt(LocalCaptureActorAttemptKind.Incremental) : default;
         }
     }
 
@@ -363,14 +353,9 @@ internal sealed class LocalCaptureActorState(
         return retryDelay;
     }
 
-    private LocalCaptureActorAttempt TryBeginFull(DateTimeOffset now, bool canCaptureFull,
-        bool coversPendingBaselineChanges, IReadOnlySet<CharacterFieldIntegration>? deferredSources = null)
+    private LocalCaptureActorAttempt BeginFull(DateTimeOffset now, bool coversPendingBaselineChanges,
+        IReadOnlySet<CharacterFieldIntegration>? deferredSources = null)
     {
-        if (!canCaptureFull || _pendingFullCaptureKinds.IsEmpty || (_fullCaptureDueAt is { } dueAt && dueAt > now))
-        {
-            return default;
-        }
-
         _activeFullCaptureKinds = _pendingFullCaptureKinds;
         _pendingFullCaptureKinds = ObjectKindSet.Empty;
         _fullCaptureDueAt = null;
