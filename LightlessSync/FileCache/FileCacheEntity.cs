@@ -118,13 +118,14 @@ public class FileCacheEntity
                 return _resolvedFilepath;
             }
 
-            if (_resolvedPathRoot == null)
+            if (_resolvedPathRoot is not { } root)
             {
                 return string.Empty;
             }
 
-            var resolved = FileCacheKey.NormalizeResolvedPath(
-                string.Concat(_resolvedPathRoot, PrefixedFilePath.AsSpan(_resolvedPathPrefixLength)));
+            var resolved = string.Concat(root, GetResolvedSuffix(root));
+            if (Path.DirectorySeparatorChar != '\\')
+                resolved = resolved.Replace('\\', Path.DirectorySeparatorChar);
             Interlocked.CompareExchange(ref _resolvedFilepath, resolved, null);
             return _resolvedFilepath;
         }
@@ -142,6 +143,33 @@ public class FileCacheEntity
         Interlocked.Exchange(ref _resolvedFilepath, resolved);
         _resolvedPathRoot = null;
         _resolvedPathPrefixLength = 0;
+    }
+
+    private ReadOnlySpan<char> GetResolvedSuffix(string root)
+    {
+        var suffix = PrefixedFilePath.AsSpan(_resolvedPathPrefixLength);
+        return root.Length > 1 && Path.EndsInDirectorySeparator(root) && suffix.StartsWith('\\')
+            ? suffix[1..]
+            : suffix;
+    }
+
+    internal ReadOnlySpan<char> GetInventoryPath(Span<char> buffer)
+    {
+        if (_resolvedFilepath is { } path)
+            return path;
+        if (_resolvedPathRoot is not { } root)
+            return [];
+
+        var suffix = GetResolvedSuffix(root);
+        if (root.Length + suffix.Length > buffer.Length)
+            return ResolvedFilepath;
+
+        root.AsSpan().CopyTo(buffer);
+        var relative = buffer.Slice(root.Length, suffix.Length);
+        suffix.CopyTo(relative);
+        if (Path.DirectorySeparatorChar != '\\')
+            relative.Replace('\\', Path.DirectorySeparatorChar);
+        return buffer[..(root.Length + suffix.Length)];
     }
 
     internal void SetResolvedPathRoot(string root, int prefixLength)

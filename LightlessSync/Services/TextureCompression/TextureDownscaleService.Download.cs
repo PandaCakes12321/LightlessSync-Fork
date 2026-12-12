@@ -53,8 +53,8 @@ public sealed partial class TextureDownscaleService
         private TexFileHelper.TexLayout _layout;
         private TexHeaderInfo _info;
         private IAsyncDisposable? _memory;
-        private nint _pixels;
-        private int _sourceBytes;
+        private nint _source;
+        private nint _output;
         private int[] _outputOffsets = [];
         private Task _worker = Task.CompletedTask;
         private MipWork? _work;
@@ -129,6 +129,7 @@ public sealed partial class TextureDownscaleService
                 int sourceBytes = _layout.GetMipSize(_mip);
                 if (_work is null && bytes.Length >= sourceBytes)
                 {
+                    FreePixels(ref _source);
                     await using var cpu = await _owner._textureCompressionService.AcquireEncodingAsync(token).ConfigureAwait(false);
                     do
                     {
@@ -144,6 +145,7 @@ public sealed partial class TextureDownscaleService
                 }
                 if (_work is null)
                 {
+                    ResizePixels(ref _source, sourceBytes);
                     Volatile.Write(ref _work, new MipWork(_mip, Math.Max(1, _layout.Meta.Width >> _mip),
                         Math.Max(1, _layout.Meta.Height >> _mip), sourceBytes));
                     if (!_started)
@@ -158,7 +160,7 @@ public sealed partial class TextureDownscaleService
                     }
                 }
                 int copied = Math.Min(sourceBytes - _written, bytes.Length);
-                bytes.Span[..copied].CopyTo(SourcePixels[_written..]);
+                bytes.Span[..copied].CopyTo(SourcePixels(sourceBytes)[_written..]);
                 _written += copied;
                 bytes = bytes[copied..];
                 Volatile.Write(ref _work.Available, _written);
@@ -169,6 +171,8 @@ public sealed partial class TextureDownscaleService
                     _written = 0;
                     _mip++;
                     Volatile.Write(ref _work, null);
+                    if (bytes.IsEmpty || _mip == _layout.MipCount)
+                        FreePixels(ref _source);
                 }
             }
         }
@@ -186,15 +190,15 @@ public sealed partial class TextureDownscaleService
             for (int mip = 0; mip < _layout.MipCount; mip++)
                 _outputOffsets[mip + 1] = checked(_outputOffsets[mip]
                     + TexFileHelper.GetBc7MipLayout(_layout.Meta.Width, _layout.Meta.Height, mip).Size);
-            _sourceBytes = remaining == rawSize - _header.Length ? 0 : _layout.GetMipSize(0);
-            long bytes = _sourceBytes + (long)_outputOffsets[^1];
+            int sourceBytes = remaining == rawSize - _header.Length ? 0 : _layout.GetMipSize(0);
+            long bytes = sourceBytes + (long)_outputOffsets[^1];
             long qualityBytes = ((_outputOffsets[1] + 1023L) / 1024) * sizeof(ulong);
             long reservedBytes = bytes + qualityBytes + 128 * 1024;
-            _allowEncodingHelper = _sourceBytes >= AssistedPrefixMinBytes && Bindings.EncodeAssisted is not null
+            _allowEncodingHelper = sourceBytes >= AssistedPrefixMinBytes && Bindings.EncodeAssisted is not null
                 && _owner._memoryLimiter.TryAcquire(reservedBytes + HelperRepeatCacheBytes, out _memory);
             if (!_allowEncodingHelper && !_owner._memoryLimiter.TryAcquire(reservedBytes, out _memory))
                 return false;
-            AllocatePixels(checked((nuint)bytes));
+            ResizePixels(ref _output, _outputOffsets[^1]);
             return true;
         }
 
@@ -255,8 +259,8 @@ public sealed partial class TextureDownscaleService
 
         private void EncodePrefix(nint encoder, int bytes, int mip, bool allowHelper)
         {
-            if (!_owner._textureCompressionService.Bc7fScheduler.EncodePrefix(Bindings, encoder, _pixels, (ulong)bytes,
-                _pixels + _sourceBytes + _outputOffsets[mip], (ulong)(_outputOffsets[mip + 1] - _outputOffsets[mip]), allowHelper))
+            if (!_owner._textureCompressionService.Bc7fScheduler.EncodePrefix(Bindings, encoder, _source, (ulong)bytes,
+                _output + _outputOffsets[mip], (ulong)(_outputOffsets[mip + 1] - _outputOffsets[mip]), allowHelper))
                 throw new InvalidDataException("BC7 encoder rejected the texture prefix.");
         }
 
@@ -266,33 +270,34 @@ public sealed partial class TextureDownscaleService
             fixed (byte* source = bytes)
             {
                 if (Bindings.EncodeImage2D((uint)width, (uint)height, (nint)source, (uint)width * 4, TextureDirectColorLayout.Bgra32,
-                    _pixels + _sourceBytes + _outputOffsets[mip], (uint)Math.Max(1, (width + 3) / 4) * 16,
+                    _output + _outputOffsets[mip], (uint)Math.Max(1, (width + 3) / 4) * 16,
                     (uint)(_outputOffsets[mip + 1] - _outputOffsets[mip])) == 0)
                     throw new InvalidDataException("BC7 encoder rejected the texture.");
             }
         }
 
-        [System.Diagnostics.CodeAnalysis.SuppressMessage("Code Smell", "S6640", Justification = "One owned native allocation keeps texture pixels off the managed large object heap.")]
-        private unsafe void AllocatePixels(nuint bytes) => _pixels = (nint)NativeMemory.Alloc(bytes);
+        [System.Diagnostics.CodeAnalysis.SuppressMessage("Code Smell", "S6640", Justification = "Owned native allocations keep texture pixels off the managed large object heap.")]
+        private static unsafe void ResizePixels(ref nint pixels, int bytes)
+            => pixels = (nint)NativeMemory.Realloc((void*)pixels, checked((nuint)bytes));
 
         [System.Diagnostics.CodeAnalysis.SuppressMessage("Code Smell", "S6640", Justification = "Access is bounded to the current source mip and ends before the encoder allocation is freed.")]
-        private unsafe Span<byte> SourcePixels => new((void*)_pixels, _sourceBytes);
+        private unsafe Span<byte> SourcePixels(int bytes) => new((void*)_source, bytes);
 
         [System.Diagnostics.CodeAnalysis.SuppressMessage("Code Smell", "S6640", Justification = "Access is bounded to the validated BC7 mip chain and ends before the encoder allocation is freed.")]
-        private unsafe ReadOnlySpan<byte> OutputPixels => new((void*)(_pixels + _sourceBytes), _outputOffsets[^1]);
+        private unsafe ReadOnlySpan<byte> OutputPixels => new((void*)_output, _outputOffsets[^1]);
 
-        [System.Diagnostics.CodeAnalysis.SuppressMessage("Code Smell", "S6640", Justification = "The worker is joined before releasing the allocation it reads and writes.")]
-        private unsafe void FreePixels()
+        [System.Diagnostics.CodeAnalysis.SuppressMessage("Code Smell", "S6640", Justification = "Release pixels only after the mip completes or the worker has stopped.")]
+        private static unsafe void FreePixels(ref nint pixels)
         {
-            NativeMemory.Free((void*)_pixels);
-            _pixels = 0;
+            NativeMemory.Free((void*)pixels);
+            pixels = 0;
         }
 
         internal async Task PrepareAsync(string path, CancellationToken token)
         {
             try
             {
-                if (_declined || _pixels == 0)
+                if (_declined || _output == 0)
                     return;
                 if (_mip != _layout.MipCount)
                     throw new InvalidDataException("Incomplete texture mip chain.");
@@ -400,7 +405,8 @@ public sealed partial class TextureDownscaleService
             // A canceled producer may no longer be awaiting this mip's completion.
             _ = _work?.Completion.Task.Exception;
             _encoder.Dispose();
-            FreePixels();
+            FreePixels(ref _source);
+            FreePixels(ref _output);
             if (_memory is not null)
             {
                 await _memory.DisposeAsync().ConfigureAwait(false);

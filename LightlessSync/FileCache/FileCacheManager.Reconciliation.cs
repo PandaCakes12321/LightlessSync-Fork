@@ -82,8 +82,8 @@ public sealed partial class FileCacheManager
 
     internal bool TryGetPenumbraScopeKey(string scopePath, out string scope)
     {
-        var prefixed = NormalizeToPrefixedPath(scopePath);
-        return FileCacheKey.TryGetPenumbraScope(prefixed, out scope);
+        scope = FileCacheKey.GetPenumbraScope(NormalizeToPrefixedPath(scopePath)).ToString();
+        return scope.Length != 0;
     }
 
     private FileInventoryReconciliationResult ReconcileInventory(

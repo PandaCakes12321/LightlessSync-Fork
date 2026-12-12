@@ -1,4 +1,5 @@
 using System.Diagnostics.CodeAnalysis;
+using System.Runtime.InteropServices;
 
 namespace LightlessSync.FileCache;
 
@@ -504,7 +505,7 @@ internal sealed class FileCacheIndex : IDisposable
     private bool TryAddLoadedEntry(FileCacheEntity entry, Dictionary<string, List<FileCacheEntity>> sharedHashes)
     {
         var path = entry.PrefixedFilePath;
-        if (_idByPath.ContainsKey(path))
+        if (!_idByPath.TryAdd(path, _nextId))
         {
             return false;
         }
@@ -512,21 +513,19 @@ internal sealed class FileCacheIndex : IDisposable
         var id = _nextId++;
         EnsureEntryCapacity(id + 1);
         _entries[id] = entry;
-        _idByPath.Add(path, id);
         AddPenumbraScope(path, id);
 
-        if (_entriesByHash.TryGetValue(entry.Hash, out var entries))
+        ref var entries = ref CollectionsMarshal.GetValueRefOrAddDefault(_entriesByHash, entry.Hash, out bool exists);
+        if (exists)
         {
             var first = entries[0];
             ShareHash(entry, first.Hash);
-            if (!sharedHashes.TryGetValue(first.Hash, out var shared))
-                sharedHashes.Add(first.Hash, [first, entry]);
-            else
-                shared.Add(entry);
+            ref var shared = ref CollectionsMarshal.GetValueRefOrAddDefault(sharedHashes, first.Hash, out _);
+            (shared ??= [first]).Add(entry);
         }
         else
         {
-            _entriesByHash.Add(entry.Hash, FileCacheEntries.FromSingle(entry));
+            entries = FileCacheEntries.FromSingle(entry);
         }
 
         _count++;
@@ -551,37 +550,20 @@ internal sealed class FileCacheIndex : IDisposable
 
     private void AddPenumbraScope(string path, int id)
     {
-        if (!FileCacheKey.TryGetPenumbraScope(path, out var scope))
-        {
+        var scope = FileCacheKey.GetPenumbraScope(path);
+        if (scope.IsEmpty)
             return;
-        }
 
-        if (_idsByPenumbraScope.TryGetValue(scope, out var ids))
-        {
-            ids.Add(id);
-        }
-        else
-        {
-            _idsByPenumbraScope.Add(scope, [id]);
-        }
+        var lookup = _idsByPenumbraScope.GetAlternateLookup<ReadOnlySpan<char>>();
+        ref var ids = ref CollectionsMarshal.GetValueRefOrAddDefault(lookup, scope, out _);
+        (ids ??= []).Add(id);
     }
 
     private void RemovePenumbraScope(string path, int id)
     {
-        if (!FileCacheKey.TryGetPenumbraScope(path, out var scope)
-            || !_idsByPenumbraScope.TryGetValue(scope, out var ids))
-        {
-            return;
-        }
-
-        if (!ids.Remove(id))
-        {
-            return;
-        }
-
-        if (ids.Count == 0)
-        {
-            _idsByPenumbraScope.Remove(scope);
-        }
+        var scope = FileCacheKey.GetPenumbraScope(path);
+        var lookup = _idsByPenumbraScope.GetAlternateLookup<ReadOnlySpan<char>>();
+        if (!scope.IsEmpty && lookup.TryGetValue(scope, out var ids) && ids.Remove(id) && ids.Count == 0)
+            lookup.Remove(scope);
     }
 }

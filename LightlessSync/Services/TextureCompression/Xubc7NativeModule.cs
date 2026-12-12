@@ -442,15 +442,6 @@ internal static class Xubc7NativeModule
             _firstMip = firstMip;
             _lease = _library.TryAcquire(out string? reason) ?? throw new InvalidDataException(reason);
             _native = _lease.Bindings;
-            try
-            {
-                _input = (byte*)NativeMemory.Alloc((nuint)_inputCapacity);
-            }
-            catch
-            {
-                _lease.Dispose();
-                throw;
-            }
         }
 
         internal bool IsComplete { get; private set; }
@@ -471,17 +462,46 @@ internal static class Xubc7NativeModule
                 _availableBytes += bytes.Length;
                 return null;
             }
+            if (_input == null && bytes.Length == _inputCapacity)
+            {
+                fixed (byte* input = bytes)
+                {
+                    try
+                    {
+                        _availableBytes = bytes.Length;
+                        Decode(input, assist);
+                        return Output.Length;
+                    }
+                    finally
+                    {
+                        ReleaseInput();
+                    }
+                }
+            }
+
+            if (_input == null)
+                _input = (byte*)NativeMemory.Alloc((nuint)_inputCapacity);
             bytes.CopyTo(new Span<byte>(_input + _availableBytes, bytes.Length));
             _availableBytes += bytes.Length;
+            Decode(_input, assist);
+            if (!IsComplete)
+                return null;
+
+            ReleaseInput();
+            return Output.Length;
+        }
+
+        private void Decode(byte* input, bool assist)
+        {
             if (_decoder == 0)
             {
                 Xubc7Bc7Level[] levels = CreateLevelBuffer();
                 Xubc7Bc7Info info = Xubc7Bc7Info.Create();
-                int created = _native.CreateDecoder((nint)_input, (nuint)_inputLength,
+                int created = _native.CreateDecoder((nint)input, (nuint)_inputLength,
                     (nuint)_availableBytes, (uint)_firstMip, DefaultBc7TranscodeFlags, out _decoder,
                     out nint data, out nuint size, ref info, levels, (uint)levels.Length);
                 if (created == 2)
-                    return null;
+                    return;
                 if (created == 0)
                     throw new InvalidDataException(_native.GetLastErrorText());
                 if (!TryCreateBc7Image(data, size, info, levels, _native.FreeBuffer, out _output, out string? reason))
@@ -499,11 +519,6 @@ internal static class Xubc7NativeModule
                 throw new InvalidDataException(_native.GetLastErrorText());
 
             IsComplete = result == 2;
-            if (!IsComplete || _firstMip == 0 || _inputCapacity != _inputLength)
-                return null;
-
-            ReleaseInput();
-            return Output.Length;
         }
 
         private void ReleaseInput()

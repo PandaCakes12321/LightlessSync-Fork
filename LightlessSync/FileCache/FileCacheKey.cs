@@ -23,30 +23,24 @@ internal static class FileCacheKey
     private static StringComparer ComparerForPath(string? path)
         => path is not null && IsPrefixed(path) ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal;
 
-    public static bool TryGetPenumbraScope(string? path, out string scope)
+    public static ReadOnlySpan<char> GetPenumbraScope(string? path)
     {
-        scope = string.Empty;
         if (string.IsNullOrEmpty(path)
             || !path.StartsWith(FileCacheManager.PenumbraPrefix, StringComparison.OrdinalIgnoreCase))
         {
-            return false;
+            return [];
         }
 
-        var remainder = path.AsSpan(FileCacheManager.PenumbraPrefix.Length);
-        while (!remainder.IsEmpty && remainder[0] is '\\' or '/')
-        {
-            remainder = remainder[1..];
-        }
+        var remainder = path.AsSpan(FileCacheManager.PenumbraPrefix.Length).TrimStart("\\/");
         var separator = remainder.IndexOfAny('\\', '/');
         var directory = separator < 0 ? remainder : remainder[..separator];
         if (directory.IsEmpty)
-        {
-            scope = FileCacheManager.PenumbraPrefix;
-            return true;
-        }
+            return FileCacheManager.PenumbraPrefix;
 
-        scope = string.Concat(FileCacheManager.PenumbraPrefix, "\\", directory);
-        return true;
+        const string prefix = FileCacheManager.PenumbraPrefix + "\\";
+        return path.Length - remainder.Length == prefix.Length && path.StartsWith(prefix, StringComparison.Ordinal)
+            ? path.AsSpan(0, prefix.Length + directory.Length)
+            : string.Concat(prefix, directory);
     }
 
     public static string NormalizeHash(string? hash)
