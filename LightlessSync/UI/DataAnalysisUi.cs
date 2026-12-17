@@ -4010,8 +4010,28 @@ public class DataAnalysisUi : WindowMediatorSubscriberBase
     private static unsafe Image<TPixel> ResizeTexturePreview<TPixel>(OtterTex.Image image, int width, int height)
         where TPixel : unmanaged, IPixel<TPixel>
     {
-        using var source = ImageSharpImage.WrapMemory<TPixel>((void*)image.Pixels, image.SlicePitch, image.Width, image.Height, image.RowPitch);
-        return source.Clone(ctx => ctx.Resize(width, height, KnownResamplers.Lanczos3));
+        // ImageSharp 3.1 has no row-stride overload of WrapMemory, so copy the rows (dropping any row padding)
+        // into a tightly packed image before resizing.
+        var source = new Image<TPixel>(image.Width, image.Height);
+        try
+        {
+            var basePtr = (byte*)image.Pixels;
+            source.ProcessPixelRows(accessor =>
+            {
+                for (var y = 0; y < accessor.Height; y++)
+                {
+                    var sourceRow = new ReadOnlySpan<TPixel>(basePtr + (long)y * image.RowPitch, image.Width);
+                    sourceRow.CopyTo(accessor.GetRowSpan(y));
+                }
+            });
+            source.Mutate(ctx => ctx.Resize(width, height, KnownResamplers.Lanczos3));
+            return source;
+        }
+        catch
+        {
+            source.Dispose();
+            throw;
+        }
     }
 
     private void ResetPreview(string key)

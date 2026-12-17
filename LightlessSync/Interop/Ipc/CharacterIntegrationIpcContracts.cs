@@ -18,10 +18,22 @@ internal interface ICharacterIntegrationIpc
     IpcConnectionState State { get; }
 }
 
+internal enum GlamourerReconcileResult
+{
+    Applied,
+    Failed,
+
+    /// <summary>
+    /// Glamourer refused the change because another plugin (for example another sync plugin) holds the
+    /// lock on this character. Retrying cannot succeed until that plugin lets go.
+    /// </summary>
+    LockedByOtherPlugin
+}
+
 internal interface IGlamourerCharacterIpc : ICharacterIntegrationIpc
 {
     ValueTask<string> CaptureCustomizationAsync(nint address, CancellationToken cancellationToken);
-    bool ReconcileOnFrameworkThread(int objectIndex, string customization, Guid applicationId);
+    GlamourerReconcileResult ReconcileOnFrameworkThread(int objectIndex, string customization, Guid applicationId);
     bool TryRevertByObjectIndexOnFrameworkThread(int objectIndex, Guid applicationId);
     ValueTask<bool> TryRevertByNameAsync(string name, Guid applicationId);
 }

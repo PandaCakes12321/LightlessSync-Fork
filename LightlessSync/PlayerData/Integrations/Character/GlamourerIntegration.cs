@@ -36,9 +36,14 @@ internal sealed class GlamourerIntegration(IGlamourerCharacterIpc ipc)
         var desired = context.DesiredValue;
         var receipts = context.EffectReceipts;
         receipts.TryGet<GlamourerEffectReceipt>(context.Target.Lease, out var previous);
-        if (!ipc.ReconcileOnFrameworkThread(context.Target.ObjectIndex, desired, context.ApplicationId))
+        switch (ipc.ReconcileOnFrameworkThread(context.Target.ObjectIndex, desired, context.ApplicationId))
         {
-            return IntegrationApplyResult.IpcCallFailed("Glamourer rejected the customization apply IPC");
+            case GlamourerReconcileResult.LockedByOtherPlugin:
+                // Another sync plugin already owns this character's look. Retrying only redraws the
+                // character every few seconds without ever succeeding, so settle the field and leave it.
+                return IntegrationApplyResult.DeferredOptional("Glamourer state is locked by another plugin");
+            case GlamourerReconcileResult.Failed:
+                return IntegrationApplyResult.IpcCallFailed("Glamourer rejected the customization apply IPC");
         }
 
         if (string.IsNullOrEmpty(desired))

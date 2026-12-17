@@ -141,11 +141,38 @@ public sealed class IpcCallerGlamourer : IpcServiceBase, IGlamourerCharacterIpc
         }, token);
     }
 
-    bool IGlamourerCharacterIpc.ReconcileOnFrameworkThread(int objectIndex, string customization, Guid applicationId)
+    GlamourerReconcileResult IGlamourerCharacterIpc.ReconcileOnFrameworkThread(int objectIndex, string customization, Guid applicationId)
     {
-        return string.IsNullOrEmpty(customization)
-            ? RevertByObjectIndexOnFrameworkThread(Logger, (ushort)objectIndex, applicationId)
-            : ApplyAllByObjectIndexOnFrameworkThread(Logger, (ushort)objectIndex, customization, applicationId);
+        if (string.IsNullOrEmpty(customization))
+        {
+            return RevertByObjectIndexOnFrameworkThread(Logger, (ushort)objectIndex, applicationId)
+                ? GlamourerReconcileResult.Applied
+                : GlamourerReconcileResult.Failed;
+        }
+
+        if (!APIAvailable)
+            return GlamourerReconcileResult.Failed;
+
+        GlamourerApiEc result = GlamourerApiEc.UnknownError;
+        var applied = RunGlamourerCall(
+            Logger, applicationId, "Failed to apply Glamourer data by object index", () =>
+            {
+                Logger.LogDebug("[{appid}] Calling on IPC: GlamourerApplyAllByObjectIndex", applicationId);
+                result = _glamourerApplyAll.Invoke(customization, (ushort)objectIndex, LockCode);
+                return result;
+            }, logFailure: ec => ec != GlamourerApiEc.InvalidKey);
+
+        if (applied)
+            return GlamourerReconcileResult.Applied;
+
+        if (result == GlamourerApiEc.InvalidKey)
+        {
+            Logger.LogDebug("[{appid}] Glamourer state of object index {index} is locked by another plugin, leaving it to that plugin",
+                applicationId, objectIndex);
+            return GlamourerReconcileResult.LockedByOtherPlugin;
+        }
+
+        return GlamourerReconcileResult.Failed;
     }
 
     bool IGlamourerCharacterIpc.TryRevertByObjectIndexOnFrameworkThread(int objectIndex, Guid applicationId)
@@ -184,7 +211,8 @@ public sealed class IpcCallerGlamourer : IpcServiceBase, IGlamourerCharacterIpc
 
     private bool RunGlamourerCall(
         ILogger logger,
-        Guid applicationId, string failureMessage, Func<GlamourerApiEc> call, bool acceptNothingDone = false)
+        Guid applicationId, string failureMessage, Func<GlamourerApiEc> call, bool acceptNothingDone = false,
+        Func<GlamourerApiEc, bool>? logFailure = null)
     {
         _dalamudUtil.EnsureIsOnFramework();
         try
@@ -195,7 +223,8 @@ public sealed class IpcCallerGlamourer : IpcServiceBase, IGlamourerCharacterIpc
                 return true;
             }
 
-            logger.LogWarning("[{appid}] {message}: Glamourer returned {result}", applicationId, failureMessage, result);
+            if (logFailure?.Invoke(result) ?? true)
+                logger.LogWarning("[{appid}] {message}: Glamourer returned {result}", applicationId, failureMessage, result);
         }
         catch (Exception ex)
         {
