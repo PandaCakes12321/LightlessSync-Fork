@@ -871,8 +871,24 @@ internal sealed partial class PairHandler : DisposableMediatorSubscriberBase, IP
 
         ExecutePlayerTargetEffectOnFrameworkThread(target, admitted =>
         {
-            if (_ipcManager.Penumbra.IsCollectionAssignedOnFrameworkThread(collection.Handle, admitted.ObjectIndex) == false)
-                _playerReconciler.InvalidateAndWake(PairChangeType.ModdedPaths | PairChangeType.Manipulation);
+            if (_ipcManager.Penumbra.IsCollectionAssignedOnFrameworkThread(collection.Handle, admitted.ObjectIndex) != false)
+                return;
+
+            // Another plugin (usually another sync plugin adding or removing someone else's temporary
+            // collection) changed Penumbra's assignments. The character's model is already loaded with
+            // our files, so put the collection back quietly instead of reapplying everything, which
+            // redraws the character and makes them flash every time someone walks in or out of range.
+            var restore = _ipcManager.Penumbra.ReconcileTemporaryCollectionStateForHandleOnFrameworkThread(Logger,
+                collection.Handle, Guid.NewGuid(),
+                new Interop.Ipc.Penumbra.PenumbraTemporaryCollectionState(collection.Handle.CollectionId,
+                    admitted.ObjectIndex, Interop.Ipc.Penumbra.PenumbraCollectionAssignment.Verify, null, string.Empty));
+            if (restore.Completed && restore.Value.Succeeded)
+            {
+                Logger.LogDebug("Restored Penumbra collection for {handler} without a redraw", GetLogIdentifier());
+                return;
+            }
+
+            _playerReconciler.InvalidateAndWake(PairChangeType.ModdedPaths | PairChangeType.Manipulation);
         }, _disposeCancellationTokenSource.Token, true);
     }
 
