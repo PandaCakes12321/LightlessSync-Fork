@@ -191,7 +191,7 @@ public class NotificationService : DisposableMediatorSubscriberBase, IHostedServ
         notification.IsAnimatingOut = true;
     }
 
-    public void ShowPairRequestNotification(string senderName, string senderId, Action onAccept, Action onDecline, Action onBlacklist)
+    public void ShowPairRequestNotification(string senderName, string senderId, Action onAccept, Action onDecline, Action onBlacklist, Action? onTarget = null)
     {
         RunOnFramework(() =>
         {
@@ -212,7 +212,7 @@ public class NotificationService : DisposableMediatorSubscriberBase, IHostedServ
                     Type = NotificationType.PairRequest,
                     Duration = TimeSpan.FromSeconds(_configService.Current.PairRequestDurationSeconds),
                     SoundEffectId = GetSoundEffectId(NotificationType.PairRequest, null),
-                    Actions = CreatePairRequestActions(onAccept, onDecline, onBlacklist),
+                    Actions = CreatePairRequestActions(onAccept, onDecline, onBlacklist, onTarget),
                 };
 
                 PublishNotification(notification);
@@ -225,6 +225,32 @@ public class NotificationService : DisposableMediatorSubscriberBase, IHostedServ
     }
 
     private List<LightlessNotificationAction> CreatePairRequestActions(
+        Action onAccept,
+        Action onDecline,
+        Action onBlacklist,
+        Action? onTarget = null)
+    {
+        var actions = CreatePairRequestActionsCore(onAccept, onDecline, onBlacklist);
+        // (Target: picks the sender out in the crowd - right after Accept, so it's easy to find)
+        if (onTarget != null)
+        {
+            actions.Insert(1, new()
+            {
+                Id = "target",
+                Label = "Target",
+                Icon = FontAwesomeIcon.Crosshairs,
+                Color = UIColors.Get("LightlessBlue"),
+                OnClick = (n) =>
+                {
+                    onTarget();
+                    DismissNotification(n);
+                }
+            });
+        }
+        return actions;
+    }
+
+    private List<LightlessNotificationAction> CreatePairRequestActionsCore(
         Action onAccept,
         Action onDecline,
         Action onBlacklist)
@@ -729,7 +755,16 @@ public class NotificationService : DisposableMediatorSubscriberBase, IHostedServ
             request.HashedCid,
             onAccept: () => _ = _pairRequestService.AcceptPairRequestAsync(request),
             onDecline: () => _pairRequestService.DeclinePairRequest(request),
-            onBlacklist: () => _ = _pairRequestService.BlacklistPairRequestAsync(request));
+            onBlacklist: () => _ = _pairRequestService.BlacklistPairRequestAsync(request),
+            onTarget: () => TargetPairRequestSender(request.HashedCid, senderName));
+    }
+
+    private void TargetPairRequestSender(string hashedCid, string senderName)
+    {
+        if (!_dalamudUtilService.TryTargetTrackedActorByHash(hashedCid))
+        {
+            HandleNotificationMessage(new NotificationMessage("Pair Request", $"{senderName} isn't near you to target.", NotificationType.Info));
+        }
     }
 
     private bool IsBlacklistedPairRequest(string hashedCid)

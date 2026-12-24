@@ -280,6 +280,16 @@ public class DalamudUtilService : IHostedService, IMediatorSubscriber
         _ = RunOnFrameworkThread(ReleaseFocusUnsafe);
     }
 
+    /// <summary>Targets the nearby player with this hashed content id (a pair request's sender). False: not near you.</summary>
+    public bool TryTargetTrackedActorByHash(string hashedCid)
+    {
+        if (!_actorObjectService.TryGetTrackedActorByHash(hashedCid, out var actor))
+            return false;
+
+        _ = TargetPlayerAsync(actor);
+        return true;
+    }
+
     public unsafe Task TargetPlayerAsync(ActorObjectService.ActorDescriptor actor)
     {
         return RunOnFrameworkThread(() =>
