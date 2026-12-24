@@ -242,8 +242,8 @@ public class NotificationService : DisposableMediatorSubscriberBase, IHostedServ
                 Color = UIColors.Get("LightlessBlue"),
                 OnClick = (n) =>
                 {
+                    // (the request stays up: you can still accept, decline or blacklist after looking at them)
                     onTarget();
-                    DismissNotification(n);
                 }
             });
         }
