@@ -17,8 +17,8 @@ public sealed class CommandManagerService : IDisposable
 {
     private const string _longName = "/lightless";
     private const string _shortName = "/light";
-    // /lsync: flips World Sync (the nearby public sync) on or off, no rules popup.
-    private const string _syncsName = "/lsync";
+    // /lwsync: flips World Sync (the nearby public sync) on or off, no rules popup.
+    private const string _syncsName = "/lwsync";
     private readonly LightFinderService _lightFinder;
     private readonly LightlessConfigService _lightlessConfig;
 
@@ -49,7 +49,7 @@ public sealed class CommandManagerService : IDisposable
         });
         _commandManager.AddHandler(_syncsName, new CommandInfo(OnSyncsCommand)
         {
-            HelpMessage = "Flips World Sync on or off. Just /lsync."
+            HelpMessage = "Flips World Sync on or off. Just /lwsync."
         });
         _commandManager.AddHandler(_shortName, new CommandInfo(OnCommand)
         {
