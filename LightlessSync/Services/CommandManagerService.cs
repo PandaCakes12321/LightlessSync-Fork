@@ -17,7 +17,7 @@ public sealed class CommandManagerService : IDisposable
 {
     private const string _longName = "/lightless";
     private const string _shortName = "/light";
-    // /lsync: flips World Sync (the nearby public sync). Turning it on needs the confirm in the Lightfinder panel.
+    // /lsync: flips World Sync (the nearby public sync) on or off, no rules popup.
     private const string _syncsName = "/lsync";
     private readonly LightFinderService _lightFinder;
     private readonly LightlessConfigService _lightlessConfig;
@@ -85,8 +85,10 @@ public sealed class CommandManagerService : IDisposable
             return;
         }
 
-        // turning it on keeps its confirmation: open Lightfinder and confirm there
-        _mediator.Publish(new NotificationMessage("World Sync", "Turn it on from Lightfinder (/light finder) and confirm there.", NotificationType.Info));
+        // on: straight on, no rules popup (the Lightfinder button still shows it)
+        config.NearbySyncEnabled = true;
+        _lightlessConfig.Save();
+        _mediator.Publish(new NotificationMessage("World Sync", "World Sync is on.", NotificationType.Info));
     }
 
     private void OnCommand(string command, string args)
