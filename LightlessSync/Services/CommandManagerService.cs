@@ -3,6 +3,7 @@ using Dalamud.Game.Command;
 using Dalamud.Plugin.Services;
 using LightlessSync.FileCache;
 using LightlessSync.LightlessConfiguration.Models;
+using LightlessSync.Services.LightFinder;
 using LightlessSync.Services.Mediator;
 using LightlessSync.Services.ServerConfiguration;
 using LightlessSync.UI;
@@ -15,6 +16,9 @@ public sealed class CommandManagerService : IDisposable
 {
     private const string _longName = "/lightless";
     private const string _shortName = "/light";
+    // /lsync toggle: flips Lightfinder (the public sync), the same switch as the Lightfinder button
+    private const string _syncsName = "/lsync";
+    private readonly LightFinderService _lightFinder;
 
     private readonly ApiController _apiController;
     private readonly ICommandManager _commandManager;
@@ -26,8 +30,9 @@ public sealed class CommandManagerService : IDisposable
 
     public CommandManagerService(ICommandManager commandManager, PerformanceCollectorService performanceCollectorService,
         ServerConfigurationManager serverConfigurationManager, CacheMonitor periodicFileScanner,
-        ApiController apiController, LightlessMediator mediator, UiService uiService)
+        ApiController apiController, LightlessMediator mediator, UiService uiService, LightFinderService lightFinder)
     {
+        _lightFinder = lightFinder;
         _commandManager = commandManager;
         _performanceCollectorService = performanceCollectorService;
         _serverConfigurationManager = serverConfigurationManager;
@@ -38,6 +43,10 @@ public sealed class CommandManagerService : IDisposable
         _commandManager.AddHandler(_longName, new CommandInfo(OnCommand)
         {
             HelpMessage = $"\u2191;"
+        });
+        _commandManager.AddHandler(_syncsName, new CommandInfo(OnSyncsCommand)
+        {
+            HelpMessage = "Flips Lightfinder (the public sync) on or off. Just /lsync."
         });
         _commandManager.AddHandler(_shortName, new CommandInfo(OnCommand)
         {
@@ -59,7 +68,10 @@ public sealed class CommandManagerService : IDisposable
     {
         _commandManager.RemoveHandler(_longName);
         _commandManager.RemoveHandler(_shortName);
+        _commandManager.RemoveHandler(_syncsName);
     }
+
+    private void OnSyncsCommand(string command, string args) => _lightFinder.ToggleBroadcast();
 
     private void OnCommand(string command, string args)
     {
