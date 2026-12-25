@@ -3,6 +3,7 @@ using Dalamud.Game.Command;
 using Dalamud.Plugin.Services;
 using LightlessSync.FileCache;
 using LightlessSync.LightlessConfiguration.Models;
+using LightlessSync.LightlessConfiguration;
 using LightlessSync.Services.LightFinder;
 using LightlessSync.Services.Mediator;
 using LightlessSync.Services.ServerConfiguration;
@@ -16,9 +17,10 @@ public sealed class CommandManagerService : IDisposable
 {
     private const string _longName = "/lightless";
     private const string _shortName = "/light";
-    // /lsync toggle: flips Lightfinder (the public sync), the same switch as the Lightfinder button
+    // /lsync: flips World Sync (the nearby public sync). Turning it on needs the confirm in the Lightfinder panel.
     private const string _syncsName = "/lsync";
     private readonly LightFinderService _lightFinder;
+    private readonly LightlessConfigService _lightlessConfig;
 
     private readonly ApiController _apiController;
     private readonly ICommandManager _commandManager;
@@ -30,9 +32,10 @@ public sealed class CommandManagerService : IDisposable
 
     public CommandManagerService(ICommandManager commandManager, PerformanceCollectorService performanceCollectorService,
         ServerConfigurationManager serverConfigurationManager, CacheMonitor periodicFileScanner,
-        ApiController apiController, LightlessMediator mediator, UiService uiService, LightFinderService lightFinder)
+        ApiController apiController, LightlessMediator mediator, UiService uiService, LightFinderService lightFinder, LightlessConfigService lightlessConfig)
     {
         _lightFinder = lightFinder;
+        _lightlessConfig = lightlessConfig;
         _commandManager = commandManager;
         _performanceCollectorService = performanceCollectorService;
         _serverConfigurationManager = serverConfigurationManager;
@@ -46,7 +49,7 @@ public sealed class CommandManagerService : IDisposable
         });
         _commandManager.AddHandler(_syncsName, new CommandInfo(OnSyncsCommand)
         {
-            HelpMessage = "Flips Lightfinder (the public sync) on or off. Just /lsync."
+            HelpMessage = "Flips World Sync on or off. Just /lsync."
         });
         _commandManager.AddHandler(_shortName, new CommandInfo(OnCommand)
         {
@@ -71,7 +74,20 @@ public sealed class CommandManagerService : IDisposable
         _commandManager.RemoveHandler(_syncsName);
     }
 
-    private void OnSyncsCommand(string command, string args) => _lightFinder.ToggleBroadcast();
+    private void OnSyncsCommand(string command, string args)
+    {
+        var config = _lightlessConfig.Current;
+        if (config.NearbySyncEnabled)
+        {
+            config.NearbySyncEnabled = false;
+            _lightlessConfig.Save();
+            _mediator.Publish(new NotificationMessage("World Sync", "World Sync is off.", NotificationType.Info));
+            return;
+        }
+
+        // turning it on keeps its confirmation: open Lightfinder and confirm there
+        _mediator.Publish(new NotificationMessage("World Sync", "Turn it on from Lightfinder (/light finder) and confirm there.", NotificationType.Info));
+    }
 
     private void OnCommand(string command, string args)
     {
