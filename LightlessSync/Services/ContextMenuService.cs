@@ -239,9 +239,10 @@ internal class ContextMenuService : IHostedService
 
             _logger.LogInformation("Sending pair request: sender {SenderCid}, receiver {ReceiverCid}", senderCid, receiverCid);
             await _apiController.TryPairWithContentId(receiverCid).ConfigureAwait(false);
-            if (!string.IsNullOrWhiteSpace(receiverCid))
+            // Pairing back with someone whose request is pending accepts it.
+            if (!string.IsNullOrWhiteSpace(receiverCid) && _pairRequestService.RemoveRequest(receiverCid))
             {
-                _pairRequestService.RemoveRequest(receiverCid);
+                _pairRequestService.NoteAcceptedSender(receiverCid, target.TargetName);
             }
 
             _mediator.Publish(new NotificationMessage(

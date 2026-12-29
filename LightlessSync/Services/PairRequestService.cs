@@ -2,6 +2,7 @@ using LightlessSync.API.SignalR;
 using LightlessSync.LightlessConfiguration.Models;
 using LightlessSync.PlayerData.Pairs;
 using LightlessSync.Services.Mediator;
+using LightlessSync.Services.ServerConfiguration;
 using LightlessSync.WebAPI.SignalR;
 using Microsoft.Extensions.Logging;
 
@@ -13,8 +14,11 @@ public sealed class PairRequestService : DisposableMediatorSubscriberBase
     private readonly PairManager _pairs;
     private readonly BlacklistService _blacklistService;
     private readonly ApiConnectionSessionSource _sessions;
+    private readonly ServerConfigurationManager _serverConfigurationManager;
     private readonly Lock _syncRoot = new();
     private readonly List<PairRequestEntry> _requests = [];
+    // Accepted senders (hashed CID -> character name) whose UID is not known until the server adds the pair.
+    private readonly Dictionary<string, string> _pendingAcceptedNotes = new(StringComparer.Ordinal);
     private int _displayVersion;
 
     internal int DisplayVersion => Volatile.Read(ref _displayVersion);
@@ -27,16 +31,24 @@ public sealed class PairRequestService : DisposableMediatorSubscriberBase
         DalamudUtilService dalamudUtil,
         PairManager pairs,
         BlacklistService blacklistService,
-        ApiConnectionSessionSource sessions)
+        ApiConnectionSessionSource sessions,
+        ServerConfigurationManager serverConfigurationManager)
         : base(logger, mediator)
     {
         _dalamudUtil = dalamudUtil;
         _pairs = pairs;
         _blacklistService = blacklistService;
         _sessions = sessions;
+        _serverConfigurationManager = serverConfigurationManager;
 
         Mediator.Subscribe<DisconnectedMessage>(this, _ => ClearRequests());
-        Mediator.Subscribe<ActiveServerChangedMessage>(this, _ => ClearRequests());
+        Mediator.Subscribe<ActiveServerChangedMessage>(this, _ =>
+        {
+            // Notes are stored per server, so names waiting for the old one no longer apply.
+            lock (_syncRoot)
+                _pendingAcceptedNotes.Clear();
+            ClearRequests();
+        });
 
         Mediator.Subscribe<DelayedFrameworkUpdateMessage>(this, _ =>
         {
@@ -50,7 +62,49 @@ public sealed class PairRequestService : DisposableMediatorSubscriberBase
             {
                 Mediator.Publish(new PairRequestsUpdatedMessage());
             }
+
+            ApplyAcceptedNotes();
         });
+    }
+
+    /// <summary>Uses the sender's character name as their note once the accepted pair arrives.</summary>
+    internal void NoteAcceptedSender(string hashedCid, string? displayName)
+    {
+        if (string.IsNullOrWhiteSpace(hashedCid))
+            return;
+
+        // Display names read "Name @ World"; notes hold the character name only.
+        var name = (displayName ?? string.Empty).Split(" @ ", 2)[0].Trim();
+        lock (_syncRoot)
+            _pendingAcceptedNotes[hashedCid] = name;
+    }
+
+    private void ApplyAcceptedNotes()
+    {
+        KeyValuePair<string, string>[] pending;
+        lock (_syncRoot)
+        {
+            if (_pendingAcceptedNotes.Count == 0)
+                return;
+            pending = [.. _pendingAcceptedNotes];
+        }
+
+        foreach (var (hashedCid, acceptedName) in pending)
+        {
+            if (!_pairs.TryGetOnlinePairByIdent(hashedCid, out var pair) || !pair.IsDirectlyPaired)
+                continue;
+
+            // The accepted name can be missing or just the UID/alias when the sender was out of range.
+            var name = acceptedName;
+            if (name.Length == 0 || string.Equals(name, pair.UserData.AliasOrUID, StringComparison.Ordinal))
+                name = pair.PlayerName;
+            if (string.IsNullOrWhiteSpace(name))
+                continue;
+
+            _serverConfigurationManager.SetNoteForUidIfEmpty(pair.UserData.UID, name);
+            lock (_syncRoot)
+                _pendingAcceptedNotes.Remove(hashedCid);
+        }
     }
 
     public PairRequestDisplay? RegisterIncomingRequest(string hashedCid, string messageTemplate)
@@ -229,6 +283,7 @@ public sealed class PairRequestService : DisposableMediatorSubscriberBase
         {
             await entry.Session.InvokeAsync(nameof(ILightlessHub.TryPairWithContentId), [entry.HashedCid], CancellationToken.None)
                 .ConfigureAwait(false);
+            NoteAcceptedSender(entry.HashedCid, request.DisplayName);
             lock (_syncRoot)
             {
                 if (!IsActiveSession(entry.Session) || !_requests.Remove(entry))

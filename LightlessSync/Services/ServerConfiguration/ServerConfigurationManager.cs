@@ -1059,7 +1059,14 @@ public class ServerConfigurationManager
 
     internal void AutoPopulateNoteForUid(string uid, string note)
     {
-        if (!_lightlessConfigService.Current.AutoPopulateEmptyNotesFromCharaName || string.IsNullOrEmpty(uid))
+        if (_lightlessConfigService.Current.AutoPopulateEmptyNotesFromCharaName)
+            SetNoteForUidIfEmpty(uid, note);
+    }
+
+    /// <summary>Writes the note only when the user has none yet, so a hand-written note is never replaced.</summary>
+    internal void SetNoteForUidIfEmpty(string uid, string note)
+    {
+        if (string.IsNullOrEmpty(uid))
             return;
 
         var notes = CurrentNotesStorage().UidServerComments;

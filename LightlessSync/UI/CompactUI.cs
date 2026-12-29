@@ -455,7 +455,7 @@ internal partial class CompactUi : WindowMediatorSubscriberBase
             _pairUiService.ClearLastAddedPair();
             ImGui.OpenPopup("Set Notes for New User");
             _showModalForUserAddition = true;
-            _lastAddedUserComment = string.Empty;
+            _lastAddedUserComment = _serverManager.GetNoteForUid(lastAddedPair.UserData.UID) ?? string.Empty;
         }
 
         if (ImGui.BeginPopupModal("Set Notes for New User", ref _showModalForUserAddition, UiSharedService.PopupWindowFlags))
@@ -470,7 +470,9 @@ internal partial class CompactUi : WindowMediatorSubscriberBase
                 ImGui.InputTextWithHint("##noteforuser", $"Note for {_lastAddedUser.UserData.AliasOrUID}", ref _lastAddedUserComment, 100);
                 if (_uiSharedService.IconTextButton(FontAwesomeIcon.Save, "Save Note"))
                 {
-                    _serverManager.SetNoteForUid(_lastAddedUser.UserData.UID, _lastAddedUserComment);
+                    // Saving an empty box must not wipe a name that was filled in while the popup was open.
+                    if (!string.IsNullOrWhiteSpace(_lastAddedUserComment))
+                        _serverManager.SetNoteForUid(_lastAddedUser.UserData.UID, _lastAddedUserComment);
                     _lastAddedUser = null;
                     _lastAddedUserComment = string.Empty;
                     _showModalForUserAddition = false;
